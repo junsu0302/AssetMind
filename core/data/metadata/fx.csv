@@ -1,0 +1,15 @@
+symbol,base_currency,quote_currency,name,status
+USDKRW,USD,KRW,원/달러 환율,ACTIVE
+EURUSD,EUR,USD,유로/달러 환율,ACTIVE
+GBPUSD,GBP,USD,파운드/달러 환율 (영국),ACTIVE
+USDJPY,USD,JPY,엔/달러 환율 (일본),ACTIVE
+USDCNY,USD,CNY,위안/달러 환율 (중국),ACTIVE
+USDTWD,USD,TWD,대만달러/달러 환율,ACTIVE
+USDCAD,USD,CAD,캐나다달러/달러 환율,ACTIVE
+USDBRL,USD,BRL,헤알/달러 환율 (브라질),ACTIVE
+USDINR,USD,INR,루피/달러 환율 (인도),ACTIVE
+USDIDR,USD,IDR,루피아/달러 환율 (인도네시아),ACTIVE
+USDVND,USD,VND,동/달러 환율 (베트남),ACTIVE
+USDMYR,USD,MYR,링깃/달러 환율 (말레이시아),ACTIVE
+USDPHP,USD,PHP,페소/달러 환율 (필리핀),ACTIVE
+USDTHB,USD,THB,바트/달러 환율 (태국),ACTIVE

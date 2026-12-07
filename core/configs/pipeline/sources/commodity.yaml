@@ -1,0 +1,39 @@
+# ==============================================================================
+# 원자재(Commodity) 수집 엔드포인트 규격 (귀금속 / 비철금속 / 농산물 / 에너지)
+#
+# 설계 원칙:
+#   - 순수 원자재 마스터(data/metadata/commodities.csv: WTI, BRENT, GOLD 등)와
+#     KIS 벤더 심볼(data/metadata/vendor_symbols.csv: M0402 등)을 분리 관리함.
+# ==============================================================================
+
+pipeline:
+  sources:
+    kis_commodity:
+      enabled: true
+      asset_class: "commodity"
+      provider: "KIS"
+      domain: "overseas-price"
+      schema_id: "kis_overseas_commodity"
+      description: "KIS 원자재·에너지·농산물 근월물 일봉 (23개)"
+      path: "/uapi/overseas-price/v1/quotations/inquire-daily-chartprice"
+      tr_id: "FHKST03030100"
+      chunk_size: 100
+      base_date: "20000101"
+      lookback_fetch_days: 5
+      catalog:
+        file: "data/metadata/vendor_symbols.csv"
+        filter:
+          source_id: "kis_commodity"
+        master_file: "data/metadata/commodities.csv"
+        master_key_column: "symbol"
+        canonical_key_column: "canonical_key"
+        job_id_column: "job_id"
+        schedule_group_column: "schedule_group"
+        enabled_column: "is_active"
+        param_columns:
+          FID_INPUT_ISCD: "vendor_symbol"
+      params:
+        FID_COND_MRKT_DIV_CODE: "S"
+        FID_INPUT_DATE_1: "$START_DATE"
+        FID_INPUT_DATE_2: "$END_DATE"
+        FID_PERIOD_DIV_CODE: "D"

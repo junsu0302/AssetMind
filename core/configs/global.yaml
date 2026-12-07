@@ -1,0 +1,76 @@
+# ==============================================================================
+# 전역 공통 설정 (Global Configuration)
+#
+# 스키마: src/config/schemas/global_config.py (GlobalConfig)
+# 설계 원칙:
+#   - 물리 인프라 백엔드(storage.backends)와 논리 데이터셋 카탈로그(storage.datasets)를
+#     단일 진실 공급원(SSOT)으로 통합 관리하여 reader/loader 경로 이원화를 원천 차단함.
+#   - 기본 버킷·DB 스키마는 Fail-Safe 원칙에 따라 개발(dev) 격리 대상을 가리키며,
+#     운영 대상은 configs/env/prod.yaml에서만 명시적으로 활성화함.
+#   - DB 접속 정보(host, port, database, user, password), AWS 자격증명, S3 endpoint_url 등
+#     민감·환경 종속 정보는 .env / OS 환경변수(src/config/secrets.py)로 분리 관리함.
+# ==============================================================================
+
+global:
+  paths:
+    data_root: "data"
+    artifact_root: "artifacts"
+    log_dir: "logs"
+
+  logging:
+    level: "INFO"
+    filename: "app.log"
+
+  seed: 42
+
+  storage:
+    # --------------------------------------------------------------------------
+    # [1] 물리 스토리지 백엔드 정책 (Storage Backends)
+    # --------------------------------------------------------------------------
+    backends:
+      s3:
+        type: "s3"
+        region: "ap-northeast-2" # AWS 기본 리전 (서울)
+        io_policy:
+          timeout_sec: 300
+          max_retries: 3
+        tuning:
+          multipart_threshold_mb: 10
+          max_concurrency: 10
+
+      postgres:
+        type: "postgres"
+        default_schema: "dev_silver" # Fail-safe 개발 스키마 (운영은 env/prod.yaml에서 지정)
+        pool:
+          min_size: 1
+          max_size: 5
+          timeout_sec: 30
+
+    # --------------------------------------------------------------------------
+    # [2] 논리 메달리온 데이터셋 카탈로그 (Logical Dataset Catalog)
+    # pipeline(Reader/Loader)·feature·dataset·model 전 도메인 공용 참조
+    # --------------------------------------------------------------------------
+    datasets:
+      bronze:
+        backend: "s3"
+        bucket_name: "data-pipeline-dev-bronze" # Fail-safe 기본값 (prod는 env/prod.yaml에서 오버라이드)
+        prefix: "bronze/api_raw"
+        format: "json"
+        compression: "zstd"
+        partition_cols: ["provider", "source", "year", "month", "day"]
+
+      silver:
+        backend: "s3"
+        bucket_name: "data-pipeline-dev-silver"
+        prefix: "silver"
+        format: "parquet"
+        compression: "snappy"
+        partition_cols: ["year", "month"]
+
+      gold:
+        backend: "s3"
+        bucket_name: "data-pipeline-dev-gold"
+        prefix: "gold"
+        format: "parquet"
+        compression: "snappy"
+        partition_cols: ["year", "month"]

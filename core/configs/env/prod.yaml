@@ -1,0 +1,33 @@
+# ==============================================================================
+# 운영 환경 오버라이드 설정 (Production Environment Overrides)
+#
+# 적용 조건: load_config(env="prod") 또는 APP_ENV=prod 설정 시 적용
+# 규칙: 최상위 키는 global 또는 ALLOWED_DOMAINS(pipeline, feature, dataset, model)만 허용
+# 설계 원칙:
+#   - 운영 S3 버킷(data-pipeline-{layer})과 PostgreSQL 운영 스키마(silver_layer) 및
+#     커넥션 풀 정책을 명시적으로 고정함.
+#   - 민감 접속 정보(host/port/db/user/password, AWS 자격증명)는 Secret Store / OS 환경변수로 주입함.
+# ==============================================================================
+
+global:
+  logging:
+    level: "INFO"
+    enable_file_handler: false
+    console_format: "json"
+
+  storage:
+    backends:
+      postgres:
+        default_schema: "silver_layer"
+        pool:
+          min_size: 5
+          max_size: 20
+          timeout_sec: 30
+
+    datasets:
+      bronze:
+        bucket_name: "data-pipeline-bronze"
+      silver:
+        bucket_name: "data-pipeline-silver"
+      gold:
+        bucket_name: "data-pipeline-gold"

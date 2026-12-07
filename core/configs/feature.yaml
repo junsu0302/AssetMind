@@ -1,0 +1,97 @@
+# ==============================================================================
+# 정상성 변환 및 파생 피처 생성 정책 (Feature Engineering Policy)
+#
+# 스키마: src/config/schemas/feature_config.py (FeatureConfig)
+# 개선 사항:
+#   - 미래 수익률 기반의 학습 전용 예측 타겟(target)과 과거 윈도우 기반의
+#     학습·추론 공용 파생 피처(features)를 스키마 수준에서 엄격 분리하여 타겟 누수를 차단함.
+#   - 기존 target_feature와 feature_engineering[0](TargetFeature)의 중복 정의 및
+#     use_log_return 누락 드리프트를 해소함.
+#   - MacroCrossAsset의 컬럼 참조를 Silver/Gold 실제 생성 컬럼명 규약({job_id}_{col})에 동기화함.
+# ==============================================================================
+
+feature:
+  # ----------------------------------------------------------------------------
+  # 1. 예측 타겟 정의 (Training-Only Label — 추론 시 실행 금지)
+  # ----------------------------------------------------------------------------
+  target:
+    enabled: true
+    source_price: "kis_kospi_daily_close"
+    target_name: "target_return_20d"
+    forecast_horizon_days: 20
+    use_adaptive_standardization: true
+    regime_window_days: 60
+    clamp_sigma: 3.0
+
+  # ----------------------------------------------------------------------------
+  # 2. 파생 피처 태스크 시퀀스 (Past-Only Features — 학습·추론 공용)
+  # ----------------------------------------------------------------------------
+  features:
+    # [Task 1] 중기 추세 및 모멘텀 (TrendMomentum)
+    - task_name: "TrendMomentum"
+      enabled: true
+      params:
+        source_price: "_close"
+        exclude_price_suffixes: ["_prev_close"]
+        return_lookback_days: [5, 20, 60]
+        moving_average_ratios:
+          - short_window_days: 5
+            long_window_days: 20
+        risk_adjusted_window_days: 20
+
+    # [Task 2] 변동성 및 리스크 레짐 (VolatilityRisk)
+    - task_name: "VolatilityRisk"
+      enabled: true
+      params:
+        source_price: "_close"
+        exclude_price_suffixes: ["_prev_close"]
+        volatility_lookback_days: [20, 60]
+        volatility_regime_windows:
+          short_window_days: 20
+          long_window_days: 60
+        higher_moments_window_days: 20
+        price_range_window_days: 20
+
+    # [Task 3] 매크로 및 교차 자산 (MacroCrossAsset)
+    - task_name: "MacroCrossAsset"
+      enabled: false # TODO: data/metadata/macro.csv에 미국 기준금리(FRED DFF/FEDFUNDS) 추가 후 활성화
+      params:
+        us_treasury_spread:
+          ten_year_yield: "fred_us_treasury_10y_daily_value"
+          two_year_yield: "fred_us_treasury_2y_daily_value"
+          change_lookback_days: 20
+        us_kr_rate_difference:
+          korea_base_rate: "ecos_bok_base_rate_daily_value"
+          us_base_rate: "fred_us_base_rate" # TODO: 미국 기준금리 수집 job 추가 시 컬럼명 확정 필요
+          momentum_window_days: 20
+        us_kr_market_lag:
+          us_equity: "kis_nasdaq_daily_close"
+          korea_equity: "kis_kospi_daily_close"
+          time_lag_days: 1
+        coin_equity_correlation:
+          coin_price: "upbit_krw_btc_daily_close"
+          equity_price: "kis_nasdaq_daily_close"
+          correlation_window_days: 20
+
+    # [Task 4] 파생상품 및 거래량 (DerivativesVolume)
+    - task_name: "DerivativesVolume"
+      enabled: true
+      params:
+        futures_basis:
+          futures_price: "kis_kospi_daily_futures_prev_open"
+          spot_price: "kis_kospi_daily_close"
+        futures_intraday_range:
+          high_price: "kis_kospi_daily_futures_prev_high"
+          low_price: "kis_kospi_daily_futures_prev_low"
+          open_price: "kis_kospi_daily_futures_prev_open"
+        volume_and_value_anomaly:
+          equity_volume: "kis_kospi_daily_volume"
+          coin_value: "upbit_krw_btc_daily_trading_value"
+          anomaly_window_days: 20
+
+    # [Task 5] 계절성 및 달력 (CalendarSeasonality)
+    - task_name: "CalendarSeasonality"
+      enabled: true
+      params:
+        enable_cyclical_month_encoding: true
+        period_end_threshold_days: 3

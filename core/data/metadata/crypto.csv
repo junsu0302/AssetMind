@@ -1,0 +1,6 @@
+symbol,exchange,base_currency,quote_currency,name,status
+USDT-KRW,UPBIT,USDT,KRW,테더(USDT) 원화 마켓,ACTIVE
+BTC-KRW,UPBIT,BTC,KRW,비트코인(BTC) 원화 마켓,ACTIVE
+ETH-KRW,UPBIT,ETH,KRW,이더리움(ETH) 원화 마켓,ACTIVE
+SOL-KRW,UPBIT,SOL,KRW,솔라나(SOL) 원화 마켓,ACTIVE
+XRP-KRW,UPBIT,XRP,KRW,리플(XRP) 원화 마켓,ACTIVE

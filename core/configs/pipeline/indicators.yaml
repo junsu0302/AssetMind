@@ -1,0 +1,112 @@
+# ==============================================================================
+# 타겟 독립적 도메인 파생 지표 정의 (Domain Derived Indicators)
+#
+# 스키마: src/config/schemas/pipeline/indicators.py (DomainIndicatorConfig)
+# 설계 원칙:
+#   - 특정 예측 호라이즌(예: 20일)이나 타겟 라벨에 종속되지 않는 단일 시점(Point-in-Time)
+#     금융 도메인 보편 사실(금리 스프레드, 신용 스프레드, 일중 변동폭, 원시 베이시스)만 선언함.
+#   - scope="asia" / "global" / "crypto"는 Silver 레이어에서 산출해 silver/domain_indicators에 적재하고,
+#     scope="cross"는 전 시장이 결합되는 Gold 레이어에서 산출해 마트에 결합함.
+# ==============================================================================
+
+pipeline:
+  indicators:
+    # --------------------------------------------------------------------------
+    # [Global - Silver] 미국 국채 수익률 곡선 장단기 금리차 (Term Spread)
+    # --------------------------------------------------------------------------
+    us_yield_spread_10y_2y:
+      description: "미국 국채 장단기 금리차 (10년물 - 2년물)"
+      scope: "global"
+      category: "yield_spread"
+      operation: "spread"
+      left_job: "fred_us_treasury_10y_daily"
+      left_col: "value"
+      right_job: "fred_us_treasury_2y_daily"
+      right_col: "value"
+
+    us_yield_spread_30y_10y:
+      description: "미국 국채 초장기 금리차 (30년물 - 10년물)"
+      scope: "global"
+      category: "yield_spread"
+      operation: "spread"
+      left_job: "fred_us_treasury_30y_daily"
+      left_col: "value"
+      right_job: "fred_us_treasury_10y_daily"
+      right_col: "value"
+
+    # --------------------------------------------------------------------------
+    # [Asia - Silver] 한국 국고채 금리차·회사채 신용 스프레드·KOSPI 일중 구조 지표
+    # --------------------------------------------------------------------------
+    kr_yield_spread_10y_3y:
+      description: "한국 국고채 장단기 금리차 (10년물 - 3년물)"
+      scope: "asia"
+      category: "yield_spread"
+      operation: "spread"
+      left_job: "ecos_ktb_10y_daily"
+      left_col: "value"
+      right_job: "ecos_ktb_3y_daily"
+      right_col: "value"
+
+    kr_credit_spread_bbb_aa:
+      description: "한국 회사채 3년물 등급 간 신용 스프레드 (BBB- - AA-)"
+      scope: "asia"
+      category: "credit_spread"
+      operation: "spread"
+      left_job: "ecos_cb_3y_bbb_minus_daily"
+      left_col: "value"
+      right_job: "ecos_cb_3y_aa_minus_daily"
+      right_col: "value"
+
+    kr_credit_spread_aa_ktb3y:
+      description: "한국 우량 회사채 신용 스프레드 (회사채 3년 AA- - 국고채 3년)"
+      scope: "asia"
+      category: "credit_spread"
+      operation: "spread"
+      left_job: "ecos_cb_3y_aa_minus_daily"
+      left_col: "value"
+      right_job: "ecos_ktb_3y_daily"
+      right_col: "value"
+
+    kospi_intraday_range:
+      description: "KOSPI 일중 고저 변동폭 비율 ((high - low) / open)"
+      scope: "asia"
+      category: "range"
+      operation: "intraday_range"
+      left_job: "kis_kospi_daily"
+      left_col: "high"
+      right_job: "kis_kospi_daily"
+      right_col: "low"
+      denom_col: "open"
+
+    kospi_raw_futures_basis:
+      description: "KOSPI 선물-현물 원시 괴리율 (futures_prev_open / close - 1)"
+      scope: "asia"
+      category: "basis"
+      operation: "ratio_minus_one"
+      left_job: "kis_kospi_daily"
+      left_col: "futures_prev_open"
+      right_job: "kis_kospi_daily"
+      right_col: "close"
+
+    # --------------------------------------------------------------------------
+    # [Cross - Gold] 한-미 교차 시장 금리 스프레드
+    # --------------------------------------------------------------------------
+    kr_us_10y_spread:
+      description: "한-미 국채 10년물 금리차 (한국 국고채 10년 - 미국 국채 10년)"
+      scope: "cross"
+      category: "cross_rate_spread"
+      operation: "spread"
+      left_job: "ecos_ktb_10y_daily"
+      left_col: "value"
+      right_job: "fred_us_treasury_10y_daily"
+      right_col: "value"
+
+    kr_us_2y_spread:
+      description: "한-미 국채 2년물 금리차 (한국 국고채 2년 - 미국 국채 2년)"
+      scope: "cross"
+      category: "cross_rate_spread"
+      operation: "spread"
+      left_job: "ecos_ktb_2y_daily"
+      left_col: "value"
+      right_job: "fred_us_treasury_2y_daily"
+      right_col: "value"

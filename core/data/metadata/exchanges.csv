@@ -1,0 +1,12 @@
+exchange,kis_excd,country,currency,timezone
+KRX,,KR,KRW,Asia/Seoul
+KOSDAQ,,KR,KRW,Asia/Seoul
+KFE,,KR,KRW,Asia/Seoul
+UPBIT,,KR,KRW,Asia/Seoul
+NYSE,NYS,US,USD,America/New_York
+NASDAQ,NAS,US,USD,America/New_York
+AMEX,AMS,US,USD,America/New_York
+CME,,US,USD,America/Chicago
+ICE_US,,US,USD,America/New_York
+ICE_EU,,GB,USD,Europe/London
+LME,,GB,USD,Europe/London

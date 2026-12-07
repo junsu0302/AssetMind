@@ -1,0 +1,104 @@
+# ==============================================================================
+# 거시경제(Macro) 수집 엔드포인트 규격 (FRED / ECOS 금리·채권·거시통계)
+#
+# 설계 원칙:
+#   - 순수 거시 마스터(data/metadata/macro.csv)는 3NF(series_id 단일 컬럼)로 유지하고,
+#     수집 매핑은 data/metadata/vendor_symbols.csv에서 관리함.
+#   - ECOS vendor_symbol('stat_code/item_code1' 형식)은 ECOSExtractor가 '/' 기준으로 분리해 요청함.
+# ==============================================================================
+
+pipeline:
+  sources:
+    fred_daily:
+      enabled: true
+      asset_class: "macro"
+      provider: "FRED"
+      schema_id: "fred_series"
+      description: "FRED 미국 국채 금리 및 일별 거시경제 지표"
+      path: "/series/observations"
+      chunk_size: 3650
+      base_date: "20000101"
+      lookback_fetch_days: 14
+      catalog:
+        file: "data/metadata/vendor_symbols.csv"
+        filter:
+          source_id: "fred_daily"
+        master_file: "data/metadata/macro.csv"
+        master_key_column: "series_id"
+        canonical_key_column: "canonical_key"
+        job_id_column: "job_id"
+        schedule_group_column: "schedule_group"
+        enabled_column: "is_active"
+        param_columns:
+          series_id: "vendor_symbol"
+      params:
+        frequency: "d"
+        observation_start: "$START_DATE_DASH"
+        observation_end: "$END_DATE_DASH"
+
+    ecos_daily:
+      enabled: true
+      asset_class: "macro"
+      provider: "ECOS"
+      schema_id: "ecos_series"
+      description: "ECOS 한국은행 기준금리·시장금리 일별 시계열 (28개)"
+      path: "/StatisticSearch"
+      chunk_size: 10000
+      base_date: "20000101"
+      lookback_fetch_days: 14
+      catalog: &ecos_catalog
+        file: "data/metadata/vendor_symbols.csv"
+        filter:
+          source_id: "ecos_daily"
+        master_file: "data/metadata/macro.csv"
+        master_key_column: "series_id"
+        canonical_key_column: "canonical_key"
+        job_id_column: "job_id"
+        schedule_group_column: "schedule_group"
+        enabled_column: "is_active"
+        param_columns:
+          series_id: "vendor_symbol" # 'stat_code/item_code1' 단일 키 (ECOSExtractor에서 분리)
+      params:
+        cycle: "D"
+        start_date: "$START_DATE"
+        end_date: "$END_DATE"
+
+    ecos_monthly:
+      enabled: false # TODO: macro.csv 및 vendor_symbols.csv에 월별(M) 한국 거시지표 추가 후 활성화
+      asset_class: "macro"
+      provider: "ECOS"
+      schema_id: "ecos_series"
+      frequency: "M"
+      description: "ECOS 한국은행 월별 거시경제 통계 시계열"
+      path: "/StatisticSearch"
+      chunk_size: 10000
+      base_date: "20000101"
+      lookback_fetch_days: 90
+      catalog:
+        <<: *ecos_catalog
+        filter:
+          source_id: "ecos_monthly"
+      params:
+        cycle: "M"
+        start_date: "$START_DATE"
+        end_date: "$END_DATE"
+
+    ecos_quarterly:
+      enabled: false # TODO: macro.csv 및 vendor_symbols.csv에 분기별(Q) 한국 거시지표 추가 후 활성화
+      asset_class: "macro"
+      provider: "ECOS"
+      schema_id: "ecos_series"
+      frequency: "Q"
+      description: "ECOS 한국은행 분기별 거시경제 통계 시계열"
+      path: "/StatisticSearch"
+      chunk_size: 10000
+      base_date: "20000101"
+      lookback_fetch_days: 180
+      catalog:
+        <<: *ecos_catalog
+        filter:
+          source_id: "ecos_quarterly"
+      params:
+        cycle: "Q"
+        start_date: "$START_DATE"
+        end_date: "$END_DATE"

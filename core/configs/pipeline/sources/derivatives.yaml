@@ -1,0 +1,121 @@
+# ==============================================================================
+# 파생상품(Derivatives) 수집 엔드포인트 규격 (국내 KFE / 해외 CME 선물·옵션)
+#
+# 설계 원칙:
+#   - 계약 목록·승수·호가단위·만기 스펙은 data/metadata/{futures,options}.csv로 분리 관리함.
+#   - filter.status: "ACTIVE"로 만기 종료 계약의 일일 수집을 자동 제외함.
+# ==============================================================================
+
+pipeline:
+  sources:
+    kis_kr_futures_daily:
+      enabled: false # TODO: KIS 국내 선물 일봉 API 스펙 및 futures.csv 확정 후 true로 전환
+      asset_class: "derivatives"
+      provider: "KIS"
+      domain: "domestic-futureoption"
+      schema_id: "kis_domestic_derivatives"
+      description: "국내 선물 일봉 (KFE, 메타데이터 CSV 기반)"
+      path: "/uapi/domestic-futureoption/v1/quotations/inquire-daily-fuopchartprice" # TODO: KIS API 스펙 확인 필요
+      tr_id: "FHKIF03020100" # TODO: KIS API TR ID 확인 필요
+      chunk_size: 100
+      base_date: "20100101"
+      lookback_fetch_days: 5
+      schedule_group: "asia"
+      catalog:
+        file: "data/metadata/futures.csv"
+        filter:
+          exchange: ["KFE"]
+          status: "ACTIVE"
+        exchanges_file: "data/metadata/exchanges.csv"
+        exchange_column: "exchange"
+        param_columns:
+          FID_INPUT_ISCD: "ticker"
+      params:
+        FID_COND_MRKT_DIV_CODE: "F" # TODO: 선물 시장구분 코드 확인 필요
+        FID_INPUT_DATE_1: "$START_DATE"
+        FID_INPUT_DATE_2: "$END_DATE"
+        FID_PERIOD_DIV_CODE: "D"
+
+    kis_kr_options_daily:
+      enabled: false # TODO: KIS 국내 옵션 일봉 API 스펙 및 options.csv 확정 후 true로 전환
+      asset_class: "derivatives"
+      provider: "KIS"
+      domain: "domestic-futureoption"
+      schema_id: "kis_domestic_derivatives"
+      description: "국내 옵션 일봉 (KFE, 메타데이터 CSV 기반)"
+      path: "/uapi/domestic-futureoption/v1/quotations/inquire-daily-fuopchartprice" # TODO: KIS API 스펙 확인 필요
+      tr_id: "FHKIF03020100" # TODO: KIS API TR ID 확인 필요
+      chunk_size: 100
+      base_date: "20100101"
+      lookback_fetch_days: 5
+      schedule_group: "asia"
+      catalog:
+        file: "data/metadata/options.csv"
+        filter:
+          exchange: ["KFE"]
+          status: "ACTIVE"
+        exchanges_file: "data/metadata/exchanges.csv"
+        exchange_column: "exchange"
+        param_columns:
+          FID_INPUT_ISCD: "ticker"
+      params:
+        FID_COND_MRKT_DIV_CODE: "O" # TODO: 옵션 시장구분 코드 확인 필요
+        FID_INPUT_DATE_1: "$START_DATE"
+        FID_INPUT_DATE_2: "$END_DATE"
+        FID_PERIOD_DIV_CODE: "D"
+
+    kis_us_futures_daily:
+      enabled: false # TODO: KIS 해외 선물 일봉 API 스펙 및 futures.csv 확정 후 true로 전환
+      asset_class: "derivatives"
+      provider: "KIS"
+      domain: "overseas-futureoption"
+      schema_id: "kis_overseas_derivatives"
+      description: "해외 선물 일봉 (CME 등, 메타데이터 CSV 기반)"
+      path: "/uapi/overseas-futureoption/v1/quotations/daily-ccnl" # TODO: KIS 해외선물 일봉 API 스펙 확인 필요
+      tr_id: "HHDFC55020100" # TODO: KIS 해외선물 일봉 TR ID 확인 필요
+      chunk_size: 100
+      base_date: "20100101"
+      lookback_fetch_days: 5
+      schedule_group: "global"
+      catalog:
+        file: "data/metadata/futures.csv"
+        filter:
+          exchange: ["CME"]
+          status: "ACTIVE"
+        exchanges_file: "data/metadata/exchanges.csv"
+        exchange_column: "exchange"
+        param_columns:
+          SRS_CD: "ticker" # TODO: KIS 해외선물 종목코드 파라미터명 확인 필요
+      params:
+        EXCH_CD: "CME" # TODO: KIS 해외선물 거래소 코드 파라미터 확인 필요
+        START_DATE_TIME: "$START_DATE"
+        CLOSE_DATE_TIME: "$END_DATE"
+        QRY_TP: "Q"
+
+    kis_us_options_daily:
+      enabled: false # TODO: KIS 해외 옵션 일봉 API 스펙 및 options.csv 확정 후 true로 전환
+      asset_class: "derivatives"
+      provider: "KIS"
+      domain: "overseas-futureoption"
+      schema_id: "kis_overseas_derivatives"
+      description: "해외 옵션 일봉 (CME 등, 메타데이터 CSV 기반)"
+      path: "/uapi/overseas-futureoption/v1/quotations/opt-daily-ccnl" # TODO: KIS 해외옵션 일봉 API 스펙 확인 필요
+      tr_id: "HHDFO55020100" # TODO: KIS 해외옵션 일봉 TR ID 확인 필요
+      chunk_size: 100
+      base_date: "20100101"
+      lookback_fetch_days: 5
+      schedule_group: "global"
+      catalog:
+        file: "data/metadata/options.csv"
+        filter:
+          exchange: ["CME"]
+          status: "ACTIVE"
+        exchanges_file: "data/metadata/exchanges.csv"
+        exchange_column: "exchange"
+        param_columns:
+          SRS_CD: "ticker" # TODO: KIS 해외옵션 종목코드 파라미터명 확인 필요
+      params:
+        EXCH_CD: "CME" # TODO: KIS 해외옵션 거래소 코드 파라미터 확인 필요
+        START_DATE_TIME: "$START_DATE"
+        CLOSE_DATE_TIME: "$END_DATE"
+        QRY_TP: "Q"

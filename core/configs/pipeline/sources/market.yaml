@@ -1,0 +1,111 @@
+# ==============================================================================
+# 시장 지표(Market) 수집 엔드포인트 규격 (주가지수 / 환율 / 가상자산)
+#
+# 설계 원칙:
+#   - 순수 금융 마스터(data/metadata/{indices,fx,crypto}.csv)와 분리된
+#     벤더 심볼로지(data/metadata/vendor_symbols.csv)를 단일 수집 카탈로그로 참조함.
+#   - master_file / canonical_key_column을 명시하여 마스터 PK 참조 무결성을 보장함.
+# ==============================================================================
+
+pipeline:
+  sources:
+    kis_domestic_index:
+      enabled: true
+      asset_class: "market"
+      provider: "KIS"
+      domain: "domestic-stock"
+      schema_id: "kis_domestic_index"
+      description: "KIS 국내 주가지수 일봉 (KOSPI 29개 / KOSDAQ 30개)"
+      path: "/uapi/domestic-stock/v1/quotations/inquire-daily-indexchartprice"
+      tr_id: "FHKUP03500100"
+      chunk_size: 100
+      base_date: "20000101"
+      lookback_fetch_days: 5
+      catalog: &market_vendor_catalog
+        file: "data/metadata/vendor_symbols.csv"
+        filter:
+          source_id: "kis_domestic_index"
+        master_file: "data/metadata/indices.csv"
+        master_key_column: "symbol"
+        canonical_key_column: "canonical_key"
+        job_id_column: "job_id"
+        schedule_group_column: "schedule_group"
+        enabled_column: "is_active"
+        param_columns:
+          FID_INPUT_ISCD: "vendor_symbol"
+      params:
+        FID_COND_MRKT_DIV_CODE: "U"
+        FID_INPUT_DATE_1: "$START_DATE"
+        FID_INPUT_DATE_2: "$END_DATE"
+        FID_PERIOD_DIV_CODE: "D"
+
+    kis_overseas_index:
+      enabled: true
+      asset_class: "market"
+      provider: "KIS"
+      domain: "overseas-price"
+      schema_id: "kis_overseas_index"
+      description: "KIS 해외 주가지수 일봉 (S&P500 / NASDAQ / Dow Jones / 글로벌 17개국, 57개)"
+      path: "/uapi/overseas-price/v1/quotations/inquire-daily-chartprice"
+      tr_id: "FHKST03030100"
+      chunk_size: 100
+      base_date: "20000101"
+      lookback_fetch_days: 5
+      catalog:
+        <<: *market_vendor_catalog
+        filter:
+          source_id: "kis_overseas_index"
+        master_file: "data/metadata/indices.csv"
+        param_columns:
+          FID_INPUT_ISCD: "vendor_symbol"
+      params:
+        FID_COND_MRKT_DIV_CODE: "N"
+        FID_INPUT_DATE_1: "$START_DATE"
+        FID_INPUT_DATE_2: "$END_DATE"
+        FID_PERIOD_DIV_CODE: "D"
+
+    kis_fx:
+      enabled: true
+      asset_class: "market"
+      provider: "KIS"
+      domain: "overseas-price"
+      schema_id: "kis_overseas_index" # FHKST03030100 응답 필드(ovrs_nmix_*) 규격에 정확히 바인딩
+      description: "KIS 해외 환율 일봉 (주요 및 신흥국 14개 통화쌍)"
+      path: "/uapi/overseas-price/v1/quotations/inquire-daily-chartprice"
+      tr_id: "FHKST03030100"
+      chunk_size: 100
+      base_date: "20000101"
+      lookback_fetch_days: 5
+      catalog:
+        <<: *market_vendor_catalog
+        filter:
+          source_id: "kis_fx"
+        master_file: "data/metadata/fx.csv"
+        param_columns:
+          FID_INPUT_ISCD: "vendor_symbol"
+      params:
+        FID_COND_MRKT_DIV_CODE: "X"
+        FID_INPUT_DATE_1: "$START_DATE"
+        FID_INPUT_DATE_2: "$END_DATE"
+        FID_PERIOD_DIV_CODE: "D"
+
+    upbit_daily:
+      enabled: true
+      asset_class: "market"
+      provider: "UPBIT"
+      schema_id: "upbit_candle"
+      description: "UPBIT 가상자산 원화 마켓 일봉 (USDT / BTC / ETH / SOL / XRP)"
+      path: "/v1/candles/days"
+      chunk_size: 200
+      base_date: "20170901"
+      lookback_fetch_days: 1
+      catalog:
+        <<: *market_vendor_catalog
+        filter:
+          source_id: "upbit_daily"
+        master_file: "data/metadata/crypto.csv"
+        param_columns:
+          market: "vendor_symbol"
+      params:
+        to: "$END_DATE_UPBIT"
+        count: "$CHUNK_COUNT"

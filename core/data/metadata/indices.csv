@@ -1,0 +1,117 @@
+symbol,name,country,currency,timezone,region_group,status
+KOSPI,코스피 종합 지수,KR,KRW,Asia/Seoul,kospi,ACTIVE
+KOSPI_LARGE_CAP,코스피 대형주 지수,KR,KRW,Asia/Seoul,kospi,ACTIVE
+KOSPI_MID_CAP,코스피 중형주 지수,KR,KRW,Asia/Seoul,kospi,ACTIVE
+KOSPI_SMALL_CAP,코스피 소형주 지수,KR,KRW,Asia/Seoul,kospi,ACTIVE
+KOSPI_FOOD_BEVERAGE,코스피 음식료·담배 지수,KR,KRW,Asia/Seoul,kospi,ACTIVE
+KOSPI_TEXTILE_APPAREL,코스피 섬유·의류 지수,KR,KRW,Asia/Seoul,kospi,ACTIVE
+KOSPI_PAPER_WOOD,코스피 종이·목재 지수,KR,KRW,Asia/Seoul,kospi,ACTIVE
+KOSPI_CHEMICAL,코스피 화학 지수,KR,KRW,Asia/Seoul,kospi,ACTIVE
+KOSPI_PHARMACEUTICAL,코스피 제약 지수,KR,KRW,Asia/Seoul,kospi,ACTIVE
+KOSPI_NON_METALLIC,코스피 비금속 지수,KR,KRW,Asia/Seoul,kospi,ACTIVE
+KOSPI_METAL,코스피 금속 지수,KR,KRW,Asia/Seoul,kospi,ACTIVE
+KOSPI_MACHINERY,코스피 기계·장비 지수,KR,KRW,Asia/Seoul,kospi,ACTIVE
+KOSPI_ELECTRIC_ELECTRONICS,코스피 전기·전자 지수,KR,KRW,Asia/Seoul,kospi,ACTIVE
+KOSPI_MEDICAL_PRECISION,코스피 의료·정밀기기 지수,KR,KRW,Asia/Seoul,kospi,ACTIVE
+KOSPI_TRANSPORT_EQUIPMENT,코스피 운송장비·부품 지수,KR,KRW,Asia/Seoul,kospi,ACTIVE
+KOSPI_DISTRIBUTION,코스피 유통 지수,KR,KRW,Asia/Seoul,kospi,ACTIVE
+KOSPI_ELECTRICITY_GAS,코스피 전기·가스 지수,KR,KRW,Asia/Seoul,kospi,ACTIVE
+KOSPI_CONSTRUCTION,코스피 건설 지수,KR,KRW,Asia/Seoul,kospi,ACTIVE
+KOSPI_TRANSPORT_STORAGE,코스피 운송·창고 지수,KR,KRW,Asia/Seoul,kospi,ACTIVE
+KOSPI_COMMUNICATION,코스피 통신 지수,KR,KRW,Asia/Seoul,kospi,ACTIVE
+KOSPI_FINANCE,코스피 금융 지수,KR,KRW,Asia/Seoul,kospi,ACTIVE
+KOSPI_SECURITIES,코스피 증권 지수,KR,KRW,Asia/Seoul,kospi,ACTIVE
+KOSPI_INSURANCE,코스피 보험 지수,KR,KRW,Asia/Seoul,kospi,ACTIVE
+KOSPI_SERVICE,코스피 일반서비스 지수,KR,KRW,Asia/Seoul,kospi,ACTIVE
+KOSPI_MANUFACTURING,코스피 제조 지수,KR,KRW,Asia/Seoul,kospi,ACTIVE
+KOSPI_REAL_ESTATE,코스피 부동산 지수,KR,KRW,Asia/Seoul,kospi,ACTIVE
+KOSPI_IT_SERVICE,코스피 IT 서비스 지수,KR,KRW,Asia/Seoul,kospi,ACTIVE
+KOSPI_ENTERTAINMENT_CULTURE,코스피 오락·문화 지수,KR,KRW,Asia/Seoul,kospi,ACTIVE
+VKOSPI,VKOSPI (코스피 200 변동성 지수),KR,KRW,Asia/Seoul,kospi,ACTIVE
+KOSDAQ,코스닥 종합 지수,KR,KRW,Asia/Seoul,kosdaq,ACTIVE
+KOSDAQ_LARGE_CAP,코스닥 대형주 지수,KR,KRW,Asia/Seoul,kosdaq,ACTIVE
+KOSDAQ_MID_CAP,코스닥 중형주 지수,KR,KRW,Asia/Seoul,kosdaq,ACTIVE
+KOSDAQ_SMALL_CAP,코스닥 소형주 지수,KR,KRW,Asia/Seoul,kosdaq,ACTIVE
+KOSDAQ_GENERAL_SERVICE,코스닥 일반서비스 지수,KR,KRW,Asia/Seoul,kosdaq,ACTIVE
+KOSDAQ_MANUFACTURING,코스닥 제조 지수,KR,KRW,Asia/Seoul,kosdaq,ACTIVE
+KOSDAQ_CONSTRUCTION,코스닥 건설 지수,KR,KRW,Asia/Seoul,kosdaq,ACTIVE
+KOSDAQ_DISTRIBUTION,코스닥 유통 지수,KR,KRW,Asia/Seoul,kosdaq,ACTIVE
+KOSDAQ_TRANSPORT_STORAGE,코스닥 운송·창고 지수,KR,KRW,Asia/Seoul,kosdaq,ACTIVE
+KOSDAQ_FINANCE,코스닥 금융 지수,KR,KRW,Asia/Seoul,kosdaq,ACTIVE
+KOSDAQ_ENTERTAINMENT_CULTURE,코스닥 오락·문화 지수,KR,KRW,Asia/Seoul,kosdaq,ACTIVE
+KOSDAQ_FOOD_BEVERAGE,코스닥 음식료·담배 지수,KR,KRW,Asia/Seoul,kosdaq,ACTIVE
+KOSDAQ_TEXTILE_APPAREL,코스닥 섬유·의류 지수,KR,KRW,Asia/Seoul,kosdaq,ACTIVE
+KOSDAQ_PAPER_WOOD,코스닥 종이·목재 지수,KR,KRW,Asia/Seoul,kosdaq,ACTIVE
+KOSDAQ_PUBLISHING_MEDIA,코스닥 출판·매체복제 지수,KR,KRW,Asia/Seoul,kosdaq,ACTIVE
+KOSDAQ_CHEMICAL,코스닥 화학 지수,KR,KRW,Asia/Seoul,kosdaq,ACTIVE
+KOSDAQ_PHARMACEUTICAL,코스닥 제약 지수,KR,KRW,Asia/Seoul,kosdaq,ACTIVE
+KOSDAQ_NON_METALLIC,코스닥 비금속 지수,KR,KRW,Asia/Seoul,kosdaq,ACTIVE
+KOSDAQ_METAL,코스닥 금속 지수,KR,KRW,Asia/Seoul,kosdaq,ACTIVE
+KOSDAQ_MACHINERY_EQUIPMENT,코스닥 기계·장비 지수,KR,KRW,Asia/Seoul,kosdaq,ACTIVE
+KOSDAQ_ELECTRIC_ELECTRONICS,코스닥 전기·전자 지수,KR,KRW,Asia/Seoul,kosdaq,ACTIVE
+KOSDAQ_MEDICAL_PRECISION,코스닥 의료·정밀기기 지수,KR,KRW,Asia/Seoul,kosdaq,ACTIVE
+KOSDAQ_TRANSPORT_EQUIPMENT,코스닥 운송장비·부품 지수,KR,KRW,Asia/Seoul,kosdaq,ACTIVE
+KOSDAQ_OTHER_MANUFACTURING,코스닥 기타제조 지수,KR,KRW,Asia/Seoul,kosdaq,ACTIVE
+KOSDAQ_COMMUNICATION,코스닥 통신 지수,KR,KRW,Asia/Seoul,kosdaq,ACTIVE
+KOSDAQ_IT_SERVICE,코스닥 IT 서비스 지수,KR,KRW,Asia/Seoul,kosdaq,ACTIVE
+KOSDAQ_BLUE_CHIP,코스닥 우량기업 지수,KR,KRW,Asia/Seoul,kosdaq,ACTIVE
+KOSDAQ_VENTURE,코스닥 벤처기업 지수,KR,KRW,Asia/Seoul,kosdaq,ACTIVE
+KOSDAQ_MID_SIZE_BUSINESS,코스닥 중견기업 지수,KR,KRW,Asia/Seoul,kosdaq,ACTIVE
+KOSDAQ_TECH_GROWTH,코스닥 기술성장기업 지수,KR,KRW,Asia/Seoul,kosdaq,ACTIVE
+SPX,S&P500,US,USD,America/New_York,us_sp500,ACTIVE
+NDAQ,나스닥 (Nasdaq),US,USD,America/New_York,us_nasdaq,ACTIVE
+NASDAQ_BANK,나스닥 은행 (NASDAQ Bank),US,USD,America/New_York,us_nasdaq,ACTIVE
+NASDAQ_COMPOSITE,나스닥 종합 (NASDAQ Composite),US,USD,America/New_York,us_nasdaq,ACTIVE
+NASDAQ_INDUSTRIAL,나스닥 공업지수 (NASDAQ INDUSTRIAL INDEX),US,USD,America/New_York,us_nasdaq,ACTIVE
+NASDAQ_INSURANCE,나스닥 보험 (NASDAQ OTC Index - Insurance),US,USD,America/New_York,us_nasdaq,ACTIVE
+NASDAQ_COMPUTER,나스닥 컴퓨터 (NASDAQ Computer Index),US,USD,America/New_York,us_nasdaq,ACTIVE
+NASDAQ_FINANCIAL_100,나스닥 금융100지수 (NASDAQ Financial 100 Index),US,USD,America/New_York,us_nasdaq,ACTIVE
+NASDAQ_HEALTHCARE,나스닥 헬스케어 (NASDAQ HealthCare),US,USD,America/New_York,us_nasdaq,ACTIVE
+NASDAQ_TELECOM,나스닥 정보통신 (NASDAQ Information Telecom),US,USD,America/New_York,us_nasdaq,ACTIVE
+NASDAQ_BIO,나스닥 생명공학 (NASDAQ Bio),US,USD,America/New_York,us_nasdaq,ACTIVE
+NASDAQ_100,나스닥 100 (NASDAQ-100),US,USD,America/New_York,us_nasdaq,ACTIVE
+NASDAQ_OTHER_FINANCIAL,나스닥 기타금융 (NASDAQ OTC Index - Other Financial),US,USD,America/New_York,us_nasdaq,ACTIVE
+NASDAQ_TRANSPORTATION,나스닥 운송 (NASDAQ Transportation),US,USD,America/New_York,us_nasdaq,ACTIVE
+DJI,다우존스 산업지수,US,USD,America/New_York,us_dow,ACTIVE
+DJINET,다우존스 인터넷,US,USD,America/New_York,us_dow,ACTIVE
+DJT,다우존스 운송지수,US,USD,America/New_York,us_dow,ACTIVE
+DJU,다우존스 유틸리티,US,USD,America/New_York,us_dow,ACTIVE
+DJC,다우존스 UBS 상품지수,US,USD,America/New_York,us_dow,ACTIVE
+DJR,다우존스 부동산신탁,US,USD,America/New_York,us_dow,ACTIVE
+DJUSAP,다우존스 자동차제조,US,USD,America/New_York,us_dow,ACTIVE
+DJUSAT,다우존스 자동차부품,US,USD,America/New_York,us_dow,ACTIVE
+DJUSAV,다우존스 광고미디어,US,USD,America/New_York,us_dow,ACTIVE
+DJUSBC,다우존스 방송,US,USD,America/New_York,us_dow,ACTIVE
+DJUSCA,다우존스 카지노,US,USD,America/New_York,us_dow,ACTIVE
+DJUSCH,다우존스 화학,US,USD,America/New_York,us_dow,ACTIVE
+DJUSCN,다우존스 건설,US,USD,America/New_York,us_dow,ACTIVE
+DJUSDB,다우존스 주류,US,USD,America/New_York,us_dow,ACTIVE
+DJUSEC,다우존스 전자부품,US,USD,America/New_York,us_dow,ACTIVE
+DJUSFB,다우존스 음식료,US,USD,America/New_York,us_dow,ACTIVE
+DJUSFC,다우존스 유선통신,US,USD,America/New_York,us_dow,ACTIVE
+DJUSHR,다우존스 중장비,US,USD,America/New_York,us_dow,ACTIVE
+DJUSLG,다우존스 호텔숙박,US,USD,America/New_York,us_dow,ACTIVE
+DJUSMT,다우존스 해상운송,US,USD,America/New_York,us_dow,ACTIVE
+DJUSNF,다우존스 비철금속,US,USD,America/New_York,us_dow,ACTIVE
+DJUSPB,다우존스 출판,US,USD,America/New_York,us_dow,ACTIVE
+DJUSST,다우존스 철강,US,USD,America/New_York,us_dow,ACTIVE
+DJUSTK,다우존스 육상운송,US,USD,America/New_York,us_dow,ACTIVE
+DJUSTR,다우존스 타이어,US,USD,America/New_York,us_dow,ACTIVE
+DJUSWC,다우존스 무선통신,US,USD,America/New_York,us_dow,ACTIVE
+CHINA_SHANGHAI,중국 상해종합지수,CN,CNY,Asia/Shanghai,asia,ACTIVE
+CHINA_CHINEXT,중국 심천 ChiNext 지수,CN,CNY,Asia/Shanghai,asia,ACTIVE
+HK_HANGSENG,홍콩 항셍지수,HK,HKD,Asia/Hong_Kong,asia,ACTIVE
+TAIWAN_TAIEX,대만 가권 지수,TW,TWD,Asia/Taipei,asia,ACTIVE
+JAPAN_NIKKEI225,일본 니케이 225 지수,JP,JPY,Asia/Tokyo,asia,ACTIVE
+EUROPE_STOXX50,유럽 유로 STOXX 50,EU,EUR,Europe/Berlin,europe,ACTIVE
+GERMANY_DAX,독일 DAX 30,DE,EUR,Europe/Berlin,europe,ACTIVE
+FRANCE_CAC40,프랑스 CAC 40,FR,EUR,Europe/Paris,europe,ACTIVE
+UK_FTSE100,영국 FTSE 100,GB,GBP,Europe/London,europe,ACTIVE
+CANADA_TSX,캐나다 S&P/TSX,CA,CAD,America/Toronto,americas,ACTIVE
+BRAZIL_BOVESPA,브라질 Bovespa,BR,BRL,America/Sao_Paulo,americas,ACTIVE
+INDIA_SENSEX,인도 센섹스(BSE 30),IN,INR,Asia/Kolkata,asia,ACTIVE
+INDONESIA_IDX,인도네시아 종합(IDX),ID,IDR,Asia/Jakarta,asia,ACTIVE
+VIETNAM_VNI,베트남 호치민(VNI),VN,VND,Asia/Ho_Chi_Minh,asia,ACTIVE
+MALAYSIA_KLCI,말레이시아 KLCI,MY,MYR,Asia/Kuala_Lumpur,asia,ACTIVE
+PHILIPPINES_PSEI,필리핀 PSEi,PH,PHP,Asia/Manila,asia,ACTIVE
+THAILAND_SET,태국 SET,TH,THB,Asia/Bangkok,asia,ACTIVE

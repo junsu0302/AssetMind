@@ -1,0 +1,53 @@
+# ==============================================================================
+# Gold 레이어 데이터 진단 및 기본 전처리 정책 (Preprocessing Policy)
+#
+# 설계 원칙:
+#   - diagnosis/imputation 공용 결측 구간 임계비율(0.10, 0.25)을
+#     gap_thresholds 단일 진실 공급원(SSOT)으로 통합함.
+#   - 실제 구현체(MovingAverageImputer, KalmanImputer, Iqr/ZScore/IsolationForest,
+#     ClippingRefinement)가 소비하는 유효 파라미터만 유지함.
+#   - isolation_forest.random_state를 null로 두어 ConfigManager 검증 시 global.seed를 자동 상속함.
+# ==============================================================================
+
+pipeline:
+  preprocessing:
+    # 결측 진단 및 보간 라우팅 공용 구간 임계 비율 (0 < short_ratio < medium_ratio < 1)
+    gap_thresholds:
+      short_ratio: 0.10
+      medium_ratio: 0.25
+
+    missing_value_diagnosis:
+      lookback_window_size: 20
+      co_missing_threshold_ratio: 0.95
+
+    missing_value_imputation:
+      locf:
+        enabled: true
+      log_return:
+        enabled: false
+      moving_average:
+        enabled: false
+        rolling_window: 20
+        reversion_speed: 0.5
+      kalman:
+        transition_covariance: 0.05
+        observation_covariance: 1.0
+
+    outlier_diagnosis:
+      iqr:
+        enabled: true
+        multiplier: 1.5
+      zscore:
+        enabled: false
+        threshold: 3.0
+      isolation_forest:
+        enabled: false
+        contamination: 0.05
+        random_state: null # null이면 ConfigManager 검증 시 global.seed 자동 상속
+
+    outlier_refinement:
+      clipping:
+        enabled: true
+        multiplier: 1.5
+      masking:
+        enabled: false

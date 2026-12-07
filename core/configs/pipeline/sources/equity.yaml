@@ -1,0 +1,94 @@
+# ==============================================================================
+# 개별 주식(Equity) 수집 엔드포인트 규격 (KOSPI 200 / KOSDAQ 150 / S&P 500)
+#
+# 설계 원칙:
+#   - 거래소 표준 티커 기반 대규모 유니버스(850종목)는 vendor_symbols.csv에 중복 복제하지 않고
+#     data/metadata/equities/*.csv + data/metadata/exchanges.csv 조인 규칙으로 직접 수집함.
+#   - filter.status: "ACTIVE"로 상장폐지(DELISTED) 종목의 일일 수집을 자동 제외함.
+# ==============================================================================
+
+pipeline:
+  sources:
+    kis_kospi200_daily:
+      enabled: false # TODO: KIS 국내 개별주식 API 스펙 및 kospi200.csv 확정 후 true로 전환
+      asset_class: "equity"
+      provider: "KIS"
+      domain: "domestic-stock"
+      schema_id: "kis_domestic_equity"
+      description: "KOSPI 200 구성종목 일봉 (메타데이터 CSV 기반)"
+      path: "/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice" # TODO: KIS API 스펙 확인 필요
+      tr_id: "FHKST03010100" # TODO: KIS API TR ID 확인 필요
+      chunk_size: 100
+      base_date: "20100101"
+      lookback_fetch_days: 5
+      schedule_group: "asia"
+      catalog:
+        file: "data/metadata/equities/kospi200.csv"
+        filter:
+          status: "ACTIVE"
+        exchanges_file: "data/metadata/exchanges.csv"
+        exchange_column: "exchange"
+        param_columns:
+          FID_INPUT_ISCD: "ticker"
+      params:
+        FID_COND_MRKT_DIV_CODE: "J"
+        FID_INPUT_DATE_1: "$START_DATE"
+        FID_INPUT_DATE_2: "$END_DATE"
+        FID_PERIOD_DIV_CODE: "D"
+        FID_ORG_ADJ_PRC: "0"
+
+    kis_kosdaq150_daily:
+      enabled: false # TODO: KIS 국내 개별주식 API 스펙 및 kosdaq150.csv 확정 후 true로 전환
+      asset_class: "equity"
+      provider: "KIS"
+      domain: "domestic-stock"
+      schema_id: "kis_domestic_equity"
+      description: "KOSDAQ 150 구성종목 일봉 (메타데이터 CSV 기반)"
+      path: "/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice" # TODO: KIS API 스펙 확인 필요
+      tr_id: "FHKST03010100" # TODO: KIS API TR ID 확인 필요
+      chunk_size: 100
+      base_date: "20100101"
+      lookback_fetch_days: 5
+      schedule_group: "asia"
+      catalog:
+        file: "data/metadata/equities/kosdaq150.csv"
+        filter:
+          status: "ACTIVE"
+        exchanges_file: "data/metadata/exchanges.csv"
+        exchange_column: "exchange"
+        param_columns:
+          FID_INPUT_ISCD: "ticker"
+      params:
+        FID_COND_MRKT_DIV_CODE: "J"
+        FID_INPUT_DATE_1: "$START_DATE"
+        FID_INPUT_DATE_2: "$END_DATE"
+        FID_PERIOD_DIV_CODE: "D"
+        FID_ORG_ADJ_PRC: "0"
+
+    kis_sp500_daily:
+      enabled: false # TODO: KIS 해외 개별주식 API 스펙 및 sp500.csv 확정 후 true로 전환
+      asset_class: "equity"
+      provider: "KIS"
+      domain: "overseas-price"
+      schema_id: "kis_overseas_equity"
+      description: "S&P 500 구성종목 일봉 (메타데이터 CSV 기반)"
+      path: "/uapi/overseas-price/v1/quotations/dailyprice" # TODO: KIS 해외주식 일봉 API 스펙 확인 필요
+      tr_id: "HHDFS76240000" # TODO: KIS 해외주식 일봉 TR ID 확인 필요
+      chunk_size: 100
+      base_date: "20100101"
+      lookback_fetch_days: 5
+      schedule_group: "global"
+      catalog:
+        file: "data/metadata/equities/sp500.csv"
+        filter:
+          status: "ACTIVE"
+        exchanges_file: "data/metadata/exchanges.csv"
+        exchange_column: "exchange"
+        param_columns:
+          SYMB: "ticker"
+          EXCD: "kis_excd" # exchanges.csv 조인 후 KIS 3자리 거래소 코드(NYS/NAS/AMS) 매핑
+      params:
+        AUTH: ""
+        GUBN: "0" # 0: 일봉
+        BYMD: "$END_DATE"
+        MODP: "1" # 1: 수정주가 반영

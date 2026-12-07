@@ -1,0 +1,169 @@
+# ==============================================================================
+# 원천 → Silver 표준 스키마 계약 (Schema Data Contracts)
+#
+# 스키마: src/config/schemas/pipeline/schemas.py (SchemaPolicyConfig)
+# 설계 원칙:
+#   1. 모든 스키마는 반드시 'trade_date' 컬럼을 포함하고, 단일 스키마 내 타겟 컬럼명 중복을 금지함.
+#   2. 전 프로바이더의 Silver OHLCV 표준 명칭을 통일(prev_close, change_rate, change_price).
+#   3. 거래량(volume)·거래대금(trading_value)은 float32 정밀도 손실 방지를 위해 float64로 통일함.
+# ==============================================================================
+
+pipeline:
+  schemas:
+    # --------------------------------------------------------------------------
+    # [1] KIS 국내 주가지수 일봉 (KOSPI / KOSDAQ / VKOSPI)
+    # --------------------------------------------------------------------------
+    kis_domestic_index:
+      provider: "KIS"
+      payload_type: "dict"
+      explode_targets: ["output1", "output2"]
+      columns:
+        stck_bsop_date: { name: "trade_date", type: "date" } # 영업 일자
+        prdy_vrss_sign: { name: "price_change_sign", type: "string" } # 전일 대비 부호
+        bstp_nmix_prpr: { name: "close", type: "float32" } # 종가 (업종 지수 현재가)
+        bstp_nmix_oprc: { name: "open", type: "float32" } # 시가
+        bstp_nmix_hgpr: { name: "high", type: "float32" } # 최고가
+        bstp_nmix_lwpr: { name: "low", type: "float32" } # 최저가
+        prdy_nmix: { name: "prev_close", type: "float32" } # 전일 종가
+        bstp_nmix_prdy_ctrt: { name: "change_rate", type: "float32" } # 전일 대비율
+        acml_vol: { name: "volume", type: "float64" } # 누적 거래량 (정밀도 보호)
+        prdy_vol: { name: "prev_volume", type: "float64" } # 전일 거래량
+        acml_tr_pbmn: { name: "trading_value", type: "float64" } # 누적 거래대금 (10조원대 정밀도 보호)
+        futs_prdy_oprc: { name: "futures_prev_open", type: "float32" } # 선물 전일 시가
+        futs_prdy_hgpr: { name: "futures_prev_high", type: "float32" } # 선물 전일 최고가
+        futs_prdy_lwpr: { name: "futures_prev_low", type: "float32" } # 선물 전일 최저가
+
+    # --------------------------------------------------------------------------
+    # [2] KIS 해외 주가지수 및 해외 환율 일봉 (FHKST03030100, ovrs_nmix_*)
+    # --------------------------------------------------------------------------
+    kis_overseas_index:
+      provider: "KIS"
+      payload_type: "dict"
+      explode_targets: ["output1", "output2"]
+      columns:
+        stck_bsop_date: { name: "trade_date", type: "date" } # 영업 일자
+        prdy_vrss_sign: { name: "price_change_sign", type: "string" } # 전일 대비 부호
+        ovrs_nmix_prpr: { name: "close", type: "float32" } # 종가
+        ovrs_nmix_oprc: { name: "open", type: "float32" } # 시가
+        ovrs_nmix_hgpr: { name: "high", type: "float32" } # 고가
+        ovrs_nmix_lwpr: { name: "low", type: "float32" } # 저가
+        ovrs_nmix_prdy_clpr: { name: "prev_close", type: "float32" } # 전일 종가
+        ovrs_nmix_prdy_vrss: { name: "change_price", type: "float32" } # 전일 대비 변동폭
+        prdy_ctrt: { name: "change_rate", type: "float32" } # 전일 대비율
+        acml_vol: { name: "volume", type: "float64" } # 누적 거래량
+        prdy_vol: { name: "prev_volume", type: "float64" } # 전일 거래량
+
+    # --------------------------------------------------------------------------
+    # [3] KIS 해외 원자재·상품 근월물 일봉 (FHKST03030100, ovrs_prod_*)
+    # --------------------------------------------------------------------------
+    kis_overseas_commodity:
+      provider: "KIS"
+      payload_type: "dict"
+      explode_targets: ["output1", "output2"]
+      columns:
+        stck_bsop_date: { name: "trade_date", type: "date" } # 영업 일자
+        prdy_vrss_sign: { name: "price_change_sign", type: "string" } # 전일 대비 부호
+        ovrs_prod_prpr: { name: "close", type: "float32" } # 종가
+        ovrs_prod_oprc: { name: "open", type: "float32" } # 시가
+        ovrs_prod_hgpr: { name: "high", type: "float32" } # 고가
+        ovrs_prod_lwpr: { name: "low", type: "float32" } # 저가
+        ovrs_prod_prdy_clpr: { name: "prev_close", type: "float32" } # 전일 종가
+        ovrs_prod_prdy_vrss: { name: "change_price", type: "float32" } # 전일 대비 변동폭
+        prdy_ctrt: { name: "change_rate", type: "float32" } # 전일 대비율
+        acml_vol: { name: "volume", type: "float64" } # 누적 거래량
+        prdy_vol: { name: "prev_volume", type: "float64" } # 전일 거래량
+
+    # --------------------------------------------------------------------------
+    # [4] FRED 거시경제 시계열 공통
+    # --------------------------------------------------------------------------
+    fred_series:
+      provider: "FRED"
+      payload_type: "dict"
+      explode_targets: ["observations"]
+      columns:
+        date: { name: "trade_date", type: "date" }
+        value: { name: "value", type: "float32" }
+
+    # --------------------------------------------------------------------------
+    # [5] ECOS 한국은행 경제통계 시계열 공통
+    # --------------------------------------------------------------------------
+    ecos_series:
+      provider: "ECOS"
+      payload_type: "dict"
+      explode_targets: ["StatisticSearch.row"]
+      columns:
+        TIME: { name: "trade_date", type: "date" }
+        DATA_VALUE: { name: "value", type: "float32" }
+
+    # --------------------------------------------------------------------------
+    # [6] UPBIT 가상자산 일봉 캔들 공통
+    # --------------------------------------------------------------------------
+    upbit_candle:
+      provider: "UPBIT"
+      payload_type: "list" # 최상위 JSON 배열 응답 (기존 매직 문자열 "0" 제거)
+      explode_targets: []
+      columns:
+        candle_date_time_kst: { name: "trade_date", type: "date" } # KST 기준 일봉 날짜
+        opening_price: { name: "open", type: "float32" } # 시가
+        high_price: { name: "high", type: "float32" } # 고가
+        low_price: { name: "low", type: "float32" } # 저가
+        trade_price: { name: "close", type: "float32" } # 종가
+        prev_closing_price: { name: "prev_close", type: "float32" } # 전일 종가
+        change_price: { name: "change_price", type: "float32" } # 전일 대비 변동 금액
+        change_rate: { name: "change_rate", type: "float32" } # 전일 대비 변동률
+        candle_acc_trade_price: { name: "trading_value", type: "float64" } # 누적 거래대금
+        candle_acc_trade_volume: { name: "volume", type: "float64" } # 누적 거래량
+
+    # --------------------------------------------------------------------------
+    # [7~10] 향후 활성화 예정 자산군 스키마 초안 (equity / derivatives)
+    # --------------------------------------------------------------------------
+    kis_domestic_equity:
+      provider: "KIS"
+      payload_type: "dict"
+      explode_targets: ["output2"] # TODO: KIS 국내 개별주식 API 활성화 전 응답 필드 확정 필요
+      columns:
+        stck_bsop_date: { name: "trade_date", type: "date" }
+        stck_oprc: { name: "open", type: "float32" }
+        stck_hgpr: { name: "high", type: "float32" }
+        stck_lwpr: { name: "low", type: "float32" }
+        stck_clpr: { name: "close", type: "float32" }
+        acml_vol: { name: "volume", type: "float64" }
+        acml_tr_pbmn: { name: "trading_value", type: "float64" }
+
+    kis_overseas_equity:
+      provider: "KIS"
+      payload_type: "dict"
+      explode_targets: ["output2"] # TODO: KIS 해외 개별주식 API 활성화 전 응답 필드 확정 필요
+      columns:
+        xymd: { name: "trade_date", type: "date" }
+        open: { name: "open", type: "float32" }
+        high: { name: "high", type: "float32" }
+        low: { name: "low", type: "float32" }
+        clos: { name: "close", type: "float32" }
+        tvol: { name: "volume", type: "float64" }
+        tamt: { name: "trading_value", type: "float64" }
+
+    kis_domestic_derivatives:
+      provider: "KIS"
+      payload_type: "dict"
+      explode_targets: ["output2"] # TODO: KIS 국내 선물/옵션 API 활성화 전 응답 필드 확정 필요
+      columns:
+        stck_bsop_date: { name: "trade_date", type: "date" }
+        futs_oprc: { name: "open", type: "float32" }
+        futs_hgpr: { name: "high", type: "float32" }
+        futs_lwpr: { name: "low", type: "float32" }
+        futs_prpr: { name: "close", type: "float32" }
+        acml_vol: { name: "volume", type: "float64" }
+        acml_tr_pbmn: { name: "trading_value", type: "float64" }
+
+    kis_overseas_derivatives:
+      provider: "KIS"
+      payload_type: "dict"
+      explode_targets: ["output2"] # TODO: KIS 해외 선물/옵션 API 활성화 전 응답 필드 확정 필요
+      columns:
+        data_date: { name: "trade_date", type: "date" }
+        open_price: { name: "open", type: "float32" }
+        high_price: { name: "high", type: "float32" }
+        low_price: { name: "low", type: "float32" }
+        last_price: { name: "close", type: "float32" }
+        vol: { name: "volume", type: "float64" }
