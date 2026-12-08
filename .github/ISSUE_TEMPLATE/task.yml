@@ -19,7 +19,7 @@ body:
     attributes:
       label: "2. 연관 스프린트 및 브랜치 (Sprint & Branch)"
       description: "소속 스프린트와 작업 브랜치명을 기입합니다."
-      placeholder: "[Sprint X](URL) | feat/#이슈번호-기능요약"
+      placeholder: "[Sprint X](URL) | `feature/#이슈번호-기능요약`"
     validations:
       required: false
 

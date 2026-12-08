@@ -16,7 +16,7 @@ AssetMind는 오프라인 예측 모델링에서 그치지 않고 **데이터 �
 - **Medallion ETL 파이프라인:** 4개 기관(KIS · ECOS · FRED · Upbit) 190개 시계열 수집, Bronze(JSONL+Zstd) · Silver(Parquet) · Gold 마트 적재, Pydantic v2 스키마 검증, 단위·통합 테스트 175건 통과
 - **피처 · 모델링 · XAI 검증:** 10단계 통계 피처 선별, 8종 ML/DL 벤치마크(Walk-Forward CV · 수축 샤프 비율(Deflated Sharpe Ratio, DSR) · Purged 블록 부트스트랩), 샤플리 가산 설명(SHapley Additive exPlanations, SHAP) 가산성 검증 및 방어형 거버넌스 오프라인 백테스트
 
-### Target Expansion (진행 예정)
+### Target Expansion (진행 중 · 예정)
 - **Release 1.0:** KOSPI 기준 확장형 코어 · 3단계 거버넌스(공격·일반·방어) · 자동 모의투자 봇 경량 배포
 - **Release 2.0:** 소형 거대언어모델(Small Large Language Model, sLLM)+검색 증강 생성(Retrieval-Augmented Generation, RAG) 기반 일간 리스크·원인 진단 에이전트 및 SQL 사후 오차 대시보드
 - **Release 3.0:** 다종목(개별 종목·ETF) 패널 확장 및 동적 국면 분류(DeepAE+스튜던트-t 은닉 마르코프 모델(Student-t Hidden Markov Model, t-HMM)) 기반 2계층 거버넌스 고도화
@@ -32,7 +32,7 @@ flowchart LR
         B --> C["Feature · 8-Model ML/DL · SHAP · Offline Backtest"]
     end
 
-    subgraph R1["Release 1.0 (Planned)"]
+    subgraph R1["Release 1.0 (In Progress)"]
         D["Inference & 3-Tier Governance (Aggressive · Normal · Defensive)"]
         E["1-Step Trading Bot (PAPER Default) & Ops DB Logs"]
         D --> E
@@ -76,12 +76,12 @@ poetry run pytest tests -m "not slow" --cov=src --cov-report=term-missing
 
 > 각 릴리즈·스프린트 착수 시 [GitHub Discussions](https://github.com/junsu0302/AssetMind/discussions)에 상세 계획과 실행 로그를 등록하고, 아래 표에 검증된 링크를 순차 연결합니다.
 
-### Release v1.0 — KOSPI 확장형 코어 · 3단계 거버넌스 · 자동 모의투자 봇 *(예정)*
+### [Release v1.0](https://github.com/junsu0302/AssetMind/discussions/1) — KOSPI 확장형 코어 · 3단계 거버넌스 · 자동 모의투자 봇 *(진행 중 · 2026.12.09 ~ 2027.01.17)*
 
 | Sprint | 핵심 목표 | 상태 | Log |
 | :--- | :--- | :---: | :---: |
-| **Sprint 1** | 1인 체제 리팩토링, AWS 비용 경량화, 4개 API 데이터 보강·확보, ETL/전처리 선행 편향(Look-ahead Bias)·무결성 수정 | 예정 | - |
-| **Sprint 2** | 18종 데이터셋 정리·호라이즌 모듈화, 추론 파이프라인 신설, 모델 과적합 검증(DSR·Purged 부트스트랩) 고도화 | 예정 | - |
+| **Sprint 1** | 1인 체제 루트·의존성 정비, ETL·전처리 시점 정렬·무결성 강화, 4개 API 수집기 확장·누락 지표 보강, Airflow·미사용 DB 제거 및 AWS 경량 배치 | 진행 중 | [Sprint 1](https://github.com/junsu0302/AssetMind/discussions/2) |
+| **Sprint 2** | 18종 데이터셋·호라이즌 모듈화, 파생 피처 정비 및 추론 파이프라인 신설, 모델 과적합 검증(DSR·Purged 부트스트랩) 고도화 | 예정 | - |
 | **Sprint 3** | 3단계 거버넌스(공격·일반·방어(최대 낙폭(Maximum Drawdown, MDD))), 1-Step 트레이딩 시스템, 모의/실투자 전환형 봇 배포 및 DB 로깅 | 예정 | - |
 
 ### Upcoming Releases
