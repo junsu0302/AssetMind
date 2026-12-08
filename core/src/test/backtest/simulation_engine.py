@@ -1,4 +1,5 @@
-from typing import Any, Dict, List, Optional, Tuple
+import logging
+from typing import Any, Dict, Optional, Tuple
 import numpy as np
 import pandas as pd
 
@@ -209,8 +210,8 @@ def _resolve_asset_series(
             prices = kospi_benchmark_series.reindex(action_index).ffill().bfill()
             asset_returns = prices.pct_change().fillna(0.0)
             return prices.rename("price"), asset_returns.rename("asset_return")
-    except Exception:
-        pass
+    except Exception as exc:
+        logging.getLogger(__name__).debug("KOSPI 벤치마크 수집 실패로 수익률 복원 폴백: %s", exc)
 
     # 3. 실측 타깃 수익률 기반 복원 (수정: % 스케일 정규화 및 20일 복리 분해)
     if target_returns is not None and not target_returns.empty:

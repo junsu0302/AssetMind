@@ -1,0 +1,66 @@
+title: "[Experiment] <실험 주제 요약> (<Adopted | Rejected>)"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        피처 엔지니어링, 데이터셋, 모델링, 과적합 검증, 거버넌스 및 에이전트 성능 개선 실험의 가설, 평가지표 비교, 채택·기각 사유를 기록합니다.
+        *(기각된 실험도 과적합·비용 방지 근거로 가치가 높으므로 정량 수치와 함께 기록합니다.)*
+
+  - type: dropdown
+    id: verdict
+    attributes:
+      label: "1. 최종 판정 (Verdict)"
+      description: "실험 검증 결과에 따른 프로덕션 반영 여부를 선택합니다."
+      options:
+        - "Adopted (채택 — 유의미한 성능·안정성 개선)"
+        - "Rejected (기각 — 성능 미달 또는 과적합/비용 과다)"
+        - "Follow-up Required (추가 검증 필요)"
+      default: 0
+    validations:
+      required: true
+
+  - type: input
+    id: reference
+    attributes:
+      label: "2. 연관 작업 (References)"
+      description: "연관 스프린트 디스커션 링크와 실험 코드/PR 번호를 기입합니다."
+      placeholder: "[Sprint X](URL) | #PR_번호"
+    validations:
+      required: true
+
+  - type: textarea
+    id: hypothesis-setup
+    attributes:
+      label: "3. 실험 가설 및 설계 (Hypothesis & Setup)"
+      description: "검증 가설, 시계열 분할·선행 편향(Look-ahead Bias) 통제 방식, 변경 변인 및 평가지표를 명시합니다."
+      value: |
+        - **가설 (Hypothesis):** <변경 사항 적용 시 기대되는 정량 지표·리스크 변화>
+        - **데이터 / 분할 및 누수 통제:** <기간, Walk-Forward/Purged Gap, Holdout 격리 여부>
+        - **변경 변인:** <Baseline 대비 변경한 피처, 전처리, 모델, 과적합 게이트, 거버넌스 규칙>
+        - **평가 지표:** <주 지표(예: Rank IC, Sharpe, MDD) 및 보조 지표(지연시간·비용)>
+    validations:
+      required: true
+
+  - type: textarea
+    id: results
+    attributes:
+      label: "4. 실험 결과 비교 (Results)"
+      description: "동일한 검증 기준에서 Baseline 대비 정량적 수치 변화와 운영 비용을 기록합니다."
+      value: |
+        | 구분 | <주 지표 1> | <주 지표 2> | 과적합/안정성 (DSR·Bootstrap 등) | 추론·운영 비용 |
+        | :--- | :--- | :--- | :--- | :--- |
+        | **Baseline** | <수치> | <수치> | <수치> | <시간/메모리> |
+        | **Experiment** | <수치> (<증감>) | <수치> (<증감>) | <수치> | <시간/메모리> |
+    validations:
+      required: true
+
+  - type: textarea
+    id: conclusion
+    attributes:
+      label: "5. 결과 해석 및 프로덕션 반영 (Conclusion)"
+      description: "성능 변화 또는 실패 원인의 통계적·도메인 해석과 배포 파이프라인 반영 내역을 정리합니다."
+      value: |
+        - **결과 해석:** <정량적·통계적 원인 분석>
+        - **반영 / 후속 조치:** <프로덕션 반영 내역 또는 기각 후 차기 대안>
+    validations:
+      required: true

@@ -55,6 +55,26 @@ ipykernel = "^7.2.0"
 pythonpath = [
   "."
 ]
+testpaths = [
+  "tests"
+]
 markers = [
   "slow: 무거운 모델 학습·파이프라인 통합 테스트",
+]
+
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint]
+# 스타일(UP·I·E501)은 제외하고 실제 버그·결함·보안 핵심 규칙만 CI 및 에이전트 공통 기준으로 적용
+select = [
+  "E4",      # import 구문 오류
+  "E7",      # 문장 구조 오류
+  "E9",      # 런타임·구문 오류
+  "F",       # Pyflakes (미정의 심볼, 미사용 import·변수 등)
+  "B006",    # 함수 인자 가변 기본값
+  "B007",    # 미사용 루프 변수
+  "B008",    # 기본 인자 내 함수 호출
+  "S110",    # try-except-pass 예외 삼킴
+  "RUF012",  # 클래스 변수 가변 기본값
 ]

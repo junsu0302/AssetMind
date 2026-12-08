@@ -1,0 +1,59 @@
+title: "[Sprint X] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        최대 2주 단위의 스프린트 계획과 완료 조건(Definition of Done, DoD)을 등록합니다.
+        진행 중 병합된 PR과 핵심 의사결정·실험·트러블슈팅 링크는 댓글로 연동합니다.
+
+  - type: textarea
+    id: metadata
+    attributes:
+      label: "1. 기본 정보 (Metadata)"
+      description: "스프린트 기간과 소속 릴리즈 디스커션 링크를 기입합니다."
+      value: |
+        - **기간:** YYYY.MM.DD ~ YYYY.MM.DD (최대 2주)
+        - **소속 릴리즈:** [Release vX.Y](Release_Discussion_URL)
+    validations:
+      required: true
+
+  - type: textarea
+    id: mvp-dod
+    attributes:
+      label: "2. 목표 및 완료 조건 (Goal & DoD)"
+      description: "이번 스프린트의 핵심 산출물과 객관적 완료 기준(DoD)을 작성합니다."
+      value: |
+        - **핵심 산출물:** <이번 스프린트 내 완수할 핵심 결과물>
+        - **완료 조건 (DoD):**
+          - [ ] <검증 가능한 기능·데이터·모델 완료 기준 1>
+          - [ ] <검증 가능한 운영·배포 완료 기준 2>
+          - [ ] CI(`ruff`, `pytest`, 보안·위생 체크) 통과 및 타겟 브랜치 병합 완료
+    validations:
+      required: true
+
+  - type: textarea
+    id: tasks
+    attributes:
+      label: "3. 세부 작업 (Tasks)"
+      description: "세부 실행 태스크를 나열하고 완료 시 PR 번호(`#PR_번호`)를 매핑합니다."
+      value: |
+        - [ ] <세부 작업 항목 1> (`#PR_번호`)
+        - [ ] <세부 작업 항목 2> (`#PR_번호`)
+        - [ ] <세부 작업 항목 3> (`#PR_번호`)
+    validations:
+      required: true
+
+  - type: textarea
+    id: result-summary
+    attributes:
+      label: "4. 결과 요약 (Result Summary)"
+      description: "스프린트 시작 시에는 기본값을 유지하고, 종료 시 게시글 편집(Edit)으로 최종 성과를 기록합니다."
+      value: |
+        - **달성 현황:** 진행 중 *(종료 시 DoD 달성 여부 및 이월 항목 업데이트)*
+        - **주요 성과:** -
+
+        ---
+        > **실행 로그 댓글 연동 규격 (핵심 작업만 선별 기록)**
+        > - `[PR] #번호 <작업 요약> — 관련 문서: [Decision](URL) / [Experiment](URL) / [Troubleshooting](URL)`
+    validations:
+      required: false

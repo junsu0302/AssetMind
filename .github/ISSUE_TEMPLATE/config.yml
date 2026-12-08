@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: "GitHub Discussions (Release / Sprint / Decision / Experiment / Troubleshooting)"
+    url: https://github.com/junsu0302/AssetMind/discussions
+    about: "릴리즈 계획, 스프린트 로그, ADR 의사결정, 정량 실험 및 장애 RCA는 Discussions에서 관리합니다."

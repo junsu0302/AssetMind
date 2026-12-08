@@ -1,0 +1,47 @@
+name: "개발 작업 (Task)"
+description: "기능 개발, 리팩토링, 데이터·모델링, 인프라 구축 작업을 등록합니다."
+title: "[<Tag>] "
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: "1. 목표 (Goal)"
+      description: "작업의 핵심 목표 1문장 요약과 시스템·파이프라인 관점의 기대 효과를 기술합니다."
+      value: |
+        **"<핵심 목표 1문장 요약>"**
+
+        - <파이프라인·모델·운영 관점에서의 역할 및 기대 효과>
+    validations:
+      required: true
+
+  - type: input
+    id: sprint-ref
+    attributes:
+      label: "2. 연관 스프린트 및 브랜치 (Sprint & Branch)"
+      description: "소속 스프린트와 작업 브랜치명을 기입합니다."
+      placeholder: "[Sprint X](URL) | feat/#이슈번호-기능요약"
+    validations:
+      required: false
+
+  - type: textarea
+    id: tasks
+    attributes:
+      label: "3. 세부 태스크 (Tasks)"
+      description: "수행할 작업 단위를 체크리스트로 작성합니다."
+      value: |
+        - [ ] <세부 작업 내용 1>
+        - [ ] <세부 작업 내용 2>
+        - [ ] <세부 작업 내용 3>
+    validations:
+      required: true
+
+  - type: textarea
+    id: dod
+    attributes:
+      label: "4. 완료 조건 (Definition of Done)"
+      description: "이슈 종료 여부를 객관적으로 판별할 수 있는 검증 기준을 명시합니다."
+      value: |
+        - [ ] <기능·정량 검증 기준>
+        - [ ] 단위·통합 테스트(`pytest`) 및 정적 검사(`ruff`) 통과
+    validations:
+      required: true

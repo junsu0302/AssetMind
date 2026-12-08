@@ -330,9 +330,6 @@ def plot_dynamic_rolling_shap(
     effective_benchmark_series: Optional[pd.Series] = (
         kospi_series if kospi_series is not None else shap_result.benchmark_series
     )
-    effective_events: Optional[List[Tuple[Union[int, Any], str]]] = (
-        event_benchmarks if event_benchmarks is not None else shap_result.stress_events
-    )
 
     has_benchmark: bool = effective_benchmark_series is not None
     effective_figure_size = figsize or figure_size or (

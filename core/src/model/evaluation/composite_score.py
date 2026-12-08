@@ -1,4 +1,4 @@
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, Optional, Union
 import numpy as np
 import pandas as pd
 
@@ -13,11 +13,7 @@ from src.model.evaluation.criteria import (
     check_ml_validity_gate,
     check_statistical_gate,
 )
-from src.model.evaluation.schema import (
-    EvaluationLayer,
-    EvaluationMetric,
-    METRIC_REGISTRY,
-)
+from src.model.evaluation.schema import EvaluationMetric
 
 
 # ==============================================================================
@@ -162,7 +158,6 @@ def _calculate_score(
         pd.DataFrame: 계층별 점수 및 최종 composite_score로 정렬된 DataFrame.
     """
     df = qualified_metrics_df.copy()
-    safe_std: float = target_std if (target_std > 0.0 and np.isfinite(target_std)) else 1.0
 
     # [설계 의도] Layer 1. 기계학습 기본 방향성 (50% 미달 시 [-1.0, 0.0) 연속 감점 부과 벡터 연산)
     norm_mda = np.clip((df.get(EvaluationMetric.MDA.value, 0.50) - 0.50) / 0.15, -1.0, 1.5)

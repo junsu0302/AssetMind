@@ -1,5 +1,4 @@
-from typing import Dict, Optional, Tuple, Union, Any
-import numpy as np
+from typing import Optional, Any
 import pandas as pd
 
 from src.statistics.error_control.power_analysis import (

@@ -1,0 +1,63 @@
+title: "[Decision] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        아키텍처, 데이터 파이프라인, 거버넌스 정책, 배포·인프라 설계의 의사결정 배경과 트레이드오프 근거(아키텍처 의사결정 기록(Architecture Decision Record, ADR))를 기록합니다.
+        *(단순 리팩토링은 생략하고, 구조적 영향이 큰 결정만 선별 기록합니다.)*
+
+  - type: dropdown
+    id: status
+    attributes:
+      label: "1. 상태 (Status)"
+      description: "현재 의사결정의 상태를 선택합니다."
+      options:
+        - "Accepted (채택)"
+        - "Proposed (제안/검토 중)"
+        - "Superseded (변경/대체됨)"
+      default: 0
+    validations:
+      required: true
+
+  - type: input
+    id: reference
+    attributes:
+      label: "2. 연관 작업 (References)"
+      description: "연관 스프린트 디스커션 링크와 PR 번호를 기입합니다."
+      placeholder: "[Sprint X](URL) | #PR_번호"
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: "3. 배경 및 제약 조건 (Context)"
+      description: "의사결정이 필요한 기술적·구조적 배경과 제약 조건(비용, 일정, 1인 운영, 데이터 무결성 등)을 작성합니다."
+      placeholder: "해결해야 할 문제 상황과 제약 조건을 간결히 기술하세요."
+    validations:
+      required: true
+
+  - type: textarea
+    id: options
+    attributes:
+      label: "4. 검토 대안 비교 (Options Considered)"
+      description: "비교 검토한 대안들의 장단점과 리스크를 표로 정리합니다."
+      value: |
+        | 대안 | 장점 (Pros) | 단점 및 리스크 (Cons) |
+        | :--- | :--- | :--- |
+        | **Option A: <대안명>** | <장점 요약> | <단점 및 리스크 요약> |
+        | **Option B: <대안명>** | <장점 요약> | <단점 및 리스크 요약> |
+    validations:
+      required: true
+
+  - type: textarea
+    id: decision-rationale
+    attributes:
+      label: "5. 최종 결정 및 운영 영향 (Decision & Ops Impact)"
+      description: "채택한 대안의 판단 근거와 실제 배포·운용 비용·유지보수에 미치는 영향을 명시합니다."
+      value: |
+        - **채택안:** <최종 선택 대안>
+        - **결정 근거:** <성능, 복잡도, 정량 검증, 일정 등 핵심 근거>
+        - **운영·비용 영향:** <AWS 비용, 배포 안정성, 롤백/유지보수 영향 및 감수할 제약>
+    validations:
+      required: true

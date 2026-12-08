@@ -1,0 +1,54 @@
+name: "운영 장애 / 버그 (Incident & Bug)"
+description: "배포 운영 중 발생한 장애, 데이터 정합성·선행 편향 결함, 트레이딩 봇 주문 이상을 등록합니다."
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: severity
+    attributes:
+      label: "1. 심각도 (Severity)"
+      description: "운영·주문·데이터 무결성에 미치는 영향 수준을 선택합니다."
+      options:
+        - "P0 — Critical (주문 오동작 / 자금·시크릿 유출 위험 / 즉시 봇 중단 필요)"
+        - "P1 — High (일간 배치 실패 / 선행 편향·데이터 오염)"
+        - "P2 — Medium (성능 저하 / 비핵심 모듈 오류)"
+      default: 1
+    validations:
+      required: true
+
+  - type: dropdown
+    id: environment
+    attributes:
+      label: "2. 발생 환경 (Environment)"
+      options:
+        - "Production — Paper Trading"
+        - "Production — Live Trading"
+        - "Production — Daily Batch"
+        - "Local / CI"
+      default: 0
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: "3. 현상 및 재현 조건 (Symptom & Reproduction)"
+      description: "발생 시각, 에러 로그, 비정상 데이터·주문 내역과 재현 조건을 작성합니다."
+      value: |
+        - **발생 시각 / 모듈:** <YYYY-MM-DD HH:MM / 파일 또는 배치명>
+        - **에러 로그 / 현상:** <핵심 로그 또는 이상 수치>
+        - **영향 범위:** <누락 거래일, 영향 종목, 미체결·중복 주문 여부>
+    validations:
+      required: true
+
+  - type: textarea
+    id: mitigation
+    attributes:
+      label: "4. 긴급 완화 조치 및 후속 처리 (Mitigation & Follow-up)"
+      description: "즉시 수행한 완화 조치(봇 중지, 롤백 등)와 RCA 디스커션 작성 여부를 체크합니다."
+      value: |
+        - [ ] 긴급 완화 조치 완료 *(해당 시: 봇 Kill Switch / 이전 버전 롤백)*
+        - [ ] 수정 PR 및 회귀 테스트 추가 완료
+        - [ ] P0/P1 장애의 경우 `[Troubleshooting]` Discussion에 RCA 기록 완료
+    validations:
+      required: true

@@ -1,0 +1,71 @@
+title: "[Release vX.Y] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        릴리즈 단위의 목표, MVP 범위(In/Out-of-Scope), 정량 목표 지표, 배포·롤백 전략 및 스프린트 로드맵을 정의합니다.
+
+  - type: textarea
+    id: overview
+    attributes:
+      label: "1. 개요 (Overview)"
+      description: "릴리즈 진행 기간, 연동된 GitHub Milestone 링크, 완료 시 달성 상태를 기입합니다."
+      value: |
+        - **기간:** YYYY.MM.DD ~ YYYY.MM.DD (Sprint X ~ Sprint Y)
+        - **마일스톤:** [Release vX.Y](Milestone_URL)
+        - **목표:** <릴리즈 완료 시 달성할 시스템·모델·운영의 최종 상태>
+    validations:
+      required: true
+
+  - type: textarea
+    id: scope
+    attributes:
+      label: "2. 범위 (Scope)"
+      description: "이번 릴리즈의 필수 구현 범위(In-Scope)와 일정·안정성 관리를 위해 제외한 항목(Out-of-Scope)을 명시합니다."
+      value: |
+        ### In-Scope (MVP)
+        - [ ] <필수 구현 기능 / 파이프라인 / 모델 산출물 1>
+        - [ ] <필수 구현 기능 / 파이프라인 / 모델 산출물 2>
+
+        ### Out-of-Scope
+        - <제외 항목> — <제외 사유 및 차기 이관 버전>
+    validations:
+      required: true
+
+  - type: textarea
+    id: target-metrics
+    attributes:
+      label: "3. 목표 지표 (Target Metrics)"
+      description: "정량 모델·시스템·운용 비용 관점에서 객관적으로 계측 가능한 목표 지표를 정의합니다."
+      value: |
+        | 구분 | 평가 지표 (Metric) | 기준치 (Baseline) | 목표치 (Target) | 검증 방법 |
+        | :--- | :--- | :--- | :--- | :--- |
+        | **Data / ML** | <예: Holdout Rank IC / MDD> | <기준 수치> | <목표 수치> | <평가 데이터셋 및 측정 방식> |
+        | **System / Cost** | <예: 월 AWS 비용 / 배치 성공률> | <기준 수치> | <목표 수치> | <실운영 로그 및 계측 도구> |
+    validations:
+      required: true
+
+  - type: textarea
+    id: deployment-rollback
+    attributes:
+      label: "4. 배포 및 롤백 전략 (Deployment & Rollback)"
+      description: "실제 배포 대상 환경, 운용 모드(PAPER/LIVE) 격리 및 장애 발생 시 롤백 절차를 명시합니다."
+      value: |
+        - **배포 대상 환경:** <예: AWS 경량 인스턴스 / 배치 스케줄러 / S3>
+        - **운용 모드 및 안전장치:** <예: `PAPER` 기본 고정, 비재시도 주문 경로, Kill Switch 한도>
+        - **롤백 절차:** <장애 시 직전 안정 태그/모델 아티팩트 버전 복구 및 봇 일시 중단 절차>
+    validations:
+      required: true
+
+  - type: textarea
+    id: roadmap
+    attributes:
+      label: "5. 스프린트 로드맵 (Sprint Breakdown)"
+      description: "릴리즈를 구성하는 최대 2주 단위 스프린트 일정과 핵심 산출물을 매핑합니다."
+      value: |
+        | 스프린트 | 기간 | 핵심 산출물 (Deliverable) | 완료 기준 (DoD) |
+        | :--- | :--- | :--- | :--- |
+        | **Sprint X** | MM.DD ~ MM.DD | <핵심 산출물> | <검증 기준> |
+        | **Sprint Y** | MM.DD ~ MM.DD | <핵심 산출물> | <검증 기준> |
+    validations:
+      required: true

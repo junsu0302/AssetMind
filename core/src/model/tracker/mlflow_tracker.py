@@ -1,7 +1,7 @@
 import datetime
 import logging
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 import matplotlib.pyplot as plt
 import pandas as pd
 import mlflow
@@ -221,8 +221,12 @@ class MLflowTracker:
                     # [설계 의도] 1단계: 모델 컨테이너 존재 여부 확인 및 생성 (기존 등록 시 예외 안전 무시)
                     try:
                         self.client.create_registered_model(name=registry_model_name)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logging.getLogger(__name__).debug(
+                            "Registered model 기존 존재로 생성 생략(%s): %s",
+                            registry_model_name,
+                            exc,
+                        )
 
                     # [설계 의도] 2단계: 표준 아티팩트 소스 URI 기반 정식 신규 버전 발급
                     source_uri: str = f"runs:/{champ_run_id}/model"

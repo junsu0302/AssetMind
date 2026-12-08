@@ -8,7 +8,7 @@ import pandas as pd
 class ChampionDatasetLoader:
     """AssetMind 챔피언 데이터셋 로드 및 파티션 메타데이터 무결성 검증 클래스."""
 
-    REQUIRED_PARTITION_KEYS: List[str] = ["X_train", "y_train", "X_test", "y_test"]
+    REQUIRED_PARTITION_KEYS: Tuple[str, ...] = ("X_train", "y_train", "X_test", "y_test")
 
     @classmethod
     def load_champion_dataset(

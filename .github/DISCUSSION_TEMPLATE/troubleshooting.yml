@@ -1,0 +1,71 @@
+title: "[Troubleshooting] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        데이터 파이프라인, 선행 편향·정합성 오류, 모델 추론, 트레이딩 봇 주문 및 배포 인프라 운영 중 발생한 장애·병목의 근본 원인 분석(Root Cause Analysis, RCA)과 재발 방지 대책을 기록합니다.
+
+  - type: dropdown
+    id: environment-tier
+    attributes:
+      label: "1. 발생 환경 (Environment)"
+      description: "이슈가 발생한 실행 환경을 선택합니다."
+      options:
+        - "Production — Paper Trading (모의투자 운영)"
+        - "Production — Live Trading (실투자 운영)"
+        - "Production — Data/Inference Batch (일간 배치)"
+        - "Local / CI (개발·테스트)"
+      default: 0
+    validations:
+      required: true
+
+  - type: input
+    id: reference
+    attributes:
+      label: "2. 연관 작업 (References)"
+      description: "연관 스프린트 디스커션 링크, 장애 이슈 및 수정 PR 번호를 기입합니다."
+      placeholder: "[Sprint X](URL) | #이슈_번호 | #PR_번호"
+    validations:
+      required: true
+
+  - type: textarea
+    id: symptom
+    attributes:
+      label: "3. 현상 및 영향 범위 (Symptom & Impact)"
+      description: "핵심 에러 로그, 데이터·지표 이상 수치, 주문/배치 영향 범위를 구체적으로 기술합니다."
+      value: |
+        - **발생 현상:** <에러 메시지, 비정상 수치 또는 병목 지표>
+        - **영향 범위:** <영향받은 데이터 구간, 모델 추론, 모의/실주문 건수 등>
+    validations:
+      required: true
+
+  - type: textarea
+    id: root-cause
+    attributes:
+      label: "4. 근본 원인 분석 (Root Cause Analysis)"
+      description: "원인 특정 과정(로그 추적, 데이터 점검, 프로파일링)과 최종 근본 원인을 기록합니다."
+      value: |
+        - **검증 과정:** <확인한 로그, 데이터 분포, API 응답, 메모리/쿼리 프로파일링>
+        - **근본 원인:** <최종 규명된 장애·오류·누수 발생 원인>
+    validations:
+      required: true
+
+  - type: textarea
+    id: resolution
+    attributes:
+      label: "5. 해결 및 검증 결과 (Resolution & Verification)"
+      description: "적용한 조치와 수정 전·후의 정량적 검증 결과를 명시합니다."
+      value: |
+        - **조치 내역:** <코드 수정, 데이터 재처리/백필, 설정·인프라 변경>
+        - **검증 결과:** <수정 전·후 수치 비교 및 단위·통합 테스트 통과 결과>
+    validations:
+      required: true
+
+  - type: textarea
+    id: prevention
+    attributes:
+      label: "6. 재발 방지 대책 (Prevention)"
+      description: "동일 장애의 재발을 구조적으로 차단하기 위해 추가한 테스트, 가드레일, 모니터링 알림을 기록합니다."
+      placeholder: "예: 회귀 단위 테스트(pytest) 추가, 비재시도 주문 가드레일, 드리프트/배치 실패 알림 추가"
+    validations:
+      required: true

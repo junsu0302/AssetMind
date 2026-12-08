@@ -7,7 +7,7 @@ Author: Senior Software Engineer / Quantitative Researcher
 ================================================================================
 """
 
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd

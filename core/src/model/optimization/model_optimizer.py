@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import logging
 import time
 from typing import Any, Dict, List, Optional, Tuple, Type
 import pandas as pd
@@ -271,8 +272,8 @@ def _detect_execution_device_label(
                 for gpu_id in GPU_BACKEND_IDENTIFIERS
             ):
                 return GPU_DEVICE_LABEL
-    except Exception:
-        pass
+    except Exception as exc:
+        logging.getLogger(__name__).debug("디바이스 자동 탐지 실패로 CPU 폴백: %s", exc)
 
     return CPU_DEVICE_LABEL
 

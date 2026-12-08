@@ -2,7 +2,6 @@ import copy
 import os
 from typing import Any, Dict, Optional, Union
 import joblib
-import pandas as pd
 
 
 def save_champion_dataset(

@@ -1,6 +1,6 @@
 import copy
 import time
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Tuple, Union
 import numpy as np
 import pandas as pd
 from tqdm import tqdm

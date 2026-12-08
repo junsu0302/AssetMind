@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import logging
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple, Type
 import numpy as np
@@ -10,7 +11,7 @@ from scipy import stats
 
 from src.model.core.base.abstract_regressor import AbstractRegressor
 from src.dataset.walk_forward_splitter import WalkForwardSplitter
-from src.model.evaluation.composite_score import compute_layer_scores, get_trial_score
+from src.model.evaluation.composite_score import compute_layer_scores
 from src.model.evaluation.criteria import Weights
 from src.model.evaluation.schema import EvaluationMetric
 from src.model.evaluation.model_evaluator import ModelEvaluator
@@ -212,8 +213,8 @@ class WalkForwardOptimizer:
 
             if warmstart_params:
                 study.enqueue_trial(warmstart_params)
-        except Exception:
-            pass
+        except Exception as exc:
+            logging.getLogger(__name__).debug("Warm-start 파라미터 큐잉 생략: %s", exc)
 
         objective_fn = self._create_objective(
             X_train=X_train,

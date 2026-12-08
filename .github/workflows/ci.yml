@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+  pull_request:
+    branches:
+      - main
+      - develop
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  security-and-hygiene:
+    name: Secret & Artifact Hygiene Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Block tracked secret files (.env / private keys)
+        run: |
+          SECRET_FILES=$(git ls-files | grep -E '(^|/)\.env(\.[^.]+)?$|\.(pem|key|p12|jks)$' | grep -vE '\.env\.(example|template|sample)$' || true)
+          if [ -n "$SECRET_FILES" ]; then
+            echo "::error::Tracked secret or key files detected:"
+            echo "$SECRET_FILES"
+            exit 1
+          fi
+
+      - name: Block newly added binary/coverage artifacts in PR
+        if: github.event_name == 'pull_request'
+        run: |
+          CHANGED_FORBIDDEN=$(git diff --name-only --diff-filter=AM "origin/${{ github.base_ref }}...HEAD" | grep -E '(^|/)\.coverage$|\.(pkl|pt|pth|ckpt)$|notebooks/logs/' || true)
+          if [ -n "$CHANGED_FORBIDDEN" ]; then
+            echo "::error::Forbidden binary, coverage, or notebook log artifacts added in PR:"
+            echo "$CHANGED_FORBIDDEN"
+            exit 1
+          fi
+
+  lint-and-test:
+    name: Lint (Ruff) & Test (Pytest)
+    runs-on: ubuntu-latest
+    # Note: Sprint 1 디렉토리 리팩토링으로 pyproject.toml을 루트로 이동할 경우 working-directory를 '.'로 변경하세요.
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Poetry
+        run: |
+          python -m pip install --upgrade pip
+          pip install "poetry>=2.0.0,<3.0.0"
+          poetry config virtualenvs.in-project true
+
+      - name: Cache Poetry virtualenv
+        id: cache-venv
+        uses: actions/cache@v4
+        with:
+          path: core/.venv
+          key: venv-${{ runner.os }}-py312-${{ hashFiles('core/poetry.lock') }}
+
+      - name: Install dependencies
+        if: steps.cache-venv.outputs.cache-hit != 'true'
+        run: poetry install --no-root --no-interaction --no-ansi
+
+      - name: Run Ruff static lint
+        run: poetry run ruff check src tests
+
+      - name: Run Pytest (unit & fast integration)
+        run: poetry run pytest tests -m "not slow" --cov=src --cov-report=term-missing
