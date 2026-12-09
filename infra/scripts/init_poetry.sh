@@ -1,6 +1,10 @@
 #!/bin/bash
 set -e # 에러 발생 시 즉시 종료
 
+SCRIPT_DIR="$( cd "$( dirname "$0" )" && pwd )"
+PROJECT_ROOT="${SCRIPT_DIR}/../.."
+cd "${PROJECT_ROOT}"
+
 echo "📦 Poetry 환경 초기화를 시작합니다..."
 
 # 1. Poetry 설치 여부 확인

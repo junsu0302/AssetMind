@@ -64,10 +64,9 @@ flowchart LR
 ## 4. Local Verification
 
 ```bash
-cd core
 poetry install --no-root --no-interaction
-poetry run ruff check src tests
-poetry run pytest tests -m "not slow" --cov=src --cov-report=term-missing
+poetry run ruff check core/src core/tests infra/dags infra/scripts
+poetry run pytest core/tests -m "not slow" --cov=src --cov-report=term-missing
 ```
 
 ---

@@ -3,7 +3,7 @@ set -euo pipefail
 
 # 스크립트 위치가 어디서 실행되든 정확한 경로를 찾기 위해 변수 설정
 SCRIPT_DIR="$( cd "$( dirname "$0" )" && pwd )"
-PROJECT_ROOT="${SCRIPT_DIR}/.."
+PROJECT_ROOT="${SCRIPT_DIR}/../.."
 
 echo "🚀 전체 시스템 셋업 및 테스트를 시작합니다."
 
@@ -23,7 +23,7 @@ sleep 10
 
 # 4. 컨테이너 내부에서 단위·통합 테스트 실행
 echo "🧪 Docker 컨테이너 내부에서 테스트를 수행합니다..."
-if docker compose exec -T data-pipeline python -m pytest -v -s tests/unit tests/integration; then
+if docker compose exec -T data-pipeline python -m pytest -v -s core/tests/unit core/tests/integration; then
   echo "------------------------------------------------"
   echo "✅ 모든 테스트가 성공적으로 완료되었습니다!"
   echo "📡 MinIO Console: http://localhost:9001 (ID/PW 확인: .env)"

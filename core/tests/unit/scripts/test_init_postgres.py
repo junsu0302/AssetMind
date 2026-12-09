@@ -1,8 +1,8 @@
-"""scripts.init_postgres 순수 연결 스펙 매핑 및 시크릿 누락 Fail-Fast 단위 테스트."""
+"""infra.scripts.init_postgres 순수 연결 스펙 매핑 및 시크릿 누락 Fail-Fast 단위 테스트."""
 
 import pytest
 
-from scripts import init_postgres
+from infra.scripts import init_postgres
 from src.config import PostgresSettings
 from src.exceptions import AriaError, ConfigurationError
 

@@ -53,10 +53,12 @@ ipykernel = "^7.2.0"
 
 [tool.pytest.ini_options]
 pythonpath = [
-  "."
+  "core",
+  ".",
+  "infra",
 ]
 testpaths = [
-  "tests"
+  "core/tests",
 ]
 markers = [
   "slow: 무거운 모델 학습·파이프라인 통합 테스트",
