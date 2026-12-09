@@ -1,0 +1,47 @@
+# OS & IDE
+.DS_Store
+.vscode/
+.idea/
+
+# Secrets & Environment
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.jks
+
+# Python, Poetry, Lint & Test Artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+*.egg-info/
+dist/
+build/
+
+# Web / Node (apps/web)
+node_modules/
+.next/
+out/
+
+# Local Runtime Data & Infrastructure Volumes
+data/local/
+.localstack/
+mlruns/
+
+# Logs & Generated Artifacts
+logs/
+**/logs/
+artifacts/
+
+# Jupyter Notebooks Transient Outputs
+.ipynb_checkpoints/
+core/notebooks/test/
+core/notebooks/artifacts/
+core/notebooks/*.pkl

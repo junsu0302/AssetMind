@@ -49,10 +49,6 @@ jobs:
   lint-and-test:
     name: Lint (Ruff) & Test (Pytest)
     runs-on: ubuntu-latest
-    # Note: Sprint 1 디렉토리 리팩토링으로 pyproject.toml을 루트로 이동할 경우 working-directory를 '.'로 변경하세요.
-    defaults:
-      run:
-        working-directory: core
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -72,15 +68,15 @@ jobs:
         id: cache-venv
         uses: actions/cache@v4
         with:
-          path: core/.venv
-          key: venv-${{ runner.os }}-py312-${{ hashFiles('core/poetry.lock') }}
+          path: .venv
+          key: venv-${{ runner.os }}-py312-${{ hashFiles('poetry.lock') }}
 
       - name: Install dependencies
         if: steps.cache-venv.outputs.cache-hit != 'true'
         run: poetry install --no-root --no-interaction --no-ansi
 
       - name: Run Ruff static lint
-        run: poetry run ruff check src tests
+        run: poetry run ruff check core/src core/tests infra/dags infra/scripts
 
       - name: Run Pytest (unit & fast integration)
-        run: poetry run pytest tests -m "not slow" --cov=src --cov-report=term-missing
+        run: poetry run pytest core/tests -m "not slow" --cov=src --cov-report=term-missing
