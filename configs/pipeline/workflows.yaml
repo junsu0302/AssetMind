@@ -70,10 +70,10 @@ pipeline:
       target_dataset: "silver"
 
     # --------------------------------------------------------------------------
-    # [Gold] 통합 Silver 범위 판독·교차 시장 지표·단일 확정 전처리 → 월별 마트 Upsert
+    # [Gold] 5대 도메인 Silver 통합 판독·보편 파생 피처 산출 → Feature Store 월별 Upsert
     # --------------------------------------------------------------------------
-    gold_daily_market:
-      description: "아시아·글로벌·가상자산 통합 정제 마트 및 진단 마스크 적재"
+    gold_daily_feature_store:
+      description: "5대 도메인 Silver 통합 및 Gold Feature Store 보편 파생 피처 적재 배치"
       layer: "gold"
       upstream:
         - "silver_daily_asia"
@@ -81,7 +81,11 @@ pipeline:
         - "silver_daily_crypto"
       source_dataset: "silver"
       target_dataset: "gold"
-      target_subpath: "market_mart"
-      lookback_trading_days: 20
-      max_search_days: 45
-      persist_masks: true
+      target_subpath: "feature_store"
+      lookback_trading_days: 70
+      max_search_days: 120
+      domains:
+        - "macro"
+        - "market"
+        - "commodity"
+        - "crypto"

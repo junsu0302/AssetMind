@@ -1,8 +1,8 @@
 # ==============================================================================
-# 시장 지표(Market) 수집 엔드포인트 규격 (주가지수 / 환율 / 가상자산)
+# 시장 지표(Market) 수집 엔드포인트 규격 (주가지수 / 환율)
 #
 # 설계 원칙:
-#   - 순수 금융 마스터(data/metadata/{indices,fx,crypto}.csv)와 분리된
+#   - 순수 금융 마스터(data/metadata/{indices,fx}.csv)와 분리된
 #     벤더 심볼로지(data/metadata/vendor_symbols.csv)를 단일 수집 카탈로그로 참조함.
 #   - master_file / canonical_key_column을 명시하여 마스터 PK 참조 무결성을 보장함.
 # ==============================================================================
@@ -12,6 +12,7 @@ pipeline:
     kis_domestic_index:
       enabled: true
       asset_class: "market"
+      instrument_type: "index"
       provider: "KIS"
       domain: "domestic-stock"
       schema_id: "kis_domestic_index"
@@ -42,6 +43,7 @@ pipeline:
     kis_overseas_index:
       enabled: true
       asset_class: "market"
+      instrument_type: "index"
       provider: "KIS"
       domain: "overseas-price"
       schema_id: "kis_overseas_index"
@@ -67,6 +69,7 @@ pipeline:
     kis_fx:
       enabled: true
       asset_class: "market"
+      instrument_type: "fx"
       provider: "KIS"
       domain: "overseas-price"
       schema_id: "kis_overseas_index" # FHKST03030100 응답 필드(ovrs_nmix_*) 규격에 정확히 바인딩
@@ -88,24 +91,3 @@ pipeline:
         FID_INPUT_DATE_1: "$START_DATE"
         FID_INPUT_DATE_2: "$END_DATE"
         FID_PERIOD_DIV_CODE: "D"
-
-    upbit_daily:
-      enabled: true
-      asset_class: "market"
-      provider: "UPBIT"
-      schema_id: "upbit_candle"
-      description: "UPBIT 가상자산 원화 마켓 일봉 (USDT / BTC / ETH / SOL / XRP)"
-      path: "/v1/candles/days"
-      chunk_size: 200
-      base_date: "20170901"
-      lookback_fetch_days: 1
-      catalog:
-        <<: *market_vendor_catalog
-        filter:
-          source_id: "upbit_daily"
-        master_file: "data/metadata/crypto.csv"
-        param_columns:
-          market: "vendor_symbol"
-      params:
-        to: "$END_DATE_UPBIT"
-        count: "$CHUNK_COUNT"
