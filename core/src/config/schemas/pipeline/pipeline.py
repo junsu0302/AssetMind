@@ -40,7 +40,7 @@ class PipelineConfig(BaseConfig):
 
     @model_validator(mode="after")
     def _validate_cross_references(self) -> Self:
-        """매핑 키 공백, 소스↔스키마, 워크플로우 DAG·데이터셋·전처리 윈도우 무결성을 검증한다."""
+        """매핑 키 공백, 소스↔스키마, 워크플로우 DAG·데이터셋 무결성을 검증한다."""
         # 1. 최상위 매핑 키 공백 문자열 차단
         validate_non_empty_mapping_keys(self.sources, "pipeline.sources")
         validate_non_empty_mapping_keys(self.schemas, "pipeline.schemas")
@@ -68,8 +68,7 @@ class PipelineConfig(BaseConfig):
                 f"소스와 스키마의 공급자(provider)가 일치하지 않습니다: {', '.join(provider_mismatches)}"
             )
 
-        # 3. 워크플로우 계층별 selector.sources, 다중/단일 상류 DAG 계층·데이터셋 일치, Gold 룩백 윈도우 검증
-        min_gold_lookback = self.preprocessing.required_min_lookback()
+        # 3. 워크플로우 계층별 selector.sources 및 다중/단일 상류 DAG 계층·데이터셋 일치 검증
         for workflow_id, workflow in self.workflows.items():
             if isinstance(workflow, BronzeWorkflowConfig) and workflow.selector.sources is not None:
                 unknown_sources = [s for s in workflow.selector.sources if s not in self.sources]
@@ -101,11 +100,6 @@ class PipelineConfig(BaseConfig):
                             f"upstream '{upstream_id}'의 target_dataset('{upstream_wf.target_dataset}')과 "
                             f"일치해야 합니다."
                         )
-                if isinstance(workflow, GoldWorkflowConfig) and workflow.lookback_trading_days < min_gold_lookback:
-                    raise ValueError(
-                        f"gold 워크플로우 '{workflow_id}'의 lookback_trading_days({workflow.lookback_trading_days})는 "
-                        f"전처리 최소 요구 윈도우({min_gold_lookback}) 이상이어야 합니다."
-                    )
 
         return self
 

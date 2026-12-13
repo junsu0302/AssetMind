@@ -10,6 +10,7 @@ from src.config.schemas.base import BaseConfig
 from src.config.schemas.pipeline.types import (
     AssetClass,
     Frequency,
+    InstrumentType,
     Provider,
     ScheduleGroup,
 )
@@ -107,6 +108,7 @@ class SourceEndpointConfig(BaseConfig):
     Attributes:
         enabled (bool): 엔드포인트 수집 활성화 여부.
         asset_class (AssetClass): 소속 표준 자산군.
+        instrument_type (InstrumentType | None): 동일 자산군 내 세부 상품 유형 구분자("index", "fx").
         provider (Provider): 외부 데이터 공급자 (대문자 표준 식별자).
         schema_id (str): configs/pipeline/schemas.yaml의 정규화 스키마 ID.
         frequency (Frequency): 시계열 수집 주기 표준 코드 (기본값 "D").
@@ -124,6 +126,7 @@ class SourceEndpointConfig(BaseConfig):
 
     enabled: bool = True
     asset_class: AssetClass
+    instrument_type: InstrumentType | None = None
     provider: Provider
     schema_id: str = Field(min_length=1)
     frequency: Frequency = "D"

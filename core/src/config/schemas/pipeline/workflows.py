@@ -6,7 +6,7 @@ from pydantic import Field, model_validator
 
 from src.config.schemas._validators import validate_non_empty_unique_strings
 from src.config.schemas.base import BaseConfig
-from src.config.schemas.pipeline.types import AssetClass, ScheduleGroup
+from src.config.schemas.pipeline.types import AssetClass, ScheduleGroup, SilverDomain
 
 
 # ==============================================================================
@@ -125,7 +125,7 @@ class SilverWorkflowConfig(_DownstreamWorkflowConfig):
 
 
 class GoldWorkflowConfig(_DownstreamWorkflowConfig):
-    """Gold 계층(통합 시계열 범위 판독·단일 정제 마트 적재) 워크플로우 스키마.
+    """Gold 계층(5대 도메인 Silver 통합·보편 파생 피처 Feature Store 적재) 워크플로우 스키마.
 
     Attributes:
         description (str): 워크플로우 설명.
@@ -133,30 +133,36 @@ class GoldWorkflowConfig(_DownstreamWorkflowConfig):
         upstream (str | list[str]): 선행 상류 Silver 워크플로우 ID(단일 또는 다중 통합).
         source_dataset (str): 입력 논리 데이터셋 키.
         target_dataset (str): 출력 논리 데이터셋 키.
-        target_subpath (str): Gold 버킷 내 고정 논리 마트 서브경로 (기본값 "market_mart").
-        lookback_trading_days (int): 역산 확보 최소 거래일 수.
-        max_search_days (int): 휴장일 포함 최대 역산 탐색 일수.
-        persist_masks (bool): 진단 결측·이상치 마스크 아티팩트 영속화 여부.
+        target_subpath (str): Gold 버킷 내 고정 논리 서브경로 (기본값 "feature_store").
+        lookback_trading_days (int): 역산 확보 최소 거래일 수 (기본값 70).
+        max_search_days (int): 휴장일 포함 최대 역산 탐색 일수 (기본값 120).
+        domains (list[SilverDomain]): 통합 판독할 대상 Silver 도메인 목록.
     """
 
     expected_upstream_layer: ClassVar[str] = "silver"
 
     layer: Literal["gold"]
-    target_subpath: str = Field(default="market_mart", min_length=1)
-    lookback_trading_days: int = Field(default=20, ge=1)
-    max_search_days: int = Field(default=45, ge=1)
-    persist_masks: bool = True
+    target_subpath: str = Field(default="feature_store", min_length=1)
+    lookback_trading_days: int = Field(default=70, ge=1)
+    max_search_days: int = Field(default=120, ge=1)
+    domains: list[SilverDomain] = Field(
+        default_factory=lambda: ["macro", "market", "commodity", "crypto"],
+        min_length=1,
+    )
 
     @model_validator(mode="after")
     def _validate_gold_contract(self) -> Self:
-        """상류 워크플로우 목록의 비공백·중복 여부와 룩백 탐색 일수 하한을 검증한다."""
+        """상류 워크플로우·대상 도메인 목록의 비공백·중복 여부와 룩백 탐색 일수 하한을 검증한다."""
         # 1. 단일·다중 upstream 공백 및 중복 차단
         upstreams = self.resolved_upstreams()
         if not upstreams:
             raise ValueError("gold 워크플로우 upstream은 최소 1개 이상 지정해야 합니다.")
         validate_non_empty_unique_strings(upstreams, "gold.upstream")
 
-        # 2. max_search_days >= lookback_trading_days 불변식 확인
+        # 2. 통합 대상 Silver 도메인 목록 공백 및 중복 차단
+        validate_non_empty_unique_strings(self.domains, "gold.domains")
+
+        # 3. max_search_days >= lookback_trading_days 불변식 확인
         if self.max_search_days < self.lookback_trading_days:
             raise ValueError(
                 f"gold 워크플로우 max_search_days({self.max_search_days})는 "
