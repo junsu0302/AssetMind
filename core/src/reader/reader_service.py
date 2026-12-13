@@ -2,7 +2,7 @@
 
 import datetime
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any
 
 import pandas as pd
@@ -218,22 +218,25 @@ class ReaderService:
         *,
         source_layer: str = "silver",
         date_col: str = "trade_date",
+        filenames: Sequence[str] | None = None,
     ) -> pd.DataFrame:
         """월별 파티션 프루닝과 날짜 필터로 지정 구간의 Parquet DataFrame을 일괄 판독한다.
 
         Args:
-            subpath (str): 데이터셋 루트 프리픽스 하위의 논리 테이블 경로(예: ``market_ohlcv/market=asia``).
+            subpath (str): 데이터셋 루트 프리픽스 하위의 논리 테이블 경로(예: ``domain=market``).
             start_date (datetime.date): 조회 시작일(포함).
             end_date (datetime.date): 조회 종료일(포함).
             source_layer (str, optional): 논리 데이터셋 키. 기본값 ``"silver"``.
             date_col (str, optional): 날짜 필터 기준 컬럼명. 기본값 ``"trade_date"``.
+            filenames (Sequence[str] | None, optional): 월별 파티션 내 판독할 Parquet 파일명 목록.
+                ``None``이면 하위 리더의 기본 파일명 정책을 그대로 따른다.
 
         Returns:
             pd.DataFrame: 지정 구간 데이터가 결합된 DataFrame(부재 시 빈 DataFrame).
 
         Raises:
             ConfigurationError: 등록되지 않은 데이터셋 키이거나 지원하지 않는 포맷인 경우.
-            ReaderInitializationError: 구체 리더 초기화 또는 경로·날짜 구간 검증 실패 시.
+            ReaderInitializationError: 구체 리더 초기화 또는 경로·날짜 구간·파일명 검증 실패 시.
             ReaderServiceError: 범위 판독을 지원하지 않는 리더이거나 입력 레이어·경로가 잘못된 경우.
             DataReadStreamError: S3 I/O 또는 Parquet 역직렬화·날짜 컬럼 검증 실패 시.
         """
@@ -267,11 +270,15 @@ class ReaderService:
                     source_layer=layer_key,
                 )
 
+            # 2. 하위 리더 범위 판독 실행(filenames 미지정 시 기존 호출 계약 유지) 및 건수 집계
+            read_kwargs: dict[str, Any] = {"date_col": date_col}
+            if filenames is not None:
+                read_kwargs["filenames"] = filenames
             result_df: pd.DataFrame = read_range_fn(
                 full_path,
                 start_date,
                 end_date,
-                date_col=date_col,
+                **read_kwargs,
             )
             with self._lock:
                 if result_df.empty:

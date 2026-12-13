@@ -32,8 +32,9 @@ from src.loader.providers.abstract_loader import AbstractLoader
 # ==============================================================================
 # Constants & Configuration
 # ==============================================================================
-WRITE_MODE_UPSERT_MONTHLY: str = "upsert_monthly"  # 월별 단일 data.parquet Atomic PUT Upsert 모드
-MONTHLY_PARQUET_FILENAME: str = "data.parquet"  # 월별 파티션 결정론적 단일 Parquet 파일명
+WRITE_MODE_UPSERT_MONTHLY: str = "upsert_monthly"  # 월별 Parquet Atomic PUT Upsert 모드
+MONTHLY_PARQUET_FILENAME: str = "data.parquet"  # 월별 파티션 기본 Parquet 파일명
+PARQUET_FILE_EXT: str = ".parquet"  # 허용된 Parquet 파일 확장자
 
 
 # ==============================================================================
@@ -180,7 +181,7 @@ class S3ParquetLoader(AbstractLoader):
         base_uri = f"s3://{self._bucket_name}/{target_prefix}"
         s3_path = (
             base_uri
-            if self._partition_cols or base_uri.endswith(".parquet")
+            if self._partition_cols or base_uri.endswith(PARQUET_FILE_EXT)
             else f"{base_uri}/{MONTHLY_PARQUET_FILENAME}"
         )
         storage_options = build_s3fs_storage_options(
@@ -217,8 +218,8 @@ class S3ParquetLoader(AbstractLoader):
             ) from exc
 
     def _apply_monthly_upsert(self, df: pd.DataFrame, meta: dict[str, Any]) -> bool:
-        """월별 파티션(year/month) 단위로 기존 data.parquet와 병합·중복 제거 후 단일 PUT 교체한다."""
-        # 1. 필수 연·월 파티션 컬럼 존재·결측 여부 및 Upsert·정렬 키 정규화 검증
+        """월별 파티션(year/month) 단위로 기존 월별 Parquet 파일과 병합·중복 제거 후 단일 PUT 교체한다."""
+        # 1. 필수 연·월 파티션 컬럼 존재·결측 여부 및 파일명·Upsert·정렬 키 정규화 검증
         if "year" not in df.columns or "month" not in df.columns:
             raise LoaderValidationError(
                 message="upsert_monthly 모드는 'year', 'month' 파티션 컬럼이 필수입니다.",
@@ -233,6 +234,7 @@ class S3ParquetLoader(AbstractLoader):
                 dto_name="TransformedDTO",
             )
         target_prefix = _resolve_target_prefix(self._prefix, meta)
+        parquet_filename = _resolve_parquet_filename(meta.get("filename"))
         raw_keys = meta.get("upsert_keys") if meta.get("upsert_keys") is not None else ("trade_date",)
         upsert_keys = _normalize_column_list(raw_keys, field_name="meta.upsert_keys")
         raw_sort = meta.get("sort_by") if meta.get("sort_by") is not None else upsert_keys
@@ -251,7 +253,7 @@ class S3ParquetLoader(AbstractLoader):
             for (year_str, month_str), month_group in df.groupby(
                 [normalized_years, normalized_months], sort=True
             ):
-                s3_key = f"{target_prefix}/year={year_str}/month={month_str}/{MONTHLY_PARQUET_FILENAME}"
+                s3_key = f"{target_prefix}/year={year_str}/month={month_str}/{parquet_filename}"
 
                 new_body = month_group.drop(columns=["year", "month"], errors="ignore").reset_index(
                     drop=True
@@ -276,7 +278,8 @@ class S3ParquetLoader(AbstractLoader):
 
             self._logger.info(
                 f"S3ParquetLoader: 월별 Atomic PUT Upsert 완료 "
-                f"(Prefix: s3://{self._bucket_name}/{target_prefix}, 갱신 월수: {uploaded_months})"
+                f"(Prefix: s3://{self._bucket_name}/{target_prefix}, "
+                f"파일명: {parquet_filename}, 갱신 월수: {uploaded_months})"
             )
             return True
         except LoaderError:
@@ -317,6 +320,40 @@ def _resolve_target_prefix(base_prefix: str, meta: Any) -> str:
     ):
         return f"{base_prefix}/{clean_subpath}"
     return base_prefix
+
+
+def _resolve_parquet_filename(raw_filename: Any) -> str:
+    """월별 Upsert 대상 Parquet 파일명을 검증·정규화하고 미지정 시 기본 파일명을 반환한다."""
+    # 1. 미지정(None) 시 기본 월별 파일명 반환
+    if raw_filename is None:
+        return MONTHLY_PARQUET_FILENAME
+
+    # 2. 비공백 문자열 여부 검증
+    if not isinstance(raw_filename, str) or not raw_filename.strip():
+        raise LoaderValidationError(
+            message=f"meta.filename은 비어 있지 않은 문자열이어야 합니다: {raw_filename!r}",
+            invalid_fields=["meta.filename"],
+            dto_name="TransformedDTO",
+        )
+    cleaned = raw_filename.strip()
+
+    # 3. 경로 구분자·상위 디렉터리 탐색 문자 및 .parquet 확장자 강제 검증
+    if "/" in cleaned or "\\" in cleaned or ".." in cleaned or "\x00" in cleaned:
+        raise LoaderValidationError(
+            message=f"meta.filename에 경로 구분자 또는 탐색 문자를 포함할 수 없습니다: {raw_filename!r}",
+            invalid_fields=["meta.filename"],
+            dto_name="TransformedDTO",
+        )
+    if not cleaned.endswith(PARQUET_FILE_EXT) or cleaned == PARQUET_FILE_EXT:
+        raise LoaderValidationError(
+            message=(
+                f"meta.filename은 '{PARQUET_FILE_EXT}' 확장자를 가진 유효한 파일명이어야 합니다: "
+                f"{raw_filename!r}"
+            ),
+            invalid_fields=["meta.filename"],
+            dto_name="TransformedDTO",
+        )
+    return cleaned
 
 
 def _read_existing_parquet(client: Any, bucket_name: str, s3_key: str) -> pd.DataFrame | None:
