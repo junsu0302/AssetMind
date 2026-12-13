@@ -1,4 +1,4 @@
-"""일간 메달리온(시장별 Bronze→Silver 및 통합 Gold 마트) ETL 파이프라인 Airflow DAG 정의 모듈."""
+"""일간 메달리온(시장별 Bronze→Silver 및 통합 Gold Feature Store) ETL 파이프라인 Airflow DAG 정의 모듈."""
 
 from dags._common import MARKET_SCHEDULES, create_medallion_dag
 
@@ -25,13 +25,13 @@ for _market, _timezone, _task_key, _schedule in MARKET_SCHEDULES:
         tags=("daily", _market),
     )
 
-# 2. 전 시장 마감(Global 00:00 EST/EDT) 이후 통합 Gold 마트 적재 DAG 등록 (depends_on_past=True)
-daily_gold_market_dag = create_medallion_dag(
-    dag_id="daily_gold_market",
-    description="아시아·가상자산·글로벌 통합 Gold 단일 정제 마트 적재 파이프라인",
+# 2. 전 시장 마감(Global 00:00 EST/EDT) 이후 통합 Gold Feature Store 적재 DAG 등록 (depends_on_past=True)
+daily_gold_feature_store_dag = create_medallion_dag(
+    dag_id="daily_gold_feature_store",
+    description="5대 도메인 Silver 통합 Gold Feature Store 보편 파생 피처 적재 파이프라인",
     schedule="0 1 * * *",
     timezone="America/New_York",
-    task_key="daily_market",
+    task_key="daily_feature_store",
     layers=("gold",),
     start_date=(2022, 1, 1),
     catchup=False,
@@ -39,5 +39,5 @@ daily_gold_market_dag = create_medallion_dag(
     retry_delay_minutes=10,
     max_retry_delay_minutes=30,
     max_active_runs=1,
-    tags=("daily", "gold", "market"),
+    tags=("daily", "gold", "feature_store"),
 )

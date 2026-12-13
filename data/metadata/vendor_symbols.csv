@@ -129,11 +129,11 @@ kis_fx_vnd_usd_daily,market,USDVND,KIS,kis_fx,FX@VND,asia,true
 kis_fx_myr_usd_daily,market,USDMYR,KIS,kis_fx,FX@MYR,asia,true
 kis_fx_php_usd_daily,market,USDPHP,KIS,kis_fx,FX@PHP,asia,true
 kis_fx_thb_usd_daily,market,USDTHB,KIS,kis_fx,FX@THB,asia,true
-upbit_krw_usdt_daily,market,USDT-KRW,UPBIT,upbit_daily,KRW-USDT,crypto,true
-upbit_krw_btc_daily,market,BTC-KRW,UPBIT,upbit_daily,KRW-BTC,crypto,true
-upbit_krw_eth_daily,market,ETH-KRW,UPBIT,upbit_daily,KRW-ETH,crypto,true
-upbit_krw_sol_daily,market,SOL-KRW,UPBIT,upbit_daily,KRW-SOL,crypto,true
-upbit_krw_xrp_daily,market,XRP-KRW,UPBIT,upbit_daily,KRW-XRP,crypto,true
+upbit_krw_usdt_daily,crypto,USDT-KRW,UPBIT,upbit_daily,KRW-USDT,crypto,true
+upbit_krw_btc_daily,crypto,BTC-KRW,UPBIT,upbit_daily,KRW-BTC,crypto,true
+upbit_krw_eth_daily,crypto,ETH-KRW,UPBIT,upbit_daily,KRW-ETH,crypto,true
+upbit_krw_sol_daily,crypto,SOL-KRW,UPBIT,upbit_daily,KRW-SOL,crypto,true
+upbit_krw_xrp_daily,crypto,XRP-KRW,UPBIT,upbit_daily,KRW-XRP,crypto,true
 kis_commodity_gold_daily,commodity,GOLD,KIS,kis_commodity,M0101,global,true
 kis_commodity_silver_daily,commodity,SILVER,KIS,kis_commodity,M0102,global,true
 kis_commodity_platinum_daily,commodity,PLATINUM,KIS,kis_commodity,M0103,global,true

@@ -153,7 +153,7 @@ def create_medallion_dag(
         description (str): DAG 설명 문자열.
         schedule (str | None): CRON 표현식 등 Airflow 스케줄 문자열.
         timezone (str): DAG 논리 실행일 및 스케줄 기준 IANA 타임존.
-        task_key (str): 시장·배치 태스크 접미사 (예: ``daily_asia``, ``daily_market``).
+        task_key (str): 시장·배치 태스크 접미사 (예: ``daily_asia``, ``daily_feature_store``).
         layers (Sequence[LayerName]): 순차 실행할 메달리온 레이어 시퀀스.
         start_date (tuple[int, int, int]): 시작일 ``(year, month, day)`` 튜플.
         end_date (tuple[int, int, int] | None, optional): 종료일 ``(year, month, day)`` 튜플.
@@ -224,7 +224,7 @@ def create_range_backfill_dag(
     range_end: str,
     *,
     include_bronze: bool = True,
-    gold_task_key: str = "daily_market",
+    gold_task_key: str = "daily_feature_store",
     retries: int = 3,
     retry_delay_minutes: int = 5,
     max_retry_delay_minutes: int = 15,
@@ -239,7 +239,7 @@ def create_range_backfill_dag(
         range_start (str): 구간 백필 시작일 (YYYYMMDD).
         range_end (str): 구간 백필 종료일 (YYYYMMDD).
         include_bronze (bool, optional): Bronze 수집 단계 포함 여부. 기본값 True.
-        gold_task_key (str, optional): 통합 Gold 워크플로우 접미사. 기본값 ``"daily_market"``.
+        gold_task_key (str, optional): 통합 Gold 워크플로우 접미사. 기본값 ``"daily_feature_store"``.
         retries (int, optional): 태스크 실패 시 최대 재시도 횟수. 기본값 3.
         retry_delay_minutes (int, optional): 기본 재시도 대기 시간(분). 기본값 5.
         max_retry_delay_minutes (int, optional): 지수 백오프 최대 대기 시간(분). 기본값 15.
