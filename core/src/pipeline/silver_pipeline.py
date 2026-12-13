@@ -1,27 +1,24 @@
-"""Silver 레이어(Manifest 검증 → 병렬 Bronze 판독·변환 → Long 정규화·도메인 지표 → 월별 Upsert) 오케스트레이터."""
+"""Silver 레이어(Manifest 검증 → 병렬 Bronze 판독·변환 → 5대 도메인 Long 정규화 → 월별 Upsert) 오케스트레이터."""
+
+from __future__ import annotations
 
 import asyncio
 import datetime
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 
-from src.builder import (
-    SILVER_TABLE_DOMAIN_INDICATORS,
-    SILVER_TABLE_MACRO_SERIES,
-    SILVER_TABLE_MARKET_OHLCV,
-    build_canonical_silver_tables,
-    compute_silver_domain_indicators,
-)
+from src.builder import build_silver_domain_tables, normalize_trade_date_series
 from src.common.decorators.log_decorator import log_decorator
 from src.common.dtos import ResolvedJobSpec, TransformedDTO
-from src.config.schemas.pipeline import DomainIndicatorConfig, SilverWorkflowConfig
+from src.config.schemas.pipeline import SilverWorkflowConfig
 from src.exceptions import (
     AriaError,
     BuilderError,
+    ConfigErrorCode,
     ConfigurationError,
     LoaderError,
     ReaderError,
@@ -43,12 +40,12 @@ from src.pipeline.abstract_pipeline import (
     parse_execution_date,
 )
 from src.pipeline.manifest import MANIFEST_JOB_EMPTY, BronzeRunManifest
-from src.pipeline.protocols import (
-    LoaderServiceProtocol,
-    ManifestStoreProtocol,
-    ReaderServiceProtocol,
-    TransformerServiceProtocol,
-)
+
+if TYPE_CHECKING:
+    from src.loader.loader_service import LoaderService
+    from src.pipeline.manifest import S3ManifestStore
+    from src.reader.reader_service import ReaderService
+    from src.transformer.transformer_service import TransformerService
 
 # ==============================================================================
 # Constants & Configuration
@@ -62,17 +59,16 @@ STATUS_FAIL_TRANSFORM: str = "FAIL_TRANSFORM"  # 스키마 변환·조인 키 �
 # Public API Classes
 # ==============================================================================
 class SilverPipeline(AbstractPipeline):
-    """Bronze 소스 번들을 병렬 판독·변환해 Long 원장 및 도메인 지표로 월별 Upsert하는 파이프라인.
+    """Bronze 소스 번들을 병렬 판독·변환해 5대 도메인 Silver Long 원장으로 월별 Upsert하는 파이프라인.
 
     Attributes:
         _workflow_config (SilverWorkflowConfig): Silver 워크플로우 정책(upstream, source/target_dataset).
-        _reader_service (ReaderServiceProtocol): 원천 스토리지 판독 서비스.
-        _transformer_service (TransformerServiceProtocol): 스키마 정규화 변환 서비스.
-        _loader_service (LoaderServiceProtocol[TransformedDTO]): Silver Parquet Upsert 적재 서비스.
-        _manifest_store (ManifestStoreProtocol | None): 상류 Bronze 매니페스트 조회 저장소.
+        _reader_service (ReaderService): 원천 스토리지 판독 서비스.
+        _transformer_service (TransformerService): 스키마 정규화 변환 서비스.
+        _loader_service (LoaderService): Silver Parquet Upsert 적재 서비스.
+        _manifest_store (S3ManifestStore | None): 상류 Bronze 매니페스트 조회 저장소.
         _job_specs (dict[str, ResolvedJobSpec]): 상류 셀렉터에서 전개된 작업 명세 매핑.
         _market (str): 소속 시장 스케줄 그룹(``"asia"``, ``"global"``, ``"crypto"``).
-        _indicators (dict[str, DomainIndicatorConfig]): 선언적 도메인 파생 지표 설정 매핑.
         _partition_cols (tuple[str, ...]): Silver 타겟 Hive 날짜 파티션 컬럼 목록.
     """
 
@@ -80,14 +76,13 @@ class SilverPipeline(AbstractPipeline):
         self,
         task_name: str,
         workflow_config: SilverWorkflowConfig,
-        reader_service: ReaderServiceProtocol,
-        transformer_service: TransformerServiceProtocol,
-        loader_service: LoaderServiceProtocol[TransformedDTO],
+        reader_service: ReaderService,
+        transformer_service: TransformerService,
+        loader_service: LoaderService,
         job_specs: Mapping[str, ResolvedJobSpec],
         *,
         market: str,
-        manifest_store: ManifestStoreProtocol | None = None,
-        indicators: Mapping[str, DomainIndicatorConfig] | None = None,
+        manifest_store: S3ManifestStore | None = None,
         partition_cols: Sequence[str] = MONTHLY_DATE_PARTITION_COLS,
         max_read_workers: int = 8,
     ) -> None:
@@ -96,26 +91,34 @@ class SilverPipeline(AbstractPipeline):
         Args:
             task_name (str): 워크플로우 고유 식별자.
             workflow_config (SilverWorkflowConfig): Silver 워크플로우 설정 모델.
-            reader_service (ReaderServiceProtocol): 주입된 데이터 판독 서비스.
-            transformer_service (TransformerServiceProtocol): 주입된 스키마 변환 서비스.
-            loader_service (LoaderServiceProtocol[TransformedDTO]): 주입된 Parquet 적재 서비스.
+            reader_service (ReaderService): 주입된 데이터 판독 서비스.
+            transformer_service (TransformerService): 주입된 스키마 변환 서비스.
+            loader_service (LoaderService): 주입된 Parquet 적재 서비스.
             job_specs (Mapping[str, ResolvedJobSpec]): 상류 셀렉터에서 전개된 작업 명세 매핑.
             market (str): 소속 시장 스케줄 그룹(``"asia"``, ``"global"``, ``"crypto"``).
-            manifest_store (ManifestStoreProtocol | None, optional): 상류 Bronze 매니페스트 저장소.
-            indicators (Mapping[str, DomainIndicatorConfig] | None, optional): 선언적 도메인 지표 매핑.
+            manifest_store (S3ManifestStore | None, optional): 상류 Bronze 매니페스트 저장소.
             partition_cols (Sequence[str], optional): 타겟 Parquet 날짜 파티션 컬럼 목록.
             max_read_workers (int, optional): 소스 번들 병렬 S3 판독 워커 스레드 상한. 기본값 8.
+
+        Raises:
+            ConfigurationError: ``market``이 비어 있거나 공백 문자열인 경우.
         """
-        # 1. 부모 초기화 및 의존 서비스·작업 명세·시장·지표 정책 바인딩
+        # 1. 부모 초기화, 시장 그룹 검증 및 의존 서비스·작업 명세·파티션 정책 바인딩
         super().__init__(task_name=task_name)
+        clean_market = market.strip().lower() if isinstance(market, str) else ""
+        if not clean_market:
+            raise ConfigurationError(
+                f"SilverPipeline 초기화 실패: 유효하지 않은 market 값입니다 ({market!r}).",
+                key_name="market",
+                error_code=ConfigErrorCode.SCHEMA_VALIDATION,
+            )
         self._workflow_config = workflow_config
         self._reader_service = reader_service
         self._transformer_service = transformer_service
         self._loader_service = loader_service
         self._manifest_store = manifest_store
         self._job_specs: dict[str, ResolvedJobSpec] = dict(job_specs)
-        self._market = market.strip().lower()
-        self._indicators: dict[str, DomainIndicatorConfig] = dict(indicators or {})
+        self._market = clean_market
         self._partition_cols: tuple[str, ...] = tuple(partition_cols)
         self._max_read_workers = max(1, max_read_workers)
 
@@ -209,21 +212,15 @@ class SilverPipeline(AbstractPipeline):
                     },
                 )
 
-            # 5. Long Format 정규화(market_ohlcv, macro_series) 및 단일 시장 도메인 파생 지표 산출
-            market_ohlcv_df, macro_series_df = build_canonical_silver_tables(
+            # 5. 5대 도메인별 Silver 표준 Long 원장 라우팅·정제·조립 (워커 스레드 오프로딩)
+            domain_tables = await asyncio.to_thread(
+                build_silver_domain_tables,
                 job_frames=job_frames,
                 job_specs=self._job_specs,
-                market=self._market,
+                schedule_group=self._market,
                 as_of_date=target_dt,
             )
-            domain_indicators_df = compute_silver_domain_indicators(
-                market_ohlcv_df=market_ohlcv_df,
-                macro_series_df=macro_series_df,
-                indicators=self._indicators,
-                scope=self._market,
-            )
-
-            if market_ohlcv_df.empty and macro_series_df.empty and domain_indicators_df.empty:
+            if not domain_tables:
                 self._logger.warning(
                     f"[{self._task_name}] 기준일({resolved_date})에 적재할 유효 데이터가 없습니다(휴장일). "
                     "적재를 생략하고 정상 완료합니다."
@@ -235,13 +232,11 @@ class SilverPipeline(AbstractPipeline):
                     details=job_details,
                 )
 
-            # 6. 3개 표준 Long 테이블 월별 Atomic PUT Upsert 적재
-            loaded_tables = await self._upsert_silver_tables(
-                market_ohlcv_df=market_ohlcv_df,
-                macro_series_df=macro_series_df,
-                domain_indicators_df=domain_indicators_df,
-            )
-            self._loader_service.log_batch_summary()
+            # 6. 비어 있지 않은 도메인 원장을 {domain}/year=.../month=.../{schedule_group}.parquet으로 Upsert 적재
+            try:
+                loaded_tables = await self._upsert_silver_tables(domain_tables)
+            finally:
+                self._loader_service.log_batch_summary()
 
             # 7. 최종 요약 로깅 및 반환
             self._log_summary(counts, job_details)
@@ -307,8 +302,8 @@ class SilverPipeline(AbstractPipeline):
         job_frames: dict[str, pd.DataFrame] = {}
         counts = {"success": 0, "skip": 0, "fail": 0}
         job_details: list[dict[str, Any]] = []
-        target_ts = pd.Timestamp(target_dt)
-        start_ts = pd.Timestamp(date_range[0]) if date_range is not None else None
+        target_ts = pd.Timestamp(target_dt).as_unit("ns")
+        start_ts = pd.Timestamp(date_range[0]).as_unit("ns") if date_range is not None else None
 
         for job_id, spec in self._job_specs.items():
             if spec.source_id in read_errors:
@@ -476,23 +471,14 @@ class SilverPipeline(AbstractPipeline):
 
     async def _upsert_silver_tables(
         self,
-        *,
-        market_ohlcv_df: pd.DataFrame,
-        macro_series_df: pd.DataFrame,
-        domain_indicators_df: pd.DataFrame,
+        domain_tables: Mapping[str, pd.DataFrame],
     ) -> dict[str, int]:
-        """비어 있지 않은 3개 Silver Long 원장을 월별 Atomic PUT Upsert로 S3에 적재한다."""
-        # 1. 테이블별 (논리 테이블명, DataFrame, Upsert PK 컬럼) 적재 계획 조립
-        table_specs: list[tuple[str, pd.DataFrame, tuple[str, ...]]] = [
-            (SILVER_TABLE_MARKET_OHLCV, market_ohlcv_df, ("job_id", COL_TRADE_DATE)),
-            (SILVER_TABLE_MACRO_SERIES, macro_series_df, ("job_id", COL_TRADE_DATE)),
-            (SILVER_TABLE_DOMAIN_INDICATORS, domain_indicators_df, ("indicator_id", COL_TRADE_DATE)),
-        ]
+        """비어 있지 않은 도메인별 Silver Long 원장을 월별 Atomic PUT Upsert로 S3에 적재한다."""
+        # 1. 도메인별 파티션 컬럼 부착 및 {schedule_group}.parquet 월별 Atomic PUT Upsert 적재
+        parquet_filename = f"{self._market}.parquet"
         loaded_counts: dict[str, int] = {}
 
-        for table_name, table_df, upsert_keys in table_specs:
-            if table_df.empty:
-                continue
+        for domain, table_df in domain_tables.items():
             partitioned = attach_date_partitions(
                 table_df,
                 partition_cols=self._partition_cols,
@@ -501,16 +487,17 @@ class SilverPipeline(AbstractPipeline):
                 data=partitioned,
                 meta={
                     "job_id": self._task_name,
-                    "table_path": f"{table_name}/market={self._market}",
+                    "table_path": domain,
+                    "filename": parquet_filename,
                     "write_mode": WRITE_MODE_UPSERT_MONTHLY,
-                    "upsert_keys": upsert_keys,
-                    "sort_by": (COL_TRADE_DATE, upsert_keys[0]),
+                    "upsert_keys": ("job_id", COL_TRADE_DATE),
+                    "sort_by": (COL_TRADE_DATE, "job_id"),
                 },
             )
             is_loaded = await asyncio.to_thread(self._loader_service.execute_load, dto)
             if not is_loaded:
-                raise LoaderError(f"Silver '{table_name}' 월별 Upsert 적재가 False를 반환했습니다.")
-            loaded_counts[table_name] = len(table_df)
+                raise LoaderError(f"Silver '{domain}' 도메인 월별 Upsert 적재가 False를 반환했습니다.")
+            loaded_counts[domain] = len(table_df)
 
         return loaded_counts
 
@@ -570,12 +557,10 @@ def _filter_trade_date_window(
     if job_df.empty or COL_TRADE_DATE not in job_df.columns:
         return job_df
 
-    # 2. tz-naive 일 단위 날짜 정규화 후 미래 거래일(trade_date > target_ts) 차단 및 선택적 start_ts 하한 적용
-    parsed_dates = pd.to_datetime(job_df[COL_TRADE_DATE], errors="coerce")
-    if getattr(parsed_dates.dt, "tz", None) is not None:
-        parsed_dates = parsed_dates.dt.tz_localize(None)
-    trade_dates = parsed_dates.dt.normalize()
-    mask = trade_dates.notna() & (trade_dates <= target_ts)
+    # 2. 안전 날짜 정규화(format='mixed'·혼합 TZ 폴백·ns 통일) 후 미래 거래일 차단 및 선택적 하한 적용
+    trade_dates = normalize_trade_date_series(job_df[COL_TRADE_DATE])
+    upper_ts = target_ts.normalize().as_unit("ns")
+    mask = trade_dates.notna() & (trade_dates <= upper_ts)
     if start_ts is not None:
-        mask = mask & (trade_dates >= start_ts)
+        mask = mask & (trade_dates >= start_ts.normalize().as_unit("ns"))
     return job_df.loc[mask].reset_index(drop=True)
