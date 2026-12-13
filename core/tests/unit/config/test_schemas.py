@@ -290,13 +290,12 @@ def test_storage_config_rejects_blank_keys_missing_backend_and_non_s3_backend_re
 
 
 # ==============================================================================
-# 2. DomainIndicatorConfig 및 Gold 다중 상류 · Crypto 그룹 불변식
+# 2. DomainIndicatorConfig 및 Gold 5대 도메인 · Crypto · Feature Store 불변식
 # ==============================================================================
-def test_domain_indicator_config_enforces_operand_identity_and_denom_contract() -> None:
-    # 준비 (Arrange) — 정상 spread/intraday_range 및 위반 4종 입력
+def test_domain_indicator_config_enforces_three_operations_operand_identity_and_denom_contract() -> None:
+    # 준비 (Arrange) — 정상 3연산(spread · ratio_minus_one · intraday_range) 생성
     valid_spread = DomainIndicatorConfig(
         description="미국 장단기 금리차",
-        scope="global",
         category="yield_spread",
         operation="spread",
         left_job="fred_us_treasury_10y_daily",
@@ -304,9 +303,17 @@ def test_domain_indicator_config_enforces_operand_identity_and_denom_contract() 
         right_job="fred_us_treasury_2y_daily",
         right_col="value",
     )
+    valid_ratio = DomainIndicatorConfig(
+        description="금/은 비율 변동",
+        category="commodity_ratio",
+        operation="ratio_minus_one",
+        left_job="kis_gold_daily",
+        left_col="close",
+        right_job="kis_silver_daily",
+        right_col="close",
+    )
     valid_range = DomainIndicatorConfig(
         description="KOSPI 일중 변동폭",
-        scope="asia",
         category="range",
         operation="intraday_range",
         left_job="kis_kospi_daily",
@@ -316,11 +323,35 @@ def test_domain_indicator_config_enforces_operand_identity_and_denom_contract() 
         denom_col="open",
     )
 
-    # 실행 (Act) — 1) 좌=우 항등 연산  2) intraday_range denom_col 누락  3) intraday_range 이종 job  4) spread denom_col 오지정
+    # 실행 (Act) — 제거된 scope, 미지원 연산, 항등 연산, intraday_range 제약, denom_col 금지 위반 차단
+    with pytest.raises(ValidationError) as exc_removed_scope:
+        DomainIndicatorConfig.model_validate(
+            {
+                "description": "legacy scope",
+                "scope": "global",
+                "category": "spread",
+                "operation": "spread",
+                "left_job": "a",
+                "left_col": "value",
+                "right_job": "b",
+                "right_col": "value",
+            }
+        )
+    with pytest.raises(ValidationError) as exc_bad_op:
+        DomainIndicatorConfig.model_validate(
+            {
+                "description": "unsupported op",
+                "category": "spread",
+                "operation": "log_ratio",
+                "left_job": "a",
+                "left_col": "value",
+                "right_job": "b",
+                "right_col": "value",
+            }
+        )
     with pytest.raises(ValidationError, match="동일합니다"):
         DomainIndicatorConfig(
             description="identity",
-            scope="asia",
             category="spread",
             operation="spread",
             left_job="a",
@@ -331,7 +362,6 @@ def test_domain_indicator_config_enforces_operand_identity_and_denom_contract() 
     with pytest.raises(ValidationError, match="denom_col"):
         DomainIndicatorConfig(
             description="missing denom",
-            scope="asia",
             category="range",
             operation="intraday_range",
             left_job="k",
@@ -342,7 +372,6 @@ def test_domain_indicator_config_enforces_operand_identity_and_denom_contract() 
     with pytest.raises(ValidationError, match="left_job과 right_job이 동일"):
         DomainIndicatorConfig(
             description="cross job range",
-            scope="asia",
             category="range",
             operation="intraday_range",
             left_job="k1",
@@ -353,8 +382,7 @@ def test_domain_indicator_config_enforces_operand_identity_and_denom_contract() 
         )
     with pytest.raises(ValidationError, match="denom_col을 지정할 수 없습니다"):
         DomainIndicatorConfig(
-            description="extra denom",
-            scope="global",
+            description="extra denom on spread",
             category="spread",
             operation="spread",
             left_job="a",
@@ -363,14 +391,28 @@ def test_domain_indicator_config_enforces_operand_identity_and_denom_contract() 
             right_col="value",
             denom_col="close",
         )
+    with pytest.raises(ValidationError, match="denom_col을 지정할 수 없습니다"):
+        DomainIndicatorConfig(
+            description="extra denom on ratio_minus_one",
+            category="ratio",
+            operation="ratio_minus_one",
+            left_job="a",
+            left_col="close",
+            right_job="b",
+            right_col="close",
+            denom_col="open",
+        )
 
     # 검증 (Assert)
-    assert valid_spread.scope == "global"
-    assert valid_range.denom_col == "open"
+    assert valid_spread.operation == "spread" and valid_spread.denom_col is None
+    assert valid_ratio.operation == "ratio_minus_one" and valid_ratio.denom_col is None
+    assert valid_range.operation == "intraday_range" and valid_range.denom_col == "open"
+    assert exc_removed_scope.value.errors()[0]["type"] == "extra_forbidden"
+    assert exc_bad_op.value.error_count() >= 1
 
 
-def test_gold_multi_upstream_crypto_group_and_indicator_key_invariants() -> None:
-    # 준비 (Arrange) — 3시장(asia/global/crypto) 다중 상류 통합 Gold 파이프라인 페이로드
+def test_gold_feature_store_domains_multi_upstream_crypto_asset_and_indicator_invariants() -> None:
+    # 준비 (Arrange) — 5대 도메인(crypto 자산군 포함) · 다중 상류 · Feature Store Gold 파이프라인 페이로드
     payload = _make_pipeline_payload()
     payload["schemas"]["upbit_schema"] = {
         "provider": "UPBIT",
@@ -379,6 +421,7 @@ def test_gold_multi_upstream_crypto_group_and_indicator_key_invariants() -> None
         "columns": {"candle_date_time_utc": {"name": "trade_date", "type": "date"}},
     }
     payload["sources"]["upbit_daily"] = _make_source_payload(
+        asset_class="crypto",
         provider="UPBIT",
         schema_id="upbit_schema",
         schedule_group="crypto",
@@ -388,7 +431,11 @@ def test_gold_multi_upstream_crypto_group_and_indicator_key_invariants() -> None
         "description": "bronze crypto",
         "layer": "bronze",
         "target_dataset": "bronze",
-        "selector": {"schedule_group": "crypto", "sources": ["upbit_daily"]},
+        "selector": {
+            "schedule_group": "crypto",
+            "asset_classes": ["crypto"],
+            "sources": ["upbit_daily"],
+        },
     }
     payload["workflows"]["silver_crypto"] = {
         "description": "silver crypto",
@@ -398,10 +445,16 @@ def test_gold_multi_upstream_crypto_group_and_indicator_key_invariants() -> None
         "target_dataset": "silver",
     }
     payload["workflows"]["gold_asia"]["upstream"] = ["silver_asia", "silver_crypto"]
+    payload["workflows"]["gold_asia"]["domains"] = [
+        "macro",
+        "market",
+        "commodity",
+        "crypto",
+        "equity",
+    ]
     payload["indicators"] = {
         "kr_us_spread": {
             "description": "cross spread",
-            "scope": "cross",
             "category": "spread",
             "operation": "spread",
             "left_job": "kr_10y",
@@ -422,25 +475,34 @@ def test_gold_multi_upstream_crypto_group_and_indicator_key_invariants() -> None
             },
         },
     }
+    gold_base: dict[str, Any] = {
+        "description": "gold feature store",
+        "layer": "gold",
+        "upstream": ["silver_asia"],
+        "source_dataset": "silver",
+        "target_dataset": "gold",
+    }
 
-    # 실행 (Act)
+    # 실행 (Act) — 정상 5대 도메인 검증 + Gold 스키마 위반(persist_masks 제거, domains/upstream/subpath) 차단
     cfg = PipelineConfig.model_validate(payload)
+    default_gold = GoldWorkflowConfig.model_validate(gold_base)
+
+    with pytest.raises(ValidationError) as exc_persist_masks:
+        GoldWorkflowConfig.model_validate({**gold_base, "persist_masks": True})
     with pytest.raises(ValidationError):
-        GoldWorkflowConfig(
-            description="empty",
-            layer="gold",
-            upstream=[],
-            source_dataset="silver",
-            target_dataset="gold",
-        )
+        GoldWorkflowConfig.model_validate({**gold_base, "upstream": []})
     with pytest.raises(ValidationError):
-        GoldWorkflowConfig(
-            description="dup",
-            layer="gold",
-            upstream=["silver_asia", "silver_asia"],
-            source_dataset="silver",
-            target_dataset="gold",
-        )
+        GoldWorkflowConfig.model_validate({**gold_base, "upstream": "   "})
+    with pytest.raises(ValidationError):
+        GoldWorkflowConfig.model_validate({**gold_base, "upstream": ["silver_asia", "silver_asia"]})
+    with pytest.raises(ValidationError):
+        GoldWorkflowConfig.model_validate({**gold_base, "domains": []})
+    with pytest.raises(ValidationError, match="gold.domains"):
+        GoldWorkflowConfig.model_validate({**gold_base, "domains": ["macro", "macro"]})
+    with pytest.raises(ValidationError):
+        GoldWorkflowConfig.model_validate({**gold_base, "domains": ["derivatives"]})
+    with pytest.raises(ValidationError):
+        GoldWorkflowConfig.model_validate({**gold_base, "target_subpath": "   "})
     with pytest.raises(ValidationError):
         PipelineConfig.model_validate(bad_blank_ind)
     with pytest.raises(ValidationError, match="silver_nonexistent"):
@@ -450,14 +512,30 @@ def test_gold_multi_upstream_crypto_group_and_indicator_key_invariants() -> None
     gold_wf = cfg.workflows["gold_asia"]
     assert isinstance(gold_wf, GoldWorkflowConfig)
     assert gold_wf.resolved_upstreams() == ("silver_asia", "silver_crypto")
+    assert gold_wf.domains == ["macro", "market", "commodity", "crypto", "equity"]
+    assert default_gold.target_subpath == "feature_store"
+    assert default_gold.domains == ["macro", "market", "commodity", "crypto"]
+    assert (default_gold.lookback_trading_days, default_gold.max_search_days) == (70, 120)
+    assert cfg.sources["upbit_daily"].asset_class == "crypto"
     assert cfg.sources["upbit_daily"].lookback_fetch_days == 3
+    assert exc_persist_masks.value.errors()[0]["type"] == "extra_forbidden"
 
 
 # ==============================================================================
 # 3. Pipeline 서브 스키마(Sources · Schemas · Preprocessing · Workflows) 불변식
 # ==============================================================================
 def test_source_catalog_rejects_blank_mappings_bad_filters_and_partial_reference_tuples() -> None:
-    # 준비 (Arrange)
+    # 준비 (Arrange) — 유효 문자열·목록 filter 및 완전 마스터·거래소 참조 + 위반 입력
+    valid_catalog = SourceCatalogConfig(
+        file="vendor.csv",
+        filter={"status": "ACTIVE", "exchange": ["NAS", "NYS"]},
+        master_file="indices.csv",
+        master_key_column="symbol",
+        canonical_key_column="symbol",
+        exchanges_file="exchanges.csv",
+        exchange_column="exchange",
+        param_columns={"k": "v"},
+    )
     bad_filters = ({"": "ACTIVE"}, {"status": "  "}, {"exchange": []}, {"exchange": ["KFE", " "]})
 
     # 실행 (Act)
@@ -485,6 +563,7 @@ def test_source_catalog_rejects_blank_mappings_bad_filters_and_partial_reference
         filter_errors.append(exc_filter.value)
 
     # 검증 (Assert)
+    assert valid_catalog.filter == {"status": "ACTIVE", "exchange": ["NAS", "NYS"]}
     assert "param_columns" in str(exc_param_key.value)
     assert "param_columns" in str(exc_param_val.value)
     assert "함께 지정" in str(exc_master.value)
@@ -493,9 +572,10 @@ def test_source_catalog_rejects_blank_mappings_bad_filters_and_partial_reference
     assert all("catalog.filter" in str(err) for err in filter_errors)
 
 
-def test_source_endpoint_validates_calendar_base_date_and_schedule_group_sources() -> None:
-    # 준비 (Arrange)
-    leap_payload = _make_source_payload(base_date="20240229")
+def test_source_endpoint_validates_calendar_base_date_schedule_group_and_instrument_type() -> None:
+    # 준비 (Arrange) — 윤년/비윤년, CSV schedule_group, instrument_type(None/index/fx/오류), crypto 자산군
+    leap_payload = _make_source_payload(base_date="20240229", instrument_type="index")
+    fx_payload = _make_source_payload(instrument_type="fx")
     non_leap_payload = _make_source_payload(base_date="20230229")
     csv_schedule_payload = _make_source_payload(
         schedule_group=None,
@@ -506,21 +586,33 @@ def test_source_endpoint_validates_calendar_base_date_and_schedule_group_sources
         },
     )
     missing_schedule_payload = _make_source_payload(schedule_group=None)
+    invalid_instrument_payload = _make_source_payload(instrument_type="bond")
+    invalid_asset_payload = _make_source_payload(asset_class="real_estate")
 
     # 실행 (Act)
     leap_ep = SourceEndpointConfig.model_validate(leap_payload)
+    fx_ep = SourceEndpointConfig.model_validate(fx_payload)
     csv_schedule_ep = SourceEndpointConfig.model_validate(csv_schedule_payload)
     with pytest.raises(ValidationError) as exc_date:
         SourceEndpointConfig.model_validate(non_leap_payload)
     with pytest.raises(ValidationError) as exc_schedule:
         SourceEndpointConfig.model_validate(missing_schedule_payload)
+    with pytest.raises(ValidationError) as exc_instrument:
+        SourceEndpointConfig.model_validate(invalid_instrument_payload)
+    with pytest.raises(ValidationError) as exc_asset:
+        SourceEndpointConfig.model_validate(invalid_asset_payload)
 
     # 검증 (Assert)
     assert leap_ep.base_date == "20240229"
+    assert leap_ep.instrument_type == "index"
+    assert fx_ep.instrument_type == "fx"
+    assert csv_schedule_ep.instrument_type is None
     assert csv_schedule_ep.schedule_group is None
     assert csv_schedule_ep.catalog.schedule_group_column == "schedule_group"
     assert "유효하지 않은 base_date" in str(exc_date.value)
     assert "schedule_group" in str(exc_schedule.value)
+    assert exc_instrument.value.error_count() >= 1
+    assert exc_asset.value.error_count() >= 1
 
 
 def test_source_endpoint_enforces_vendor_frequency_param_consistency() -> None:
@@ -670,8 +762,14 @@ def test_workflow_selector_and_gold_lookback_bounds() -> None:
 # 4. PipelineConfig & ConfigManager 교차 참조 및 전역 시드 상속 불변식
 # ==============================================================================
 def test_pipeline_validates_source_schema_references_and_blank_top_level_keys() -> None:
-    # 준비 (Arrange)
+    # 준비 (Arrange) — sources 미지정 셀렉터(schedule_group 전체 선택) 포함 정상 페이로드 + 위반 3종
     valid_payload = _make_pipeline_payload()
+    valid_payload["workflows"]["bronze_asia_all"] = {
+        "description": "bronze all asia sources",
+        "layer": "bronze",
+        "target_dataset": "bronze",
+        "selector": {"schedule_group": "asia"},
+    }
     missing_schema = _make_pipeline_payload()
     missing_schema["sources"]["kis_idx"]["schema_id"] = "nonexistent_schema"
     provider_mismatch = _make_pipeline_payload()
@@ -690,6 +788,8 @@ def test_pipeline_validates_source_schema_references_and_blank_top_level_keys() 
 
     # 검증 (Assert)
     assert isinstance(valid.workflows["bronze_asia"], BronzeWorkflowConfig)
+    assert isinstance(valid.workflows["bronze_asia_all"], BronzeWorkflowConfig)
+    assert valid.workflows["bronze_asia_all"].selector.sources is None
     assert isinstance(valid.workflows["silver_asia"], SilverWorkflowConfig)
     assert isinstance(valid.workflows["gold_asia"], GoldWorkflowConfig)
     assert "미정의 스키마" in str(exc_missing_schema.value)
@@ -735,20 +835,21 @@ def test_pipeline_validates_workflow_dag_layer_order_and_dataset_continuity() ->
     assert "target_dataset" in str(exc_chain.value)
 
 
-def test_pipeline_enforces_gold_lookback_against_both_preprocessing_windows() -> None:
-    # 준비 (Arrange)
-    diag_binding = _make_pipeline_payload(diag_window=30, ma_window=10, gold_lookback=25)
-    ma_binding = _make_pipeline_payload(diag_window=10, ma_window=30, gold_lookback=25)
+def test_pipeline_decouples_gold_feature_store_from_preprocessing_and_computes_required_min_lookback() -> None:
+    # 준비 (Arrange) — Gold Feature Store는 preprocessing 윈도우와 분리되어 독립 lookback 허용
+    diag_binding = _make_pipeline_payload(diag_window=30, ma_window=10, gold_lookback=15)
+    ma_binding = _make_pipeline_payload(diag_window=10, ma_window=30, gold_lookback=15)
 
     # 실행 (Act)
-    with pytest.raises(ValidationError) as exc_diag:
-        PipelineConfig.model_validate(diag_binding)
-    with pytest.raises(ValidationError) as exc_ma:
-        PipelineConfig.model_validate(ma_binding)
+    cfg_diag = PipelineConfig.model_validate(diag_binding)
+    cfg_ma = PipelineConfig.model_validate(ma_binding)
 
-    # 검증 (Assert)
-    assert "전처리 최소 요구 윈도우" in str(exc_diag.value)
-    assert "전처리 최소 요구 윈도우" in str(exc_ma.value)
+    # 검증 (Assert) — PipelineConfig는 통과하되 PreprocessingConfig.required_min_lookback()은 두 윈도우 최댓값 유지
+    assert cfg_diag.preprocessing.required_min_lookback() == 30
+    assert cfg_ma.preprocessing.required_min_lookback() == 30
+    gold_wf = cfg_diag.workflows["gold_asia"]
+    assert isinstance(gold_wf, GoldWorkflowConfig)
+    assert gold_wf.lookback_trading_days == 15
 
 
 def test_config_manager_inherits_global_seed_across_validate_and_init_entrypoints() -> None:

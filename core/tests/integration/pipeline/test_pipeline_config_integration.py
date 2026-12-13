@@ -1,6 +1,8 @@
 """실제 configs/*.yaml 및 data/metadata/*.csv 기반 파이프라인 배선·유니버스 확장 통합 테스트."""
 
-from src.common.dtos import ExtractedDTO
+import pandas as pd
+
+from src.common.dtos import ExtractedDTO, TransformedDTO
 from src.config import (
     ECOSSettings,
     FREDSettings,
@@ -30,33 +32,51 @@ def test_resolve_workflow_jobs_expands_real_three_market_universes() -> None:
     cfg = load_config(env="dev", domains=["pipeline"])
     assert cfg.pipeline is not None
 
-    # 실행 (Act) — 3개 시장 Bronze·Silver 및 통합 Gold 작업 전개
+    # 실행 (Act) — 3개 시장 Bronze·Silver 및 Gold Feature Store 작업 전개
     asia_bronze = resolve_workflow_jobs(cfg.pipeline, "bronze_daily_asia")
     global_bronze = resolve_workflow_jobs(cfg.pipeline, "bronze_daily_global")
     crypto_bronze = resolve_workflow_jobs(cfg.pipeline, "bronze_daily_crypto")
     asia_silver = resolve_workflow_jobs(cfg.pipeline, "silver_daily_asia")
+    global_silver = resolve_workflow_jobs(cfg.pipeline, "silver_daily_global")
     crypto_silver = resolve_workflow_jobs(cfg.pipeline, "silver_daily_crypto")
-    market_gold = resolve_workflow_jobs(cfg.pipeline, "gold_daily_market")
+    feature_store_gold = resolve_workflow_jobs(cfg.pipeline, "gold_daily_feature_store")
 
-    # 검증 (Assert) — 112 asia + 73 global + 5 crypto = 190건 상호 배타, 선행 0 및 ECOS 슬래시 키 보존
+    # 검증 (Assert) — 112 asia + 73 global + 5 crypto = 190건 상호 배타, 선행 0·슬래시 키·instrument_type 매핑
     assert len(asia_bronze) == 112
     assert len(global_bronze) == 73
     assert len(crypto_bronze) == 5
+    assert len(asia_bronze) + len(global_bronze) + len(crypto_bronze) == 190
     assert set(asia_bronze).isdisjoint(global_bronze)
     assert set(asia_bronze).isdisjoint(crypto_bronze)
     assert set(global_bronze).isdisjoint(crypto_bronze)
     assert set(asia_silver) == set(asia_bronze)
+    assert set(global_silver) == set(global_bronze)
     assert set(crypto_silver) == set(crypto_bronze)
-    assert market_gold == {}
+    assert feature_store_gold == {}
+
     assert asia_bronze["kis_kospi_daily"].params["FID_INPUT_ISCD"] == "00001"
+    assert asia_bronze["kis_kospi_daily"].instrument_type == "index"
+    assert asia_bronze["kis_fx_krw_usd_daily"].instrument_type == "fx"
     assert asia_bronze["ecos_bok_base_rate_daily"].params["series_id"] == "722Y001/0101000"
+    assert asia_bronze["ecos_bok_base_rate_daily"].instrument_type is None
+    assert global_bronze["kis_nasdaq_daily"].instrument_type == "index"
     assert global_bronze["kis_commodity_wti_daily"].params["FID_INPUT_ISCD"] == "M0402"
+    assert global_bronze["kis_commodity_wti_daily"].instrument_type is None
     assert crypto_bronze["upbit_krw_btc_daily"].schedule_group == "crypto"
+    assert crypto_bronze["upbit_krw_btc_daily"].instrument_type is None
+
+    all_jobs = {**asia_bronze, **global_bronze, **crypto_bronze}
+    for spec in all_jobs.values():
+        if spec.asset_class == "market":
+            assert spec.instrument_type in {"index", "fx"}
+        else:
+            assert spec.instrument_type is None
 
 
 def test_pipeline_factory_wires_real_medallion_layers() -> None:
     # 준비 (Arrange) — 실제 dev 파이프라인 설정과 공급자 더미 시크릿 구성
     cfg = load_config(env="dev", domains=["pipeline"])
+    assert cfg.pipeline is not None
     s3_settings = _build_dummy_s3_settings()
     provider_settings = {
         "KIS": KISSettings(KIS_APP_KEY="k", KIS_APP_SECRET="s", KIS_BASE_URL="https://kis.example.com"),
@@ -69,35 +89,61 @@ def test_pipeline_factory_wires_real_medallion_layers() -> None:
         ),
     }
 
-    # 실행 (Act) — Bronze / Silver / 통합 Gold 3계층 파이프라인 조립
+    # 실행 (Act) — Bronze / Silver(순수 원장) / Gold(Feature Store) 3계층 파이프라인 실배선 조립
     bronze_asia = create_pipeline("bronze_daily_asia", cfg, s3_settings, provider_settings)
     bronze_crypto = create_pipeline("bronze_daily_crypto", cfg, s3_settings, provider_settings)
     silver_asia = create_pipeline("silver_daily_asia", cfg, s3_settings)
-    gold_market = create_pipeline("gold_daily_market", cfg, s3_settings)
+    silver_global = create_pipeline("silver_daily_global", cfg, s3_settings)
+    silver_crypto = create_pipeline("silver_daily_crypto", cfg, s3_settings)
+    gold_fs = create_pipeline("gold_daily_feature_store", cfg, s3_settings)
 
-    # 검증 (Assert)
+    # 검증 (Assert) — Silver 순수 원장 배선 및 Gold Feature Store 배선(PreprocessorService 미주입)
     assert isinstance(bronze_asia, BronzePipeline)
     assert isinstance(bronze_crypto, BronzePipeline)
     assert isinstance(silver_asia, SilverPipeline)
-    assert isinstance(gold_market, GoldPipeline)
-    assert gold_market._upstream_markets == ("asia", "global", "crypto")
-    assert set(gold_market._indicators) == set(cfg.pipeline.indicators)
-    cross_indicator_ids = {
-        ind_id for ind_id, ind in gold_market._indicators.items() if ind.scope == "cross"
-    }
-    assert cross_indicator_ids == {"kr_us_10y_spread", "kr_us_2y_spread"}
+    assert isinstance(silver_global, SilverPipeline)
+    assert isinstance(silver_crypto, SilverPipeline)
+    assert isinstance(gold_fs, GoldPipeline)
+
+    assert (silver_asia._market, silver_global._market, silver_crypto._market) == (
+        "asia",
+        "global",
+        "crypto",
+    )
+    assert silver_asia._manifest_store is not None
+    assert silver_asia._partition_cols == ("year", "month")
+    assert not hasattr(silver_asia, "_indicators")
+
+    assert gold_fs._upstream_markets == ("asia", "global", "crypto")
+    assert gold_fs._market_filenames == ("asia.parquet", "global.parquet", "crypto.parquet")
+    assert gold_fs._workflow_config.target_subpath == "feature_store"
+    assert gold_fs._workflow_config.domains == ["macro", "market", "commodity", "crypto"]
+    assert gold_fs._partition_cols == ("year", "month")
+    assert len(gold_fs._indicators) == 7
+    assert set(gold_fs._indicators) == set(cfg.pipeline.indicators)
+    assert not hasattr(gold_fs, "_preprocessor_service")
 
 
-def test_storage_services_resolve_prod_catalog_bundle_key() -> None:
-    # 준비 (Arrange) — 실제 prod 카탈로그 설정으로 LoaderService 공개 키 해석 준비
+def test_storage_services_resolve_prod_catalog_layer_keys() -> None:
+    # 준비 (Arrange) — 실제 prod 카탈로그 설정으로 Bronze·Silver·Gold LoaderService 키 해석 준비
     cfg = load_config(env="prod", domains=["pipeline"])
     s3_settings = _build_dummy_s3_settings()
-    loader_svc = LoaderService(
+    bronze_loader = LoaderService(
         storage_config=cfg.global_config.storage,
         target_dataset="bronze",
         s3_settings=s3_settings,
     )
-    sample_dto = ExtractedDTO(
+    silver_loader = LoaderService(
+        storage_config=cfg.global_config.storage,
+        target_dataset="silver",
+        s3_settings=s3_settings,
+    )
+    gold_loader = LoaderService(
+        storage_config=cfg.global_config.storage,
+        target_dataset="gold",
+        s3_settings=s3_settings,
+    )
+    bronze_dto = ExtractedDTO(
         data=[{"job_id": "kis_kospi_daily", "payload": {"output2": []}}],
         meta={
             "source": "KIS",
@@ -108,12 +154,24 @@ def test_storage_services_resolve_prod_catalog_bundle_key() -> None:
             "bundle_format": "jsonl",
         },
     )
+    silver_dto = TransformedDTO(
+        data=pd.DataFrame({"trade_date": [pd.Timestamp("2026-05-14")], "year": ["2026"], "month": ["05"]}),
+        meta={"table_path": "market", "filename": "asia.parquet"},
+    )
+    gold_dto = TransformedDTO(
+        data=pd.DataFrame({"trade_date": [pd.Timestamp("2026-05-14")], "year": ["2026"], "month": ["05"]}),
+        meta={"table_path": "feature_store/cross_domain"},
+    )
 
-    # 실행 (Act) — 공개 API로 소스 번들 S3 키 조립
-    target_key = loader_svc.resolve_target_key(sample_dto)
+    # 실행 (Act) — 공개 API로 메달리온 3계층 S3 경로 키 조립
+    bronze_key = bronze_loader.resolve_target_key(bronze_dto)
+    silver_prefix = silver_loader.resolve_target_key(silver_dto)
+    gold_prefix = gold_loader.resolve_target_key(gold_dto)
 
-    # 검증 (Assert) — bronze/api_raw + source 파티션 + .jsonl.zst 규약 일치
-    assert target_key == (
+    # 검증 (Assert) — bronze JSONL.zst 규약 및 silver 도메인·gold feature_store 경로 일치
+    assert bronze_key == (
         "bronze/api_raw/provider=kis/source=kis_domestic_index/"
         "year=2026/month=05/day=14/kis_domestic_index_20260514.jsonl.zst"
     )
+    assert silver_prefix == "silver/market"
+    assert gold_prefix == "gold/feature_store/cross_domain"
