@@ -43,9 +43,15 @@ from src.pipeline.abstract_pipeline import (
     parse_date_range,
     parse_execution_date,
 )
+from src.pipeline.controls.validators import (
+    find_insufficient_lookback_domains,
+    validate_silver_domains_completeness,
+    validate_upstream_silver_manifests,
+)
 
 if TYPE_CHECKING:
     from src.loader.loader_service import LoaderService
+    from src.pipeline.controls.manifest import S3ManifestStore, SilverRunManifest
     from src.reader.reader_service import ReaderService
 
 
@@ -62,6 +68,8 @@ class GoldPipeline(AbstractPipeline):
         _upstream_markets (tuple[str, ...]): 통합 판독 대상 상류 스케줄 그룹 목록(예: ``("asia", "global", "crypto")``).
         _market_filenames (tuple[str, ...]): 상류 스케줄 그룹별 월별 Parquet 파일명 목록.
         _indicators (dict[str, DomainIndicatorConfig]): 선언적 교차 도메인 지표 설정 매핑.
+        _silver_manifest_store (S3ManifestStore | None): 상류 Silver 실행 매니페스트 조회 저장소.
+        _require_upstream_manifests (bool): 상류 Silver 매니페스트 존재 필수 여부.
         _partition_cols (tuple[str, ...]): 타겟 데이터셋 Hive 날짜 파티션 컬럼 목록.
     """
 
@@ -74,6 +82,8 @@ class GoldPipeline(AbstractPipeline):
         *,
         upstream_markets: Sequence[str],
         indicators: Mapping[str, DomainIndicatorConfig] | None = None,
+        silver_manifest_store: S3ManifestStore | None = None,
+        require_upstream_manifests: bool = True,
         partition_cols: Sequence[str] = MONTHLY_DATE_PARTITION_COLS,
         max_read_workers: int = 8,
     ) -> None:
@@ -86,6 +96,9 @@ class GoldPipeline(AbstractPipeline):
             loader_service (LoaderService): 주입된 Gold Parquet Upsert 적재 서비스.
             upstream_markets (Sequence[str]): 통합 대상 상류 스케줄 그룹 목록.
             indicators (Mapping[str, DomainIndicatorConfig] | None, optional): 선언적 도메인 지표 설정 매핑.
+            silver_manifest_store (S3ManifestStore | None, optional): 상류 Silver 실행 매니페스트 저장소.
+            require_upstream_manifests (bool, optional): ``silver_manifest_store`` 주입 시 상류 Silver
+                매니페스트 미존재를 차단할지 여부. 기본값 True.
             partition_cols (Sequence[str], optional): 타겟 Parquet 날짜 파티션 컬럼 목록.
             max_read_workers (int, optional): 도메인별 Silver 병렬 판독 워커 스레드 상한. 기본값 8.
 
@@ -132,11 +145,13 @@ class GoldPipeline(AbstractPipeline):
                 error_code=ConfigErrorCode.SCHEMA_VALIDATION,
             )
 
-        # 2. 상류 마켓 파일명·지표·파티션·병렬 판독 정책 바인딩
+        # 2. 상류 마켓 파일명·지표·Silver 매니페스트·파티션·병렬 판독 정책 바인딩
         self._market_filenames: tuple[str, ...] = tuple(
             f"{market}.parquet" for market in self._upstream_markets
         )
         self._indicators: dict[str, DomainIndicatorConfig] = dict(indicators or {})
+        self._silver_manifest_store = silver_manifest_store
+        self._require_upstream_manifests = require_upstream_manifests
         self._partition_cols: tuple[str, ...] = tuple(partition_cols)
         self._max_read_workers = max(1, max_read_workers)
 
@@ -159,14 +174,17 @@ class GoldPipeline(AbstractPipeline):
             dict[str, Any]: Gold Feature Store 배치 실행 요약 및 상태 리포트.
         """
         try:
-            # 1. 평가 구간 [eval_start, eval_end] 확정 및 룩백 역산 시작일(fetch_start) 계산
+            # 1. 평가 구간 [eval_start, eval_end] 및 백필 키 식별 문자열 확정
             date_range = parse_date_range(start_date, end_date)
             if date_range is not None:
                 eval_start, eval_end = date_range
+                resolved_start: str | None = eval_start.strftime("%Y%m%d")
+                resolved_end: str | None = eval_end.strftime("%Y%m%d")
             else:
                 single_dt = parse_execution_date(execution_date)
                 eval_start, eval_end = single_dt, single_dt
-            fetch_start = eval_start - datetime.timedelta(days=self._workflow_config.max_search_days)
+                resolved_start = None
+                resolved_end = None
             target_date_str = eval_end.strftime("%Y%m%d")
             weekday_str = WEEKDAY_NAMES[eval_end.weekday()]
             self._logger.info(
@@ -176,15 +194,66 @@ class GoldPipeline(AbstractPipeline):
                 f"상류 시장: {list(self._upstream_markets)})"
             )
 
-            # 2. 선언된 Silver 도메인별 {schedule_group}.parquet 월별 범위 병렬 판독
+            # 2. 완결성 게이트 1: 상류 Silver 매니페스트 전체 로드·검증 및 전원 휴장 조기 종료
+            expected_domains: frozenset[str] = frozenset()
+            if self._silver_manifest_store is not None:
+                upstreams = self._workflow_config.resolved_upstreams()
+                upstream_manifests = await self._load_upstream_silver_manifests(
+                    upstreams=upstreams,
+                    execution_date=target_date_str,
+                    start_date=resolved_start,
+                    end_date=resolved_end,
+                )
+                upstream_check = validate_upstream_silver_manifests(
+                    upstream_manifests,
+                    upstream_workflows=upstreams,
+                    configured_domains=self._workflow_config.domains,
+                    require_manifests=self._require_upstream_manifests,
+                )
+                if not upstream_check.is_valid:
+                    err_msg = str(
+                        (upstream_check.error_info or {}).get("message")
+                        or "상류 Silver 매니페스트 검증 실패"
+                    )
+                    self._logger.error(f"[{self._task_name}] {err_msg}")
+                    return {
+                        "status": STATUS_FAIL_PROCESS,
+                        "task_name": self._task_name,
+                        "execution_date": target_date_str,
+                        "error_info": upstream_check.error_info,
+                    }
+                if upstream_check.all_empty:
+                    return self._return_empty(
+                        target_date_str,
+                        "모든 상류 Silver 워크플로우가 정상 휴장(EMPTY_MARKET) 상태입니다.",
+                    )
+                expected_domains = upstream_check.expected_domains
+
+            # 3. 선언된 Silver 도메인별 확장 판독 창 기반 {schedule_group}.parquet 월별 병렬 판독
             try:
                 domain_frames = await asyncio.to_thread(
                     self._read_silver_domains_range,
-                    fetch_start=fetch_start,
+                    eval_start=eval_start,
                     fetch_end=eval_end,
                 )
             finally:
                 self._reader_service.log_batch_summary()
+
+            # 4. 완결성 게이트 2(기대 도메인 누락 차단) · 공백 가드 · 룩백 워밍업 부족 경고
+            if expected_domains:
+                completeness = validate_silver_domains_completeness(expected_domains, domain_frames)
+                if not completeness.is_valid:
+                    err_msg = str(
+                        (completeness.error_info or {}).get("message")
+                        or "Silver 기대 도메인 판독 누락"
+                    )
+                    self._logger.error(f"[{self._task_name}] {err_msg}")
+                    return {
+                        "status": STATUS_FAIL_PROCESS,
+                        "task_name": self._task_name,
+                        "execution_date": target_date_str,
+                        "error_info": completeness.error_info,
+                    }
 
             if not domain_frames:
                 return self._return_empty(
@@ -192,7 +261,19 @@ class GoldPipeline(AbstractPipeline):
                     "대상 조회 윈도우 범위 내 Silver 도메인 원장 데이터가 전무합니다.",
                 )
 
-            # 3. 도메인 패널·교차 도메인 Feature Store 테이블 일괄 조립 (미래 차단 + 평가 구간 슬라이싱)
+            insufficient_lookback = find_insufficient_lookback_domains(
+                domain_frames,
+                eval_start=eval_start,
+                lookback_trading_days=self._workflow_config.lookback_trading_days,
+            )
+            if insufficient_lookback:
+                self._logger.warning(
+                    f"[{self._task_name}] 평가 시작일({eval_start:%Y%m%d}) 기준 최소 룩백 거래일"
+                    f"({self._workflow_config.lookback_trading_days}일)에 미달하는 Silver 도메인이 "
+                    f"감지되었습니다: {insufficient_lookback}"
+                )
+
+            # 5. 도메인 패널·교차 도메인 Feature Store 테이블 일괄 조립 (미래 차단 + 평가 구간 슬라이싱)
             feature_tables = await asyncio.to_thread(
                 build_feature_store_tables,
                 domain_frames=domain_frames,
@@ -280,23 +361,60 @@ class GoldPipeline(AbstractPipeline):
                 "error_info": unexpected.to_dict(),
             }
 
+    async def _load_upstream_silver_manifests(
+        self,
+        *,
+        upstreams: tuple[str, ...],
+        execution_date: str,
+        start_date: str | None,
+        end_date: str | None,
+    ) -> dict[str, SilverRunManifest | None]:
+        """선언된 모든 상류 Silver 워크플로우의 실행 매니페스트를 워커 스레드에서 병렬 로드한다."""
+        # 1. 저장소 미주입·상류 부재 조기 반환 후 상류별 S3 매니페스트 병렬 조회
+        if self._silver_manifest_store is None or not upstreams:
+            return {}
+        store = self._silver_manifest_store
+        tasks = [
+            asyncio.create_task(
+                asyncio.to_thread(
+                    store.load_silver_manifest,
+                    upstream_id,
+                    execution_date,
+                    start_date=start_date,
+                    end_date=end_date,
+                )
+            )
+            for upstream_id in upstreams
+        ]
+        try:
+            loaded = await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        return dict(zip(upstreams, loaded, strict=True))
+
     def _read_silver_domains_range(
         self,
         *,
-        fetch_start: datetime.date,
+        eval_start: datetime.date,
         fetch_end: datetime.date,
     ) -> dict[str, pd.DataFrame]:
-        """선언된 Silver 도메인 목록에 대해 상류 스케줄 그룹 파일들을 병렬 범위 판독한다."""
-        # 1. 빈 도메인 조기 반환 후 도메인별 범위 판독 실행(단일 동기, 다중 ThreadPoolExecutor 병렬)
+        """선언된 Silver 도메인 목록에 대해 도메인별 확장 판독 창으로 상류 시장 파일들을 병렬 판독한다."""
+        # 1. 빈 도메인 조기 반환 후 도메인별 개별 역산 시작일 산출 및 병렬 범위 판독 실행
         domains = tuple(self._workflow_config.domains)
         if not domains:
             return {}
         source_layer = self._workflow_config.source_dataset
 
         def _fetch_one(domain: str) -> tuple[str, pd.DataFrame]:
+            search_days = _resolve_domain_search_days(self._workflow_config, domain)
+            domain_fetch_start = eval_start - datetime.timedelta(days=search_days)
             df = self._reader_service.read_date_range(
                 subpath=domain,
-                start_date=fetch_start,
+                start_date=domain_fetch_start,
                 end_date=fetch_end,
                 source_layer=source_layer,
                 date_col=COL_TRADE_DATE,
@@ -476,6 +594,18 @@ class GoldPipeline(AbstractPipeline):
 # ==============================================================================
 # Internal Helper Functions
 # ==============================================================================
+def _resolve_domain_search_days(
+    workflow_config: GoldWorkflowConfig,
+    domain: str,
+) -> int:
+    """도메인별 Silver 역산 탐색 일수를 resolve_search_days 계약(미보유 시 max_search_days 폴백)으로 산출한다."""
+    # 1. GoldWorkflowConfig.resolve_search_days 우선 호출, 미보유 구 스키마는 max_search_days 폴백
+    resolver = getattr(workflow_config, "resolve_search_days", None)
+    if callable(resolver):
+        return int(resolver(domain))
+    return int(workflow_config.max_search_days)
+
+
 def _count_evaluated_days(feature_tables: Mapping[str, pd.DataFrame]) -> int:
     """산출된 모든 Feature Store 테이블에 걸친 고유 평가 거래일 수 합집합을 계산한다."""
     # 1. 안전 날짜 정규화(자정 절사·TZ 제거·혼합 포맷 대응) 후 고유 거래일 수 산출

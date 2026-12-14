@@ -14,6 +14,7 @@ import pandas as pd
 from src.builder import build_silver_domain_tables, normalize_trade_date_series
 from src.common.decorators.log_decorator import log_decorator
 from src.common.dtos import ResolvedJobSpec, TransformedDTO
+from src.common.log import KST_TIMEZONE
 from src.config.schemas.pipeline import SilverWorkflowConfig
 from src.exceptions import (
     AriaError,
@@ -39,11 +40,19 @@ from src.pipeline.abstract_pipeline import (
     parse_date_range,
     parse_execution_date,
 )
-from src.pipeline.manifest import MANIFEST_JOB_EMPTY, BronzeRunManifest
+from src.pipeline.controls.manifest import (
+    MANIFEST_JOB_EMPTY,
+    MANIFEST_SILVER_EMPTY,
+    MANIFEST_SILVER_FAILED,
+    MANIFEST_SILVER_SUCCESS,
+    BronzeRunManifest,
+    SilverRunManifest,
+)
+from src.pipeline.controls.validators import validate_upstream_bronze_manifest
 
 if TYPE_CHECKING:
     from src.loader.loader_service import LoaderService
-    from src.pipeline.manifest import S3ManifestStore
+    from src.pipeline.controls.manifest import S3ManifestStore
     from src.reader.reader_service import ReaderService
     from src.transformer.transformer_service import TransformerService
 
@@ -67,6 +76,8 @@ class SilverPipeline(AbstractPipeline):
         _transformer_service (TransformerService): 스키마 정규화 변환 서비스.
         _loader_service (LoaderService): Silver Parquet Upsert 적재 서비스.
         _manifest_store (S3ManifestStore | None): 상류 Bronze 매니페스트 조회 저장소.
+        _silver_manifest_store (S3ManifestStore | None): Silver 실행 매니페스트 영속화 저장소.
+        _require_manifest (bool): 상류 Bronze 매니페스트 존재 필수 여부(Silent Fallback 차단).
         _job_specs (dict[str, ResolvedJobSpec]): 상류 셀렉터에서 전개된 작업 명세 매핑.
         _market (str): 소속 시장 스케줄 그룹(``"asia"``, ``"global"``, ``"crypto"``).
         _partition_cols (tuple[str, ...]): Silver 타겟 Hive 날짜 파티션 컬럼 목록.
@@ -83,6 +94,8 @@ class SilverPipeline(AbstractPipeline):
         *,
         market: str,
         manifest_store: S3ManifestStore | None = None,
+        silver_manifest_store: S3ManifestStore | None = None,
+        require_manifest: bool = True,
         partition_cols: Sequence[str] = MONTHLY_DATE_PARTITION_COLS,
         max_read_workers: int = 8,
     ) -> None:
@@ -97,6 +110,9 @@ class SilverPipeline(AbstractPipeline):
             job_specs (Mapping[str, ResolvedJobSpec]): 상류 셀렉터에서 전개된 작업 명세 매핑.
             market (str): 소속 시장 스케줄 그룹(``"asia"``, ``"global"``, ``"crypto"``).
             manifest_store (S3ManifestStore | None, optional): 상류 Bronze 매니페스트 저장소.
+            silver_manifest_store (S3ManifestStore | None, optional): Silver 실행 매니페스트 저장소.
+            require_manifest (bool, optional): ``manifest_store`` 주입 시 상류 Bronze 매니페스트
+                미존재(None)를 차단할지 여부. 기본값 True.
             partition_cols (Sequence[str], optional): 타겟 Parquet 날짜 파티션 컬럼 목록.
             max_read_workers (int, optional): 소스 번들 병렬 S3 판독 워커 스레드 상한. 기본값 8.
 
@@ -117,6 +133,8 @@ class SilverPipeline(AbstractPipeline):
         self._transformer_service = transformer_service
         self._loader_service = loader_service
         self._manifest_store = manifest_store
+        self._silver_manifest_store = silver_manifest_store
+        self._require_manifest = require_manifest
         self._job_specs: dict[str, ResolvedJobSpec] = dict(job_specs)
         self._market = clean_market
         self._partition_cols: tuple[str, ...] = tuple(partition_cols)
@@ -144,6 +162,10 @@ class SilverPipeline(AbstractPipeline):
         if not self._job_specs:
             return self._build_batch_summary(STATUS_EMPTY_JOBS)
 
+        resolved_date: str | None = None
+        resolved_start: str | None = None
+        resolved_end: str | None = None
+        invalid_quality_rows = 0
         try:
             # 2. 처리 대상 거래 기준일 및 선택적 구간 백필 범위 확정 (이중 T-1 차감 제거)
             date_range = parse_date_range(start_date, end_date)
@@ -158,30 +180,36 @@ class SilverPipeline(AbstractPipeline):
                 f"(시장: {self._market}, 기준일: {resolved_date} ({weekday_str}))"
             )
 
-            # 3. 상류 Bronze 매니페스트 검증: 장애 실패 작업 존재 시 불완전 적재 원천 차단
+            # 3. 상류 Bronze 매니페스트 완결성 게이트: 미존재(Silent Fallback) 및 실패 작업 원천 차단
             manifest = await self._load_upstream_manifest(
                 resolved_date,
                 start_date=resolved_start,
                 end_date=resolved_end,
             )
-            if manifest is not None and manifest.failed_job_ids:
-                failed_ids = manifest.failed_job_ids
-                self._logger.error(
-                    f"[{self._task_name}] 상류 Bronze({self._workflow_config.upstream}) 매니페스트에 "
-                    f"실패 작업 {len(failed_ids)}건이 존재하여 불완전 Silver 적재를 차단합니다: {failed_ids}"
+            manifest_check = validate_upstream_bronze_manifest(
+                manifest,
+                upstream_workflow=self._workflow_config.upstream,
+                require_manifest=self._require_manifest and self._manifest_store is not None,
+                fail_status=STATUS_FAIL_READ,
+            )
+            if not manifest_check.is_valid:
+                err_msg = str(
+                    (manifest_check.error_info or {}).get("message")
+                    or "상류 Bronze 매니페스트 검증 실패"
                 )
-                return self._build_batch_summary(
+                self._logger.error(f"[{self._task_name}] {err_msg}")
+                return await self._fail_with_manifest(
                     STATUS_FAIL_PROCESS,
                     execution_date=resolved_date,
-                    counts={"success": 0, "skip": len(manifest.empty_job_ids), "fail": len(failed_ids)},
-                    details=[
-                        {"job_id": jid, "status": STATUS_FAIL_READ, "reason": manifest.jobs[jid].error}
-                        for jid in failed_ids
-                    ],
-                    error_info={
-                        "message": f"상류 Bronze 수집 실패 {len(failed_ids)}건 감지(Manifest 기반 차단)",
-                        "failed_job_ids": failed_ids,
+                    start_date=resolved_start,
+                    end_date=resolved_end,
+                    counts={
+                        "success": 0,
+                        "skip": manifest_check.empty_job_count,
+                        "fail": len(manifest_check.failed_job_ids),
                     },
+                    details=list(manifest_check.failed_details),
+                    error_info=manifest_check.error_info,
                 )
 
             # 4. 소스 번들 병렬 판독 → 작업별 스키마 변환·날짜 범위 필터링
@@ -201,9 +229,11 @@ class SilverPipeline(AbstractPipeline):
                     f"[{self._task_name}] 기준일({resolved_date}) 처리 중 {counts['fail']}건의 판독·변환 장애가 "
                     "발생하여 Silver 적재를 중단합니다."
                 )
-                return self._build_batch_summary(
+                return await self._fail_with_manifest(
                     STATUS_FAIL_PROCESS,
                     execution_date=resolved_date,
+                    start_date=resolved_start,
+                    end_date=resolved_end,
                     counts=counts,
                     details=job_details,
                     error_info={
@@ -212,7 +242,7 @@ class SilverPipeline(AbstractPipeline):
                     },
                 )
 
-            # 5. 5대 도메인별 Silver 표준 Long 원장 라우팅·정제·조립 (워커 스레드 오프로딩)
+            # 5. 5대 도메인별 Silver 표준 Long 원장 라우팅·정제·조립 및 휴장(EMPTY_MARKET) 매니페스트 영속화
             domain_tables = await asyncio.to_thread(
                 build_silver_domain_tables,
                 job_frames=job_frames,
@@ -225,33 +255,77 @@ class SilverPipeline(AbstractPipeline):
                     f"[{self._task_name}] 기준일({resolved_date})에 적재할 유효 데이터가 없습니다(휴장일). "
                     "적재를 생략하고 정상 완료합니다."
                 )
+                empty_manifest = SilverRunManifest(
+                    workflow_id=self._task_name,
+                    market=self._market,
+                    execution_date=resolved_date,
+                    status=MANIFEST_SILVER_EMPTY,
+                    created_at=datetime.datetime.now(KST_TIMEZONE).isoformat(),
+                    loaded_tables={},
+                    invalid_quality_rows=0,
+                    max_trade_date=None,
+                    start_date=resolved_start,
+                    end_date=resolved_end,
+                )
+                manifest_key = await self._save_silver_manifest(empty_manifest)
                 return self._build_batch_summary(
                     STATUS_SUCCESS,
                     execution_date=resolved_date,
                     counts=counts,
                     details=job_details,
+                    manifest_key=manifest_key,
+                    invalid_quality_rows=0,
                 )
 
-            # 6. 비어 있지 않은 도메인 원장을 {domain}/year=.../month=.../{schedule_group}.parquet으로 Upsert 적재
+            # 6. 품질 이상 행·최신 거래일 집계 및 월별 Atomic PUT Upsert 적재
+            invalid_quality_rows, max_trade_date = _summarize_domain_tables(domain_tables)
+            if invalid_quality_rows > 0:
+                self._logger.warning(
+                    f"[{self._task_name}] Silver 도메인 원장 정제 결과 품질 경고 행 "
+                    f"(is_quality_valid=False) {invalid_quality_rows}건이 감지되었습니다."
+                )
             try:
                 loaded_tables = await self._upsert_silver_tables(domain_tables)
             finally:
                 self._loader_service.log_batch_summary()
 
-            # 7. 최종 요약 로깅 및 반환
+            # 7. Silver SUCCESS 실행 매니페스트 영속화 및 최종 요약 반환
+            success_manifest = SilverRunManifest(
+                workflow_id=self._task_name,
+                market=self._market,
+                execution_date=resolved_date,
+                status=MANIFEST_SILVER_SUCCESS,
+                created_at=datetime.datetime.now(KST_TIMEZONE).isoformat(),
+                loaded_tables=loaded_tables,
+                invalid_quality_rows=invalid_quality_rows,
+                max_trade_date=max_trade_date,
+                start_date=resolved_start,
+                end_date=resolved_end,
+            )
+            manifest_key = await self._save_silver_manifest(success_manifest)
+
             self._log_summary(counts, job_details)
             summary = self._build_batch_summary(
                 STATUS_SUCCESS,
                 execution_date=resolved_date,
                 counts=counts,
                 details=job_details,
+                manifest_key=manifest_key,
+                invalid_quality_rows=invalid_quality_rows,
             )
             summary["loaded_tables"] = loaded_tables
             return summary
 
         except (ConfigurationError, ReaderError, TransformerError, BuilderError, LoaderError) as exc:
             self._logger.error(f"[{self._task_name}] Silver 파이프라인 처리 단계 오류 발생: {exc}")
-            return self._build_batch_summary(STATUS_FAIL_PROCESS, error_info=exc.to_dict())
+            return await self._fail_with_manifest(
+                STATUS_FAIL_PROCESS,
+                execution_date=resolved_date,
+                start_date=resolved_start,
+                end_date=resolved_end,
+                error_info=exc.to_dict(),
+                invalid_quality_rows=invalid_quality_rows,
+            )
         except Exception as exc:
             self._logger.critical(
                 f"[{self._task_name}] Silver 오케스트레이터 내부 시스템 오류 발생: {exc}",
@@ -262,7 +336,14 @@ class SilverPipeline(AbstractPipeline):
                 original_exception=exc,
                 should_retry=False,
             )
-            return self._build_batch_summary(STATUS_SYSTEM_ERROR, error_info=unexpected.to_dict())
+            return await self._fail_with_manifest(
+                STATUS_SYSTEM_ERROR,
+                execution_date=resolved_date,
+                start_date=resolved_start,
+                end_date=resolved_end,
+                error_info=unexpected.to_dict(),
+                invalid_quality_rows=invalid_quality_rows,
+            )
 
     async def _load_upstream_manifest(
         self,
@@ -281,6 +362,62 @@ class SilverPipeline(AbstractPipeline):
             execution_date,
             start_date=start_date,
             end_date=end_date,
+        )
+
+    async def _save_silver_manifest(self, manifest: SilverRunManifest) -> str | None:
+        """Silver 실행 매니페스트를 주입된 저장소에 워커 스레드로 영속화하고 S3 키를 반환한다."""
+        # 1. Silver 매니페스트 저장소 미주입 시 생략(None 반환)
+        if self._silver_manifest_store is None:
+            return None
+        return await asyncio.to_thread(self._silver_manifest_store.save_silver_manifest, manifest)
+
+    async def _fail_with_manifest(
+        self,
+        status: str,
+        *,
+        execution_date: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        counts: dict[str, int] | None = None,
+        details: list[dict[str, Any]] | None = None,
+        error_info: dict[str, Any] | None = None,
+        invalid_quality_rows: int = 0,
+    ) -> dict[str, Any]:
+        """실패 상태를 best-effort Silver 매니페스트로 영속화하고 표준 배치 요약을 반환한다."""
+        # 1. 기준일과 Silver 매니페스트 저장소가 유효하면 FAILED 매니페스트 best-effort 기록
+        manifest_key: str | None = None
+        if self._silver_manifest_store is not None and execution_date is not None:
+            error_msg = str((error_info or {}).get("message") or status)
+            failed_manifest = SilverRunManifest(
+                workflow_id=self._task_name,
+                market=self._market,
+                execution_date=execution_date,
+                status=MANIFEST_SILVER_FAILED,
+                created_at=datetime.datetime.now(KST_TIMEZONE).isoformat(),
+                loaded_tables={},
+                invalid_quality_rows=invalid_quality_rows,
+                max_trade_date=None,
+                start_date=start_date,
+                end_date=end_date,
+                error=error_msg,
+            )
+            try:
+                manifest_key = await self._save_silver_manifest(failed_manifest)
+            except Exception as save_exc:
+                self._logger.warning(
+                    f"[{self._task_name}] 실패 Silver 매니페스트 best-effort 저장 실패(원인 오류 유지): "
+                    f"{save_exc}"
+                )
+
+        # 2. manifest_key·invalid_quality_rows가 일관 포함된 실패 배치 요약 반환
+        return self._build_batch_summary(
+            status,
+            execution_date=execution_date,
+            counts=counts,
+            details=details,
+            error_info=error_info,
+            manifest_key=manifest_key,
+            invalid_quality_rows=invalid_quality_rows,
         )
 
     def _read_and_transform_jobs(
@@ -508,6 +645,8 @@ class SilverPipeline(AbstractPipeline):
         counts: dict[str, int] | None = None,
         details: list[dict[str, Any]] | None = None,
         error_info: dict[str, Any] | None = None,
+        manifest_key: str | None = None,
+        invalid_quality_rows: int = 0,
     ) -> dict[str, Any]:
         """Silver 배치 실행 결과를 일관된 요약 딕셔너리 스키마로 조립한다."""
         # 1. 건수 기본값 보정 및 표준 응답 스키마 조립
@@ -517,6 +656,8 @@ class SilverPipeline(AbstractPipeline):
             "task_name": self._task_name,
             "market": self._market,
             "execution_date": execution_date,
+            "manifest_key": manifest_key,
+            "invalid_quality_rows": invalid_quality_rows,
             "total_jobs": len(self._job_specs),
             "success_jobs": resolved_counts["success"],
             "skip_jobs": resolved_counts["skip"],
@@ -546,6 +687,30 @@ class SilverPipeline(AbstractPipeline):
 # ==============================================================================
 # Internal Helper Functions
 # ==============================================================================
+def _summarize_domain_tables(
+    domain_tables: Mapping[str, pd.DataFrame],
+) -> tuple[int, str | None]:
+    """조립된 Silver 도메인 테이블 전체에서 품질 경고 행 수와 최신 거래일(YYYYMMDD)을 집계한다."""
+    # 1. 각 도메인 테이블의 is_quality_valid=False 건수 누적 및 최신 trade_date 갱신
+    invalid_quality_rows = 0
+    max_trade_ts: pd.Timestamp | None = None
+    for table_df in domain_tables.values():
+        if table_df.empty:
+            continue
+        if "is_quality_valid" in table_df.columns:
+            valid_flags = table_df["is_quality_valid"].to_numpy(dtype=bool, na_value=False)
+            invalid_quality_rows += int((~valid_flags).sum())
+        if COL_TRADE_DATE in table_df.columns:
+            normalized_dates = normalize_trade_date_series(table_df[COL_TRADE_DATE]).dropna()
+            if not normalized_dates.empty:
+                table_max = normalized_dates.max()
+                if max_trade_ts is None or table_max > max_trade_ts:
+                    max_trade_ts = table_max
+
+    max_trade_date = max_trade_ts.strftime("%Y%m%d") if max_trade_ts is not None else None
+    return invalid_quality_rows, max_trade_date
+
+
 def _filter_trade_date_window(
     job_df: pd.DataFrame,
     *,

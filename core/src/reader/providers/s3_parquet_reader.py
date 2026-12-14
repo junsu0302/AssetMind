@@ -13,6 +13,7 @@ import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 from botocore.exceptions import ClientError
 
+from src.common.dates import normalize_boundary_timestamp, normalize_trade_date_series
 from src.common.s3 import (
     IOPolicyProtocol,
     S3CredentialsProtocol,
@@ -150,8 +151,8 @@ class S3ParquetStreamingReader(AbstractS3Reader):
                     message=f"[{self.provider_name}] 날짜 필터 기준 컬럼('{date_col}')이 Parquet 데이터에 존재하지 않습니다.",
                     source_path=source_path,
                 )
-            parsed_dates = pd.to_datetime(df[date_col], errors="coerce")
-            corrupt_mask = df[date_col].notna() & parsed_dates.isna()
+            normalized_dates = normalize_trade_date_series(df[date_col])
+            corrupt_mask = df[date_col].notna() & normalized_dates.isna()
             if corrupt_mask.any():
                 raise DataReadStreamError(
                     message=(
@@ -160,9 +161,6 @@ class S3ParquetStreamingReader(AbstractS3Reader):
                     ),
                     source_path=source_path,
                 )
-            if getattr(parsed_dates.dt, "tz", None) is not None:
-                parsed_dates = parsed_dates.dt.tz_localize(None)
-            normalized_dates = parsed_dates.dt.normalize()
             mask = normalized_dates.notna() & (normalized_dates >= start_ts) & (normalized_dates <= end_ts)
             df = df.loc[mask].copy()
             df[date_col] = normalized_dates.loc[mask]
@@ -260,17 +258,16 @@ def _normalize_boundary_timestamp(
     field_name: str,
     provider_name: str,
 ) -> pd.Timestamp:
-    """날짜·일시 경계값의 타입·NaT 여부를 엄격 검증하고 tz-naive 자정 기준 pd.Timestamp로 정규화한다."""
-    # 1. datetime.date/pd.Timestamp 외 입력(None, int, bool, str 등) 및 NaT 즉시 차단
-    if not isinstance(boundary, (datetime.date, pd.Timestamp)) or pd.isna(boundary):
+    """날짜·일시 경계값의 타입·NaT 여부를 엄격 검증하고 KST 기준 tz-naive 자정 pd.Timestamp로 정규화한다."""
+    # 1. 공용 경계 정규화기 위임 후 타입·NaT 오류를 ReaderInitializationError로 변환
+    try:
+        return normalize_boundary_timestamp(boundary, field_name=field_name)
+    except ValueError as exc:
         raise ReaderInitializationError(
             message=f"[{provider_name}] {field_name}는 유효한 datetime.date/datetime 객체여야 합니다: {boundary!r}",
             provider_name=provider_name,
-        )
-    ts = pd.Timestamp(boundary)
-    if ts.tzinfo is not None:
-        ts = ts.tz_localize(None)
-    return ts.normalize()
+            original_exception=exc,
+        ) from exc
 
 
 def _normalize_parquet_filenames(

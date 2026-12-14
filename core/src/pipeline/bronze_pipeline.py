@@ -30,7 +30,7 @@ from src.pipeline.abstract_pipeline import (
     parse_date_range,
     parse_execution_date,
 )
-from src.pipeline.manifest import (
+from src.pipeline.controls.manifest import (
     MANIFEST_JOB_EMPTY,
     MANIFEST_JOB_FAILED,
     MANIFEST_JOB_SUCCESS,
@@ -43,7 +43,7 @@ from src.pipeline.manifest import (
 if TYPE_CHECKING:
     from src.extractor.extractor_service import ExtractorService
     from src.loader.loader_service import LoaderService
-    from src.pipeline.manifest import S3ManifestStore
+    from src.pipeline.controls.manifest import S3ManifestStore
 
 # ==============================================================================
 # Constants & Configuration
@@ -424,6 +424,7 @@ class BronzePipeline(AbstractPipeline):
             "source": provider,
             "source_id": source_id,
             "job_id": source_id,
+            "schedule_group": self._workflow_config.selector.schedule_group,
             "execution_date": partition_date,
             "partition_date": partition_date,
             "bundle_format": "jsonl",

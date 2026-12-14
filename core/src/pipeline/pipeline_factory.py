@@ -24,7 +24,7 @@ from src.exceptions import ConfigErrorCode, ConfigurationError
 from src.pipeline.abstract_pipeline import AbstractPipeline
 
 if TYPE_CHECKING:
-    from src.pipeline.manifest import S3ManifestStore
+    from src.pipeline.controls.manifest import S3ManifestStore
 
 
 # ==============================================================================
@@ -297,6 +297,11 @@ def _create_silver_pipeline(
         dataset_key=workflow.source_dataset,
         s3_settings=s3_settings,
     )
+    silver_manifest_store = _create_manifest_store(
+        config=config,
+        dataset_key=workflow.target_dataset,
+        s3_settings=s3_settings,
+    )
     partition_cols = config.global_config.storage.datasets[workflow.target_dataset].partition_cols
     return SilverPipeline(
         task_name=workflow_id,
@@ -307,6 +312,7 @@ def _create_silver_pipeline(
         job_specs=job_specs,
         market=market,
         manifest_store=manifest_store,
+        silver_manifest_store=silver_manifest_store,
         partition_cols=partition_cols,
     )
 
@@ -339,6 +345,11 @@ def _create_gold_pipeline(
         target_dataset=workflow.target_dataset,
         s3_settings=s3_settings,
     )
+    silver_manifest_store = _create_manifest_store(
+        config=config,
+        dataset_key=workflow.source_dataset,
+        s3_settings=s3_settings,
+    )
     partition_cols = config.global_config.storage.datasets[workflow.target_dataset].partition_cols
     return GoldPipeline(
         task_name=workflow_id,
@@ -347,6 +358,7 @@ def _create_gold_pipeline(
         loader_service=loader_service,
         upstream_markets=upstream_markets,
         indicators=pipeline_cfg.indicators,
+        silver_manifest_store=silver_manifest_store,
         partition_cols=partition_cols,
     )
 
@@ -357,9 +369,9 @@ def _create_manifest_store(
     dataset_key: str,
     s3_settings: S3Settings,
 ) -> S3ManifestStore:
-    """지정된 논리 데이터셋(Bronze)의 S3 백엔드 정책으로 S3ManifestStore를 생성한다."""
+    """지정된 논리 데이터셋(Bronze·Silver)의 S3 백엔드 정책으로 S3ManifestStore를 생성한다."""
     # 1. 논리 데이터셋·S3 백엔드 해석 후 S3ManifestStore 조립
-    from src.pipeline.manifest import S3ManifestStore
+    from src.pipeline.controls.manifest import S3ManifestStore
 
     dataset_cfg, backend_cfg = config.global_config.storage.resolve_s3_dataset(dataset_key)
     return S3ManifestStore(
@@ -631,6 +643,11 @@ def _build_resolved_job_spec(
         if catalog.schedule_group_column is not None
         else (source.schedule_group or "")
     )
+    extra_fields: dict[str, int] = (
+        {"release_lag_days": int(getattr(source, "release_lag_days", 0))}
+        if "release_lag_days" in ResolvedJobSpec.__dataclass_fields__
+        else {}
+    )
     return ResolvedJobSpec(
         job_id=job_id,
         source_id=source_id,
@@ -648,6 +665,7 @@ def _build_resolved_job_spec(
         schedule_group=schedule_group,
         lookback_fetch_days=source.lookback_fetch_days,
         instrument_type=source.instrument_type,
+        **extra_fields,
     )
 
 
