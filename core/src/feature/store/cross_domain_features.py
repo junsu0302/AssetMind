@@ -2,7 +2,7 @@
 
 ``macro``, ``market``, ``commodity``, ``crypto``, ``equity`` 등 복수 도메인의 Long 원장에서
 참조 대상 ``job_id``만 사전 선별·캐싱하여 선언적 다중 시계열 지표, 교차 도메인 시계열
-변화·시차·상관 피처, 그리고 공통 달력 피처를 고정 4컬럼 Long 스키마로 산출한다.
+변화·시차·상관 피처, 그리고 공통 달력 피처를 고정 5컬럼 Long 스키마로 산출한다.
 """
 
 from __future__ import annotations
@@ -13,9 +13,9 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from src.common.dates import normalize_datetime_series, normalize_trade_date_series
 from src.feature.store.panel_features import (
     _compute_intraday_range,
-    _normalize_trade_date_series,
     _safe_divide,
     _sanitize_finite_numeric,
     _sanitize_positive_numeric,
@@ -25,17 +25,18 @@ from src.feature.store.panel_features import (
 # Constants & Configuration
 # ==============================================================================
 # 출력 스키마 계약 상수 (외부 Gold 빌더 재사용)
-CROSS_DOMAIN_OUTPUT_COLS: tuple[str, ...] = (  # 교차 도메인 피처 고정 4컬럼 출력 스키마
+CROSS_DOMAIN_OUTPUT_COLS: tuple[str, ...] = (  # 교차 도메인 피처 고정 5컬럼 출력 스키마
     "trade_date",
     "feature_id",
     "category",
     "value",
+    "available_at",
 )
 
-# 교차 도메인 시계열 피처 공용 파라미터 및 참조 job_id 선언 (사전 필터링·연산 공용 SSOT)
+# 교차 도메인 시계열 피처 공용 파라미터 및 참조 job_id 선언 (사전 필터링·연산·KRX 달력 공용 SSOT)
 _CROSS_SERIES_WINDOW: int = 20  # 금리차 변화·모멘텀·BTC-NASDAQ 상관 공용 20거래일 윈도우
-_CROSS_PRICE_JOB_IDS: tuple[str, str, str] = (  # 시차 수익률·BTC 상관 참조 시세 job_id(NASDAQ, KOSPI, BTC)
-    "kis_nasdaq_daily",
+_CROSS_PRICE_JOB_IDS: tuple[str, str, str] = (  # 시차 수익률·BTC 상관·KRX 달력 참조 시세 job_id(NASDAQ, KOSPI, BTC)
+    "kis_nasdaq_composite_daily",
     "kis_kospi_daily",
     "upbit_krw_btc_daily",
 )
@@ -62,12 +63,16 @@ def compute_cross_domain_features(
     domain_frames: Mapping[str, pd.DataFrame],
     indicators: Mapping[str, Any] | None = None,
 ) -> pd.DataFrame:
-    """전 도메인 Silver 원장에서 선언적 지표·교차 시계열·공통 달력 피처(4컬럼)를 산출한다.
+    """전 도메인 Silver 원장에서 선언적 지표·교차 시계열·공통 달력 피처(5컬럼)를 산출한다.
 
     입력 ``domain_frames`` 중 일부 도메인이 비어 있거나 생략되어도 예외 없이 동작하며,
-    양쪽 원천 시계열이 모두 존재하는 피처만 graceful하게 산출한다. 선언적 ``indicators``는
-    ``scope`` 필드에 의존하지 않고 전달된 모든 지표의 연산 유형을 선행 검증한 뒤 전 도메인
-    원장에서 참조 대상 ``job_id``만 선별·캐싱해 계산한다.
+    양쪽 원천 시계열이 모두 존재하는 피처만 graceful하게 산출한다. 양쪽 원천에
+    ``available_at``이 존재하고 이종 시차 시장(공통 거래일 우항 지연 또는 공통 거래일 부재 시
+    ``available_at - trade_date`` 가용 지연 오프셋 차이)이 감지되면
+    ``available_at_right <= available_at_left`` 엄격 인과 ``asof`` 정렬을 자동 적용한다.
+    모든 산출 행에 물리 확정 시각(``available_at``)을 전파하며, 달력 피처 축은
+    ``kis_kospi_daily`` 실측 KRX 거래일을 우선 기준으로 삼고 부재 시 ``crypto`` 외 도메인
+    합집합 → 전체 합집합 순으로 안전 폴백한다.
 
     Args:
         domain_frames (Mapping[str, pd.DataFrame]): 도메인별 Silver Long DataFrame 매핑
@@ -78,9 +83,9 @@ def compute_cross_domain_features(
 
     Returns:
         pd.DataFrame: ``CROSS_DOMAIN_OUTPUT_COLS``(``trade_date``, ``feature_id``,
-            ``category``, ``value(float64)``) 스키마의 Long DataFrame.
-            유효(``notna``) 행만 포함하며 ``(feature_id, trade_date)`` PK 중복 제거 후
-            ``["trade_date", "feature_id"]`` 오름차순으로 정렬한다.
+            ``category``, ``value(float64)``, ``available_at(datetime64[ns])``) 스키마의
+            Long DataFrame. 유효(``notna``) 행만 포함하며 ``(feature_id, trade_date)`` PK
+            중복 제거 후 ``["trade_date", "feature_id"]`` 오름차순으로 정렬한다.
 
     Raises:
         ValueError: ``indicators``에 지원하지 않는 ``operation``이 지정된 경우.
@@ -88,19 +93,19 @@ def compute_cross_domain_features(
     # 1. 선언적 지표 연산 화이트리스트 선행 검증 및 참조 대상 job_id 집합 수집
     target_job_ids = _collect_target_job_ids(indicators)
 
-    # 2. 달력용 단일 날짜 컬럼 추출 및 참조 대상 job_id 소수 행만 O(1) 조회용 매핑 구축
-    job_frames, all_trade_dates = _prepare_domain_frames(domain_frames, target_job_ids)
-    if all_trade_dates.empty:
+    # 2. KRX 우선 달력 축 추출 및 참조 대상 job_id 소수 행만 O(1) 조회용 매핑 구축
+    job_frames, calendar_trade_dates = _prepare_domain_frames(domain_frames, target_job_ids)
+    if calendar_trade_dates.empty:
         return _empty_cross_domain_frame()
 
-    # 3. (job_id, col) 공유 Lazy 캐시 기반 3개 피처 그룹 순차 산출
-    series_cache: dict[tuple[str, str], pd.Series] = {}
+    # 3. (job_id, col) -> (value, available_at) 공유 Lazy 캐시 기반 3개 피처 그룹 순차 산출
+    series_cache: dict[tuple[str, str], tuple[pd.Series, pd.Series | None]] = {}
     parts: list[pd.DataFrame] = []
 
     if indicators:
         parts.extend(_compute_declarative_indicators(job_frames, indicators, series_cache))
     parts.extend(_compute_cross_series_features(job_frames, series_cache))
-    parts.extend(_compute_calendar_features(all_trade_dates))
+    parts.extend(_compute_calendar_features(calendar_trade_dates))
 
     # 4. 비유한값·결측 제거, PK 중복 제거 및 (trade_date, feature_id) 오름차순 정렬 반환
     return _finalize_cross_domain_output(parts)
@@ -110,13 +115,14 @@ def compute_cross_domain_features(
 # Internal Helper Functions
 # ==============================================================================
 def _empty_cross_domain_frame() -> pd.DataFrame:
-    """표준 4컬럼 스키마와 dtype을 갖춘 빈 교차 도메인 피처 DataFrame을 생성한다."""
+    """표준 5컬럼 스키마와 dtype을 갖춘 빈 교차 도메인 피처 DataFrame을 생성한다."""
     # 1. 출력 스키마 계약(CROSS_DOMAIN_OUTPUT_COLS) 순서대로 빈 시리즈 조립
     dtypes = {
         "trade_date": "datetime64[ns]",
         "feature_id": "object",
         "category": "object",
         "value": "float64",
+        "available_at": "datetime64[ns]",
     }
     return pd.DataFrame({col: pd.Series(dtype=dtypes[col]) for col in CROSS_DOMAIN_OUTPUT_COLS})
 
@@ -145,20 +151,25 @@ def _prepare_domain_frames(
     domain_frames: Mapping[str, pd.DataFrame],
     target_job_ids: set[str],
 ) -> tuple[dict[str, list[pd.DataFrame]], pd.DatetimeIndex]:
-    """달력용 고유 거래일 축을 단일 컬럼으로 수집하고 타겟 job_id 행만 프레임 목록으로 보관한다."""
-    # 1. 도메인별 trade_date 단일 시리즈만 정규화해 고유 거래일 수집 및 타겟 job_id 행 선별
+    """KRX 기준 달력 거래일 축을 우선 구성하고 타겟 job_id 행만 프레임 목록으로 보관한다."""
+    # 1. 도메인별 trade_date 정규화, 도메인군별 고유 날짜 누적 및 타겟 job_id 행 선별
     job_frames: dict[str, list[pd.DataFrame]] = {}
-    unique_date_arrays: list[pd.DatetimeIndex] = []
+    non_crypto_date_arrays: list[pd.DatetimeIndex] = []
+    all_date_arrays: list[pd.DatetimeIndex] = []
 
-    for frame in domain_frames.values():
+    for domain_name, frame in domain_frames.items():
         if frame is None or frame.empty or "trade_date" not in frame.columns:
             continue
-        normalized_dates = _normalize_trade_date_series(frame["trade_date"])
+        normalized_dates = normalize_trade_date_series(frame["trade_date"])
         valid_date_mask = normalized_dates.notna()
         if not valid_date_mask.any():
             continue
 
-        unique_date_arrays.append(pd.DatetimeIndex(normalized_dates.loc[valid_date_mask].unique()))
+        domain_unique_dates = pd.DatetimeIndex(normalized_dates.loc[valid_date_mask].unique())
+        all_date_arrays.append(domain_unique_dates)
+        if str(domain_name).strip().lower() != "crypto":
+            non_crypto_date_arrays.append(domain_unique_dates)
+
         if "job_id" not in frame.columns:
             continue
 
@@ -173,67 +184,212 @@ def _prepare_domain_frames(
         for raw_job_id, group in matched.groupby("job_id", sort=False, observed=True):
             job_frames.setdefault(str(raw_job_id), []).append(group)
 
-    # 2. 전 도메인 합집합 고유 거래일 오름차순 DatetimeIndex 구성
-    if not unique_date_arrays:
+    # 2. 달력 축 3단계 우선 선택: kis_kospi_daily 실측 KRX 거래일 -> 비-crypto 도메인 합집합 -> 전체 합집합
+    _, kospi_job, _ = _CROSS_PRICE_JOB_IDS
+    kospi_frames = job_frames.get(kospi_job)
+    if kospi_frames:
+        selected_arrays = [pd.DatetimeIndex(frame["trade_date"].unique()) for frame in kospi_frames]
+    elif non_crypto_date_arrays:
+        selected_arrays = non_crypto_date_arrays
+    else:
+        selected_arrays = all_date_arrays
+
+    if not selected_arrays:
         return job_frames, pd.DatetimeIndex([], dtype="datetime64[ns]")
-    all_trade_dates = pd.DatetimeIndex(
-        np.unique(np.concatenate([arr.to_numpy() for arr in unique_date_arrays]))
+    calendar_trade_dates = pd.DatetimeIndex(
+        np.unique(np.concatenate([arr.to_numpy() for arr in selected_arrays]))
     ).as_unit("ns")
-    return job_frames, all_trade_dates
+    return job_frames, calendar_trade_dates
 
 
 def _lookup_domain_series(
     job_id: str,
     col_name: str,
     job_frames: Mapping[str, list[pd.DataFrame]],
-    cache: dict[tuple[str, str], pd.Series],
-) -> pd.Series:
-    """사전 인덱싱된 job_id 프레임 목록에서 대상 컬럼 보유 프레임만 선별해 O(1) 조회·캐싱한다."""
+    cache: dict[tuple[str, str], tuple[pd.Series, pd.Series | None]],
+) -> tuple[pd.Series, pd.Series | None]:
+    """사전 인덱싱된 job_id 프레임 목록에서 (수치 시계열, available_at 시계열) 쌍을 O(1) 조회·캐싱한다."""
     # 1. 캐시 히트 시 즉시 반환
     cache_key = (job_id, col_name)
     if cache_key in cache:
         return cache[cache_key]
 
-    # 2. col_name 보유 프레임만 선별해 불필요한 concat·NaN 패딩 오염 없이 정렬 시계열 추출
+    # 2. col_name 보유 프레임만 선별(선택적 available_at 동반)해 NaN 패딩 오염 없이 정렬 추출
     col_frames = [
-        frame.loc[:, ["trade_date", col_name]]
+        frame.loc[:, ["trade_date", col_name, "available_at"]]
+        if "available_at" in frame.columns
+        else frame.loc[:, ["trade_date", col_name]]
         for frame in job_frames.get(job_id, ())
         if col_name in frame.columns
     ]
     if not col_frames:
-        series = pd.Series(dtype="float64")
+        entry: tuple[pd.Series, pd.Series | None] = (pd.Series(dtype="float64"), None)
     else:
         source = col_frames[0] if len(col_frames) == 1 else pd.concat(col_frames, ignore_index=True)
-        deduped = source.drop_duplicates(subset=["trade_date"], keep="last").set_index("trade_date")
-        series = _sanitize_finite_numeric(deduped[col_name]).sort_index(kind="mergesort")
+        deduped = (
+            source.drop_duplicates(subset=["trade_date"], keep="last")
+            .set_index("trade_date")
+            .sort_index(kind="mergesort")
+        )
+        value_series = _sanitize_finite_numeric(deduped[col_name])
+        avail_series: pd.Series | None = None
+        if "available_at" in deduped.columns:
+            parsed_avail = normalize_datetime_series(deduped["available_at"])
+            if parsed_avail.notna().any():
+                avail_series = parsed_avail
+        entry = (value_series, avail_series)
 
-    cache[cache_key] = series
-    return series
+    cache[cache_key] = entry
+    return entry
+
+
+def _select_first_valid_series(
+    job_ids: tuple[str, ...],
+    col_name: str,
+    job_frames: Mapping[str, list[pd.DataFrame]],
+    cache: dict[tuple[str, str], tuple[pd.Series, pd.Series | None]],
+) -> tuple[pd.Series, pd.Series | None]:
+    """후보 job_id 목록에서 유효 관측치(notna)를 보유한 첫 번째 (시계열, available_at) 쌍을 선택한다."""
+    # 1. 우선순위 순으로 조회해 유효 관측치 보유 시 즉시 반환
+    for jid in job_ids:
+        val_series, avail_series = _lookup_domain_series(jid, col_name, job_frames, cache)
+        if val_series.notna().any():
+            return val_series, avail_series
+    return pd.Series(dtype="float64"), None
+
+
+def _map_asof_by_available_at(
+    left_index: pd.Index,
+    left_avail: pd.Series,
+    right_values: pd.Series,
+    right_avail: pd.Series,
+    *,
+    drop_na_right: bool,
+) -> pd.Series:
+    """우항 시계열을 available_at_right <= available_at_left 조건의 최신 인과 관측치로 좌항 축에 매핑한다."""
+    # 1. 우항 유효 관측치 선별 및 available_at 오름차순 안정 정렬
+    right_mask = right_avail.notna() & right_values.notna() if drop_na_right else right_avail.notna()
+    mapped = np.full(len(left_index), np.nan, dtype=np.float64)
+    if not right_mask.any():
+        return pd.Series(mapped, index=left_index, dtype="float64")
+
+    right_avail_arr = right_avail.loc[right_mask].to_numpy()
+    right_val_arr = right_values.loc[right_mask].to_numpy(dtype=np.float64)
+    order = np.argsort(right_avail_arr, kind="mergesort")
+    sorted_right_avail = right_avail_arr[order]
+    sorted_right_vals = right_val_arr[order]
+
+    # 2. 좌항 유효 available_at 행에 대해 searchsorted(side='right') - 1로 엄격 인과 매핑
+    left_valid = left_avail.notna().to_numpy(dtype=bool)
+    if left_valid.any():
+        left_avail_arr = left_avail.to_numpy()[left_valid]
+        pos = np.searchsorted(sorted_right_avail, left_avail_arr, side="right") - 1
+        valid_pos = pos >= 0
+        if valid_pos.any():
+            target_indices = np.flatnonzero(left_valid)[valid_pos]
+            mapped[target_indices] = sorted_right_vals[pos[valid_pos]]
+
+    return pd.Series(mapped, index=left_index, dtype="float64")
+
+
+def _combine_available_at_max(
+    index: pd.Index,
+    left_avail: pd.Series | None,
+    right_avail: pd.Series | None,
+) -> pd.Series | None:
+    """공통 인덱스 기준으로 좌·우항 available_at의 원소별 최대 확정 시각을 벡터화 산출한다."""
+    # 1. 한쪽만 보유하거나 둘 다 부재한 경우 조기 반환
+    if left_avail is None and right_avail is None:
+        return None
+    if left_avail is None:
+        return right_avail.reindex(index).dt.as_unit("ns")
+    if right_avail is None:
+        return left_avail.reindex(index).dt.as_unit("ns")
+
+    # 2. 양쪽 모두 유효하면 더 늦은 시각(max) 선택, 한쪽만 유효하면 해당 시각 보존
+    left_aligned = left_avail.reindex(index)
+    right_aligned = right_avail.reindex(index)
+    use_right = right_aligned.notna() & (left_aligned.isna() | (right_aligned > left_aligned))
+    return left_aligned.where(~use_right, right_aligned).dt.as_unit("ns")
+
+
+def _align_right_causal(
+    left_val: pd.Series,
+    left_avail: pd.Series | None,
+    right_val: pd.Series,
+    right_avail: pd.Series | None,
+) -> tuple[pd.Series, pd.Series, pd.Series | None]:
+    """이종 시차 시장 감지 시 available_at 기반 엄격 인과 asof 정렬과 결합 available_at을 반환한다."""
+    # 1. 빈 피연산자 조기 반환 및 공통 거래일 교집합 계산
+    empty = pd.Series(dtype="float64")
+    if left_val.empty or right_val.empty:
+        return empty, empty, None
+
+    common_idx = left_val.index.intersection(right_val.index)
+
+    # 2. 양쪽 available_at 보유 시 공통 날짜 우항 지연 또는 공통 날짜 부재 시 가용 지연 오프셋 비교로 asof 판별
+    if left_avail is not None and right_avail is not None:
+        has_right_lag = False
+        if not common_idx.empty:
+            has_right_lag = bool(
+                (right_avail.reindex(common_idx) > left_avail.reindex(common_idx)).any()
+            )
+        else:
+            left_valid_avail = left_avail.dropna()
+            right_valid_avail = right_avail.dropna()
+            if not left_valid_avail.empty and not right_valid_avail.empty:
+                left_lags = left_valid_avail - left_valid_avail.index
+                right_lags = right_valid_avail - right_valid_avail.index
+                has_right_lag = bool(right_lags.max() > left_lags.min())
+
+        if has_right_lag:
+            aligned_right = _map_asof_by_available_at(
+                left_val.index,
+                left_avail,
+                right_val,
+                right_avail,
+                drop_na_right=True,
+            )
+            return left_val, aligned_right, left_avail
+
+    # 3. 동일 시점 시장·available_at 미보유 입력은 공통 trade_date 1:1 정렬 및 양쪽 max available_at 산출
+    if common_idx.empty:
+        return empty, empty, None
+    combined_avail = _combine_available_at_max(common_idx, left_avail, right_avail)
+    return left_val.reindex(common_idx), right_val.reindex(common_idx), combined_avail
 
 
 def _compute_declarative_indicators(
     job_frames: Mapping[str, list[pd.DataFrame]],
     indicators: Mapping[str, Any],
-    cache: dict[tuple[str, str], pd.Series],
+    cache: dict[tuple[str, str], tuple[pd.Series, pd.Series | None]],
 ) -> list[pd.DataFrame]:
-    """선언적 다중 시계열 지표 설정(indicators)을 전 도메인 원장에서 일괄 산출한다."""
-    # 1. 지표별 좌항·우항·선택 분모 시계열 조회 및 단일 시점 연산 적용
+    """선언적 다중 시계열 지표 설정(indicators)을 전 도메인 원장에서 엄격 인과 정렬해 일괄 산출한다."""
+    # 1. 지표별 좌항·우항·선택 분모 조회, 이종 시차 시장 인과 정렬 및 단일 시점 연산 적용
     parts: list[pd.DataFrame] = []
     for indicator_id, cfg in indicators.items():
-        left = _lookup_domain_series(cfg.left_job, cfg.left_col, job_frames, cache)
-        right = _lookup_domain_series(cfg.right_job, cfg.right_col, job_frames, cache)
+        left, left_avail = _lookup_domain_series(cfg.left_job, cfg.left_col, job_frames, cache)
+        right, right_avail = _lookup_domain_series(cfg.right_job, cfg.right_col, job_frames, cache)
         denom_col = getattr(cfg, "denom_col", None)
         denom = (
-            _lookup_domain_series(cfg.left_job, denom_col, job_frames, cache)
+            _lookup_domain_series(cfg.left_job, denom_col, job_frames, cache)[0]
             if denom_col is not None
             else None
         )
+
+        if cfg.operation != "intraday_range":
+            left, right, combined_avail = _align_right_causal(
+                left, left_avail, right, right_avail
+            )
+        else:
+            combined_avail = left_avail
 
         computed = _compute_indicator_operation(cfg.operation, left, right, denom)
         frame = _build_long_feature_frame(
             computed,
             feature_id=indicator_id,
             category=cfg.category,
+            available_at=combined_avail,
         )
         if frame is not None:
             parts.append(frame)
@@ -268,32 +424,22 @@ def _compute_indicator_operation(
 
 def _compute_cross_series_features(
     job_frames: Mapping[str, list[pd.DataFrame]],
-    cache: dict[tuple[str, str], pd.Series],
+    cache: dict[tuple[str, str], tuple[pd.Series, pd.Series | None]],
 ) -> list[pd.DataFrame]:
     """교차 도메인 시계열 변화·시차·상관 피처 4종을 원천 존재 시 graceful하게 산출한다."""
-    # 1. 금리 스프레드·한미 기준금리 격차 20일 변화량 2종 산출(유효 관측 보유 후보 폴백 + 공통 거래일 정렬)
+    # 1. 금리 스프레드·한미 기준금리 격차 20일 변화량 2종 산출(유효 후보 폴백 + 엄격 인과 정렬)
     parts: list[pd.DataFrame] = []
     for feature_id, category, left_jobs, right_jobs in _SPREAD_CHANGE_SPECS:
-        left = next(
-            (
-                series
-                for jid in left_jobs
-                if (series := _lookup_domain_series(jid, "value", job_frames, cache)).notna().any()
-            ),
-            pd.Series(dtype="float64"),
+        left_val, left_avail = _select_first_valid_series(left_jobs, "value", job_frames, cache)
+        right_val, right_avail = _select_first_valid_series(right_jobs, "value", job_frames, cache)
+        aligned_left, aligned_right, combined_avail = _align_right_causal(
+            left_val, left_avail, right_val, right_avail
         )
-        right = next(
-            (
-                series
-                for jid in right_jobs
-                if (series := _lookup_domain_series(jid, "value", job_frames, cache)).notna().any()
-            ),
-            pd.Series(dtype="float64"),
-        )
-        common_idx = left.index.intersection(right.index)
-        if common_idx.empty:
+        if aligned_left.empty or aligned_right.empty:
             continue
-        spread = left.reindex(common_idx) - right.reindex(common_idx)
+        spread = (aligned_left - aligned_right).dropna()
+        if spread.empty:
+            continue
         spread_change = (spread - spread.shift(_CROSS_SERIES_WINDOW)).replace(
             [np.inf, -np.inf], np.nan
         )
@@ -301,38 +447,49 @@ def _compute_cross_series_features(
             spread_change,
             feature_id=feature_id,
             category=category,
+            available_at=combined_avail,
         )
         if frame is not None:
             parts.append(frame)
 
-    # 2. NASDAQ·KOSPI 시차 수익률 1종: 엄격 과거(t_US < t_KR) 직전 미국 거래일 수익률 매핑
+    # 2. NASDAQ·KOSPI 시차 수익률 1종: available_at 인과 매핑(미보유 시 t_US < t_KR 폴백)
     nasdaq_job, kospi_job, btc_job = _CROSS_PRICE_JOB_IDS
-    nasdaq_close = _lookup_domain_series(nasdaq_job, "close", job_frames, cache)
+    nasdaq_close, nasdaq_avail = _lookup_domain_series(nasdaq_job, "close", job_frames, cache)
     if nasdaq_close.empty:
         return parts
 
-    kospi_close = _lookup_domain_series(kospi_job, "close", job_frames, cache)
+    kospi_close, kospi_avail = _lookup_domain_series(kospi_job, "close", job_frames, cache)
     if not kospi_close.empty:
         nasdaq_ret = _compute_daily_log_return(nasdaq_close)
         kospi_ret = _compute_daily_log_return(kospi_close)
-        prev_us_pos = nasdaq_ret.index.searchsorted(kospi_ret.index, side="left") - 1
-        valid_pos = prev_us_pos >= 0
-        mapped_nasdaq = pd.Series(np.nan, index=kospi_ret.index, dtype="float64")
-        if valid_pos.any():
-            mapped_nasdaq.iloc[valid_pos] = nasdaq_ret.to_numpy(dtype=np.float64)[
-                prev_us_pos[valid_pos]
-            ]
+        if nasdaq_avail is not None and kospi_avail is not None:
+            mapped_nasdaq = _map_asof_by_available_at(
+                kospi_ret.index,
+                kospi_avail,
+                nasdaq_ret,
+                nasdaq_avail,
+                drop_na_right=False,
+            )
+        else:
+            prev_us_pos = nasdaq_ret.index.searchsorted(kospi_ret.index, side="left") - 1
+            valid_pos = prev_us_pos >= 0
+            mapped_nasdaq = pd.Series(np.nan, index=kospi_ret.index, dtype="float64")
+            if valid_pos.any():
+                mapped_nasdaq.iloc[valid_pos] = nasdaq_ret.to_numpy(dtype=np.float64)[
+                    prev_us_pos[valid_pos]
+                ]
         lag_return = (mapped_nasdaq - kospi_ret).replace([np.inf, -np.inf], np.nan)
         lag_frame = _build_long_feature_frame(
             lag_return,
             feature_id="nasdaq_kospi_lag_return_1d",
             category="market_lag",
+            available_at=kospi_avail,
         )
         if lag_frame is not None:
             parts.append(lag_frame)
 
     # 3. BTC-NASDAQ 20일 롤링 상관 1종: 공통 거래일 선행 정렬 후 동일 구간 [t_{i-1}, t_i] 로그수익률 산출
-    btc_close = _lookup_domain_series(btc_job, "close", job_frames, cache)
+    btc_close, btc_avail = _lookup_domain_series(btc_job, "close", job_frames, cache)
     if not btc_close.empty:
         common_idx = btc_close.index.intersection(nasdaq_close.index)
         if not common_idx.empty:
@@ -341,10 +498,12 @@ def _compute_cross_series_features(
             btc_corr = btc_aligned_ret.rolling(window=_CROSS_SERIES_WINDOW).corr(
                 nasdaq_aligned_ret
             )
+            btc_nasdaq_avail = _combine_available_at_max(common_idx, btc_avail, nasdaq_avail)
             corr_frame = _build_long_feature_frame(
                 btc_corr,
                 feature_id="btc_nasdaq_correlation_20d",
                 category="cross_correlation",
+                available_at=btc_nasdaq_avail,
             )
             if corr_frame is not None:
                 parts.append(corr_frame)
@@ -361,7 +520,7 @@ def _compute_daily_log_return(price_series: pd.Series) -> pd.Series:
 
 
 def _compute_calendar_features(trade_dates: pd.DatetimeIndex) -> list[pd.DataFrame]:
-    """전 도메인 통합 고유 거래일 축에 대해 4종의 공통 달력 피처를 산출한다."""
+    """기준 거래일 축에 대해 4종의 공통 달력 피처를 산출한다."""
     # 1. 월 주기 삼각함수·월말(말일 3일 이내)·분기말 플래그 벡터화 산출
     months = trade_dates.month
     is_month_end_mask = (trade_dates.days_in_month - trade_dates.day) < 3
@@ -375,7 +534,7 @@ def _compute_calendar_features(trade_dates: pd.DatetimeIndex) -> list[pd.DataFra
         ),
     )
 
-    # 2. 각 달력 피처를 고정 4컬럼 Long 프레임으로 변환
+    # 2. 각 달력 피처를 available_at=trade_dates(자정) 포함 고정 5컬럼 Long 프레임으로 변환
     return [
         pd.DataFrame(
             {
@@ -383,6 +542,7 @@ def _compute_calendar_features(trade_dates: pd.DatetimeIndex) -> list[pd.DataFra
                 "feature_id": feature_id,
                 "category": "calendar",
                 "value": np.asarray(values, dtype=np.float64),
+                "available_at": trade_dates,
             }
         )
         for feature_id, values in calendar_values
@@ -394,8 +554,9 @@ def _build_long_feature_frame(
     *,
     feature_id: str,
     category: str,
+    available_at: pd.Series | None = None,
 ) -> pd.DataFrame | None:
-    """단일 파생 시계열에서 비유한값·결측치를 제거해 4컬럼 Long DataFrame으로 변환한다."""
+    """단일 파생 시계열에서 비유한값·결측치를 제거해 5컬럼 Long DataFrame으로 변환한다."""
     # 1. 비유한값 NaN 치환 및 유효 관측치만 필터링
     if series.empty:
         return None
@@ -403,13 +564,21 @@ def _build_long_feature_frame(
     if valid.empty:
         return None
 
-    # 2. 표준 4컬럼 스키마로 조립 반환
+    # 2. 유효 인덱스 기준 available_at 정렬(미보유·결측 시 trade_date 자정 폴백) 후 5컬럼 조립
+    trade_dates = pd.Series(valid.index, dtype="datetime64[ns]")
+    if available_at is not None:
+        aligned_avail = available_at.reindex(valid.index).reset_index(drop=True)
+        avail_col = aligned_avail.where(aligned_avail.notna(), trade_dates).dt.as_unit("ns")
+    else:
+        avail_col = trade_dates
+
     return pd.DataFrame(
         {
-            "trade_date": valid.index,
+            "trade_date": trade_dates,
             "feature_id": feature_id,
             "category": category,
             "value": valid.to_numpy(dtype=np.float64),
+            "available_at": avail_col,
         }
     )
 

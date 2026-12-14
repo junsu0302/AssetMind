@@ -6,12 +6,12 @@ Silver 시세(market·commodity·crypto·equity) 및 거시(macro) Long 원장�
 
 from __future__ import annotations
 
-import warnings
 from collections.abc import Sequence
 
 import numpy as np
 import pandas as pd
 
+from src.common.dates import normalize_datetime_series, normalize_trade_date_series
 from src.exceptions import RequiredColumnNotFoundError
 from src.preprocessor.tasks._common import HIDDEN_ZERO_EPSILON
 
@@ -19,7 +19,12 @@ from src.preprocessor.tasks._common import HIDDEN_ZERO_EPSILON
 # Constants & Configuration
 # ==============================================================================
 # 출력 스키마 계약 상수 (외부 Gold 빌더 재사용)
-PANEL_KEY_COLS: tuple[str, ...] = ("trade_date", "job_id", "canonical_key")  # 패널 피처 공통 식별 키 컬럼
+PANEL_KEY_COLS: tuple[str, ...] = (  # 패널 피처 공통 식별 키·인과 가용 시각 4컬럼
+    "trade_date",
+    "job_id",
+    "canonical_key",
+    "available_at",
+)
 OHLCV_PANEL_FEATURE_COLS: tuple[str, ...] = (  # 시세 패널 보편 파생 피처 19컬럼 고정 순서
     "log_return_1d",
     "log_return_5d",
@@ -41,7 +46,7 @@ OHLCV_PANEL_FEATURE_COLS: tuple[str, ...] = (  # 시세 패널 보편 파생 피
     "futures_basis_ratio",
     "futures_intraday_range_ratio",
 )
-OHLCV_PANEL_OUTPUT_COLS: tuple[str, ...] = PANEL_KEY_COLS + OHLCV_PANEL_FEATURE_COLS  # 시세 패널 고정 22컬럼 출력 스키마
+OHLCV_PANEL_OUTPUT_COLS: tuple[str, ...] = PANEL_KEY_COLS + OHLCV_PANEL_FEATURE_COLS  # 시세 패널 고정 23컬럼 출력 스키마
 MACRO_PANEL_FEATURE_COLS: tuple[str, ...] = (  # 거시 패널 보편 파생 피처 5컬럼 고정 순서
     "value_change_1d",
     "value_change_5d",
@@ -49,7 +54,7 @@ MACRO_PANEL_FEATURE_COLS: tuple[str, ...] = (  # 거시 패널 보편 파생 피
     "value_change_60d",
     "value_zscore_60d",
 )
-MACRO_PANEL_OUTPUT_COLS: tuple[str, ...] = PANEL_KEY_COLS + MACRO_PANEL_FEATURE_COLS  # 거시 패널 고정 8컬럼 출력 스키마
+MACRO_PANEL_OUTPUT_COLS: tuple[str, ...] = PANEL_KEY_COLS + MACRO_PANEL_FEATURE_COLS  # 거시 패널 고정 9컬럼 출력 스키마
 
 # 공용 시차·롤링 윈도우 설정
 _FAST_WINDOW: int = 5  # 주간 수익률·거시 차분·단기 이동평균 공용 5거래일 윈도우
@@ -67,7 +72,7 @@ _LOOKBACK_WINDOWS: tuple[int, ...] = (  # 다기간 로그수익률·거시 차�
 # Public API Functions
 # ==============================================================================
 def compute_ohlcv_panel_features(ohlcv_df: pd.DataFrame) -> pd.DataFrame:
-    """Silver 시세 Long 원장에서 자산별 독립 보편 파생 피처(22컬럼)를 산출한다.
+    """Silver 시세 Long 원장에서 자산별 독립 보편 파생 피처(23컬럼)를 산출한다.
 
     ``market``, ``commodity``, ``crypto``, ``equity`` 도메인의 시세 원장에 공통 적용되며,
     특정 타겟·호라이즌·벤치마크에 종속되지 않는 추세·변동성·레인지·거래량·선물 피처를
@@ -78,13 +83,14 @@ def compute_ohlcv_panel_features(ohlcv_df: pd.DataFrame) -> pd.DataFrame:
     Args:
         ohlcv_df (pd.DataFrame): Silver 시세 Long DataFrame.
             필수 컬럼은 ``trade_date``, ``job_id``, ``close``이며, 선택 컬럼으로
-            ``canonical_key``, ``open``, ``high``, ``low``, ``volume``, ``trading_value``,
-            ``futures_prev_open``, ``futures_prev_high``, ``futures_prev_low``를 지원한다.
+            ``canonical_key``, ``available_at``, ``open``, ``high``, ``low``, ``volume``,
+            ``trading_value``, ``futures_prev_open``, ``futures_prev_high``,
+            ``futures_prev_low``를 지원한다.
 
     Returns:
-        pd.DataFrame: ``OHLCV_PANEL_OUTPUT_COLS``(키 3개 + ``float64`` 피처 19개) 스키마를
+        pd.DataFrame: ``OHLCV_PANEL_OUTPUT_COLS``(키 4개 + ``float64`` 피처 19개) 스키마를
             따르며 ``["trade_date", "job_id"]`` 오름차순으로 정렬된 DataFrame.
-            입력이 비어 있으면 표준 22컬럼의 빈 DataFrame을 반환한다.
+            입력이 비어 있으면 표준 23컬럼의 빈 DataFrame을 반환한다.
 
     Raises:
         RequiredColumnNotFoundError: 필수 컬럼(``trade_date``, ``job_id``, ``close``) 중
@@ -101,13 +107,14 @@ def compute_ohlcv_panel_features(ohlcv_df: pd.DataFrame) -> pd.DataFrame:
     if ohlcv_df.empty:
         return _empty_panel_frame(OHLCV_PANEL_OUTPUT_COLS, OHLCV_PANEL_FEATURE_COLS)
 
-    # 2. 필요 컬럼 선별 복사·날짜 정규화·PK 중복 제거·(job_id, trade_date) 오름차순 정렬
+    # 2. 필요 컬럼 선별 복사·날짜/시각 정규화·PK 중복 제거·(job_id, trade_date) 오름차순 정렬
     prepared = _prepare_panel_frame(
         ohlcv_df,
         keep_cols=(
             "trade_date",
             "job_id",
             "canonical_key",
+            "available_at",
             "close",
             "open",
             "high",
@@ -130,22 +137,24 @@ def compute_ohlcv_panel_features(ohlcv_df: pd.DataFrame) -> pd.DataFrame:
 
 
 def compute_macro_panel_features(macro_df: pd.DataFrame) -> pd.DataFrame:
-    """Silver 거시(macro) Long 원장에서 지표별 보편 파생 피처(8컬럼)를 산출한다.
+    """Silver 거시(macro) Long 원장에서 지표별 보편 파생 피처(9컬럼)를 산출한다.
 
     금리·물가·스프레드 등 음수와 0이 정상 관측치인 거시 시계열 특성을 보존하기 위해
     ``<= 0`` 마스킹은 적용하지 않고 비유한값(``±inf``)만 ``NaN``으로 치환한다.
-    ``job_id``별 완전 격리 패널 벡터화 연산으로 다기간 차분(1/5/20/60일)과 60일 롤링
-    Z-Score를 계산한다.
+    FRED 공휴일(``"."``) 등 순수 결측 행이 60일 롤링 윈도우를 리셋하지 않도록 유효 관측
+    행(``value.notna()``)만 선별해 ``job_id``별 완전 격리 패널 벡터화 연산을 수행한다.
+    비일간 주기(``frequency != "D"``) 지표는 직전 발표 대비 1기 차분(``value_change_1d``)만
+    보존하고 일간 전용 파생 컬럼 4종을 ``NaN``으로 마스킹한다.
 
     Args:
         macro_df (pd.DataFrame): Silver 거시 Long DataFrame.
             필수 컬럼은 ``trade_date``, ``job_id``, ``value``이며, 선택 컬럼으로
-            ``canonical_key``를 지원한다.
+            ``canonical_key``, ``available_at``, ``frequency``를 지원한다.
 
     Returns:
-        pd.DataFrame: ``MACRO_PANEL_OUTPUT_COLS``(키 3개 + ``float64`` 피처 5개) 스키마를
+        pd.DataFrame: ``MACRO_PANEL_OUTPUT_COLS``(키 4개 + ``float64`` 피처 5개) 스키마를
             따르며 ``["trade_date", "job_id"]`` 오름차순으로 정렬된 DataFrame.
-            입력이 비어 있으면 표준 8컬럼의 빈 DataFrame을 반환한다.
+            입력이 비어 있거나 유효 관측 행이 없으면 표준 9컬럼의 빈 DataFrame을 반환한다.
 
     Raises:
         RequiredColumnNotFoundError: 필수 컬럼(``trade_date``, ``job_id``, ``value``) 중
@@ -162,16 +171,25 @@ def compute_macro_panel_features(macro_df: pd.DataFrame) -> pd.DataFrame:
     if macro_df.empty:
         return _empty_panel_frame(MACRO_PANEL_OUTPUT_COLS, MACRO_PANEL_FEATURE_COLS)
 
-    # 2. 필요 컬럼 선별 복사·날짜 정규화·PK 중복 제거·(job_id, trade_date) 오름차순 정렬
+    # 2. 필요 컬럼 선별 복사·날짜/시각 정규화·PK 중복 제거·(job_id, trade_date) 오름차순 정렬
     prepared = _prepare_panel_frame(
         macro_df,
-        keep_cols=("trade_date", "job_id", "canonical_key", "value"),
+        keep_cols=("trade_date", "job_id", "canonical_key", "available_at", "value", "frequency"),
     )
     if prepared.empty:
         return _empty_panel_frame(MACRO_PANEL_OUTPUT_COLS, MACRO_PANEL_FEATURE_COLS)
 
-    # 3. 파이썬 루프 없는 패널 일괄 벡터화 연산 후 표준 스키마 정제·정렬 반환
-    raw_features = _compute_macro_panel_vectorized(prepared)
+    # 3. 유한 수치 정제 후 유효 관측(value.notna()) 행만 선별해 휴장일 롤링 리셋 차단
+    clean_value = _sanitize_finite_numeric(prepared["value"])
+    valid_mask = clean_value.notna()
+    if not valid_mask.any():
+        return _empty_panel_frame(MACRO_PANEL_OUTPUT_COLS, MACRO_PANEL_FEATURE_COLS)
+    if not valid_mask.all():
+        prepared = prepared.loc[valid_mask].reset_index(drop=True)
+        clean_value = clean_value.loc[valid_mask].reset_index(drop=True)
+
+    # 4. 파이썬 루프 없는 패널 일괄 벡터화 연산 후 표준 스키마 정제·정렬 반환
+    raw_features = _compute_macro_panel_vectorized(prepared, clean_value)
     return _finalize_panel_output(
         raw_features, MACRO_PANEL_OUTPUT_COLS, MACRO_PANEL_FEATURE_COLS
     )
@@ -202,11 +220,11 @@ def _empty_panel_frame(
     feature_cols: tuple[str, ...],
 ) -> pd.DataFrame:
     """표준 패널 스키마와 dtype을 갖춘 빈 DataFrame을 생성한다."""
-    # 1. 키 컬럼과 float64 피처 컬럼으로 빈 프레임 조립
+    # 1. 키 컬럼(날짜·시각 datetime64[ns] 포함)과 float64 피처 컬럼으로 빈 프레임 조립
     feature_set = set(feature_cols)
     empty_data: dict[str, pd.Series] = {}
     for col in output_cols:
-        if col == "trade_date":
+        if col in ("trade_date", "available_at"):
             empty_data[col] = pd.Series(dtype="datetime64[ns]")
         elif col in feature_set:
             empty_data[col] = pd.Series(dtype="float64")
@@ -215,39 +233,27 @@ def _empty_panel_frame(
     return pd.DataFrame(empty_data)
 
 
-def _normalize_trade_date_series(series: pd.Series) -> pd.Series:
-    """거래일 시리즈를 tz-naive 일 단위(자정 기준) datetime64[ns]로 정규화한다."""
-    # 1. datetime64 계열은 재파싱 생략, 문자열·혼합 객체는 format='mixed'로 침묵 NaT·경고 방지 파싱
-    if pd.api.types.is_datetime64_any_dtype(series.dtype):
-        parsed = series
-    else:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", FutureWarning)
-            parsed = pd.to_datetime(series, format="mixed", errors="coerce")
-        if not pd.api.types.is_datetime64_any_dtype(parsed.dtype):
-            parsed = pd.to_datetime(series, format="mixed", errors="coerce", utc=True)
-
-    # 2. 타임존 정보 제거·일 단위 절사·datetime64[ns] 해상도 통일
-    if getattr(parsed.dt, "tz", None) is not None:
-        parsed = parsed.dt.tz_localize(None)
-    return parsed.dt.normalize().dt.as_unit("ns")
-
-
 def _prepare_panel_frame(
     df: pd.DataFrame,
     *,
     keep_cols: Sequence[str],
 ) -> pd.DataFrame:
-    """필요 컬럼만 선별 복사해 날짜 정규화, 키 정규화, PK 중복 제거 및 그룹 정렬을 수행한다."""
+    """필요 컬럼만 선별 복사해 날짜·시각 정규화, 키 정규화, PK 중복 제거 및 그룹 정렬을 수행한다."""
     # 1. 연산에 필요한 컬럼만 선별 복사해 불필요 메타 컬럼 메모리 복제 차단
     selected_cols = [col for col in keep_cols if col in df.columns]
     work = df.loc[:, selected_cols].copy()
-    work["trade_date"] = _normalize_trade_date_series(work["trade_date"])
+    work["trade_date"] = normalize_trade_date_series(work["trade_date"])
     work = work.dropna(subset=["trade_date", "job_id"])
     if work.empty:
         return work
 
-    # 2. Categorical 등 제한 dtype 충돌·정렬 왜곡을 방지해 job_id·canonical_key를 object로 정규화
+    # 2. available_at 시각 정밀도 보존 정규화(미보유·결측 시 trade_date 폴백) 및 키 object 정규화
+    if "available_at" in work.columns:
+        avail_ts = normalize_datetime_series(work["available_at"])
+        work["available_at"] = avail_ts.where(avail_ts.notna(), work["trade_date"])
+    else:
+        work["available_at"] = work["trade_date"]
+
     job_ids_obj = work["job_id"].astype("object")
     work["job_id"] = job_ids_obj
     if "canonical_key" in work.columns:
@@ -357,7 +363,7 @@ def _compute_ohlcv_panel_vectorized(prepared: pd.DataFrame) -> pd.DataFrame:
         else nan_series
     )
 
-    # 4. 거래량·선물 피처(4개): 원천 컬럼 미보유 시 NaN으로 채워 고정 22컬럼 스키마 보장
+    # 4. 거래량·선물 피처(4개): 원천 컬럼 미보유 시 NaN으로 채워 고정 23컬럼 스키마 보장
     if "volume" in prepared.columns:
         volume = _sanitize_positive_numeric(prepared["volume"])
         volume_mean_20 = (
@@ -400,12 +406,13 @@ def _compute_ohlcv_panel_vectorized(prepared: pd.DataFrame) -> pd.DataFrame:
         else nan_series
     )
 
-    # 5. 고정 22컬럼(키 3개 + 피처 19개) 단일 프레임 조립 반환
+    # 5. 고정 23컬럼(키 4개 + 피처 19개) 단일 프레임 조립 반환
     return pd.DataFrame(
         {
             "trade_date": prepared["trade_date"],
             "job_id": job_ids,
             "canonical_key": prepared["canonical_key"],
+            "available_at": prepared["available_at"],
             "log_return_1d": log_return_1d,
             "log_return_5d": log_returns[_FAST_WINDOW],
             "log_return_20d": log_returns[_SHORT_ROLLING_WINDOW],
@@ -432,27 +439,36 @@ def _compute_ohlcv_panel_vectorized(prepared: pd.DataFrame) -> pd.DataFrame:
     )
 
 
-def _compute_macro_panel_vectorized(prepared: pd.DataFrame) -> pd.DataFrame:
-    """정렬된 거시 패널 전체에서 5개 보편 파생 피처를 그룹별 일괄 벡터화 산출한다."""
-    # 불변식: prepared는 ["job_id", "trade_date"] 오름차순 + RangeIndex로 정렬 완료되어
-    # groupby(job_ids, sort=False) 기반 shift/rolling().droplevel(0) 인덱스가 prepared.index와 1:1 일치함.
-    # 1. 음수·0을 보존한 유한 수치 정제 및 다기간 차분(1/5/20/60일) 계산
+def _compute_macro_panel_vectorized(prepared: pd.DataFrame, value: pd.Series) -> pd.DataFrame:
+    """정렬된 유효 거시 패널 전체에서 5개 보편 파생 피처를 그룹별 일괄 벡터화 산출한다."""
+    # 불변식: prepared는 ["job_id", "trade_date"] 오름차순 + RangeIndex + 유효 관측치(value.notna())만
+    # 포함하므로 groupby(job_ids, sort=False) 기반 shift/rolling().droplevel(0) 인덱스가 prepared.index와 1:1 일치함.
+    # 1. 다기간 차분(1/5/20/60기) 및 60기 롤링 Z-Score 계산(표준편차 0 또는 극소 시 NaN 격리)
     job_ids = prepared["job_id"]
-    value = _sanitize_finite_numeric(prepared["value"])
     value_grp = value.groupby(job_ids, sort=False)
     changes = {window: value - value_grp.shift(window) for window in _LOOKBACK_WINDOWS}
 
-    # 2. 60일 롤링 Z-Score 계산(표준편차 0 또는 극소 시 NaN 격리)
     rolling_mean_60 = value_grp.rolling(window=_LONG_ROLLING_WINDOW).mean().droplevel(0)
     rolling_std_60 = value_grp.rolling(window=_LONG_ROLLING_WINDOW).std().droplevel(0)
     value_zscore_60d = _safe_divide(value - rolling_mean_60, rolling_std_60)
 
-    # 3. 고정 8컬럼(키 3개 + 피처 5개) 단일 프레임 조립 반환
+    # 2. 비일간(W/M/Q/S/A 등) 행은 1기 차분(value_change_1d)만 유지하고 일간 전용 4컬럼 NaN 마스킹
+    if "frequency" in prepared.columns:
+        freq_norm = prepared["frequency"].astype("string").fillna("D").str.strip().str.upper()
+        non_daily_mask = ((freq_norm != "D") & (freq_norm != "")).to_numpy(dtype=bool)
+        if non_daily_mask.any():
+            daily_mask = ~non_daily_mask
+            for window in (_FAST_WINDOW, _SHORT_ROLLING_WINDOW, _LONG_ROLLING_WINDOW):
+                changes[window] = changes[window].where(daily_mask, np.nan)
+            value_zscore_60d = value_zscore_60d.where(daily_mask, np.nan)
+
+    # 3. 고정 9컬럼(키 4개 + 피처 5개) 단일 프레임 조립 반환
     return pd.DataFrame(
         {
             "trade_date": prepared["trade_date"],
             "job_id": job_ids,
             "canonical_key": prepared["canonical_key"],
+            "available_at": prepared["available_at"],
             "value_change_1d": changes[1],
             "value_change_5d": changes[_FAST_WINDOW],
             "value_change_20d": changes[_SHORT_ROLLING_WINDOW],

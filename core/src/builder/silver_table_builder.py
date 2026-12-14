@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import datetime
-import warnings
 from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from src.common.dates import (
+    compute_available_at_kst,
+    normalize_boundary_timestamp,
+    normalize_trade_date_series,
+    resolve_period_end_dates,
+)
 from src.common.dtos import ResolvedJobSpec
 from src.exceptions import BuilderError
 from src.preprocessor.tasks._common import HIDDEN_ZERO_EPSILON
@@ -33,34 +38,6 @@ _OHLCV_DOMAIN_EXTRAS: dict[str, frozenset[str]] = {  # 도메인별 선택 컬�
 # ==============================================================================
 # Public API Functions
 # ==============================================================================
-def normalize_trade_date_series(series: pd.Series) -> pd.Series:
-    """거래일 시리즈를 tz-naive 일 단위(자정 기준) ``datetime64[ns]``로 안전하게 정규화한다.
-
-    이미 ``datetime64`` 계열인 시리즈는 재파싱을 생략하고, 문자열·혼합 포맷·혼합 타임존
-    객체는 ``format="mixed"``와 UTC 폴백을 통해 유효 행 침묵 탈락 및 경고를 차단한다.
-
-    Args:
-        series (pd.Series): 정규화할 거래일 시리즈(datetime64, 날짜 문자열, 혼합 객체 등).
-
-    Returns:
-        pd.Series: tz-naive 자정 기준 ``datetime64[ns]`` 시리즈(파싱 불가 원소는 ``NaT``).
-    """
-    # 1. datetime64 계열은 재파싱 생략, 문자열·혼합 객체는 format='mixed'로 파싱(혼합 TZ 폴백 포함)
-    if pd.api.types.is_datetime64_any_dtype(series.dtype):
-        parsed = series
-    else:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", FutureWarning)
-            parsed = pd.to_datetime(series, format="mixed", errors="coerce")
-        if not pd.api.types.is_datetime64_any_dtype(parsed.dtype):
-            parsed = pd.to_datetime(series, format="mixed", errors="coerce", utc=True)
-
-    # 2. 타임존 제거·자정 절사·datetime64[ns] 해상도 통일
-    if getattr(parsed.dt, "tz", None) is not None:
-        parsed = parsed.dt.tz_localize(None)
-    return parsed.dt.normalize().dt.as_unit("ns")
-
-
 def build_silver_domain_tables(
     job_frames: Mapping[str, pd.DataFrame],
     job_specs: Mapping[str, ResolvedJobSpec],
@@ -72,17 +49,19 @@ def build_silver_domain_tables(
 
     각 작업은 ``ResolvedJobSpec.asset_class``에 따라 ``macro``, ``market``, ``commodity``,
     ``crypto``, ``equity`` 도메인으로 라우팅되며, 미지원 ``asset_class``나 미정의 ``job_id``는
-    침묵 누락을 방지하기 위해 즉시 ``BuilderError``를 발생시킨다. 시세 4도메인에는 양수 필수
-    가격의 비유한값·숨은 0(``|x| < 1e-8``) ``NaN`` 치환과 사실 기반 구조 품질 플래깅을 적용하고,
-    도메인별로 ``(job_id, trade_date)`` PK 중복 제거 및 ``["trade_date", "job_id"]`` 오름차순
-    정렬을 수행한다.
+    침묵 누락을 방지하기 위해 즉시 ``BuilderError``를 발생시킨다. 5대 도메인 모두에 KST 물리
+    확정 시각(``available_at``)을 부여하며, 거시(``macro``) 도메인은 비일간 기간 말일 보정과
+    결정론적 가용일(``as_of_date = available_at.dt.normalize()``) 고정을 적용한다. 시세
+    4도메인에는 양수 필수 가격의 비유한값·숨은 0(``|x| < 1e-8``) ``NaN`` 치환과 사실 기반
+    구조 품질 플래깅을 적용하고, 도메인별로 ``(job_id, trade_date)`` PK 중복 제거 및
+    ``["trade_date", "job_id"]`` 오름차순 정렬을 수행한다.
 
     Args:
         job_frames (Mapping[str, pd.DataFrame]): ``job_id``별 스키마 변환 완료 DataFrame 매핑.
         job_specs (Mapping[str, ResolvedJobSpec]): ``job_id``별 메타데이터(``asset_class``,
-            ``canonical_key``, ``instrument_type``, ``frequency`` 등) 매핑.
+            ``canonical_key``, ``instrument_type``, ``frequency``, ``release_lag_days`` 등) 매핑.
         schedule_group (str): 소속 배치 스케줄 시장 그룹(예: ``"asia"``, ``"global"``, ``"crypto"``).
-        as_of_date (datetime.date): 이번 수집·정제 기준일(거시 도메인 ``as_of_date`` 기록용).
+        as_of_date (datetime.date): 이번 수집·정제 배치 기준일(경계 유효성 검증용).
 
     Returns:
         dict[str, pd.DataFrame]: 비어 있지 않은 도메인명만 키로 포함한 표준 Silver Long DataFrame 매핑.
@@ -92,14 +71,14 @@ def build_silver_domain_tables(
             ``job_id`` 또는 미지원 ``asset_class``가 유입되었거나, 비어 있지 않은 프레임에
             ``trade_date`` 컬럼이 누락된 경우.
     """
-    # 1. 공통 메타 인자(schedule_group, as_of_date) 검증 및 기준일 타임스탬프 정규화
+    # 1. 공통 메타 인자(schedule_group, as_of_date) 경계 유효성 검증
     if not isinstance(schedule_group, str) or not schedule_group.strip():
         raise BuilderError(
             message=f"유효하지 않은 schedule_group입니다 (비공백 문자열 필요): {schedule_group!r}",
             should_retry=False,
         )
     clean_schedule_group = schedule_group.strip().lower()
-    as_of_ts = _normalize_boundary_timestamp(as_of_date, field_name="as_of_date")
+    _normalize_boundary_timestamp(as_of_date, field_name="as_of_date")
 
     # 2. 작업별 도메인 라우팅 검증 및 도메인 스키마 정규화 프레임 누적
     domain_parts: dict[str, list[pd.DataFrame]] = {domain: [] for domain in SILVER_DOMAINS}
@@ -135,7 +114,6 @@ def build_silver_domain_tables(
                 raw_df,
                 spec,
                 schedule_group=clean_schedule_group,
-                as_of_ts=as_of_ts,
             )
         else:
             normalized = _normalize_ohlcv_frame(
@@ -161,17 +139,16 @@ def build_silver_domain_tables(
 # ==============================================================================
 def _normalize_boundary_timestamp(boundary: Any, *, field_name: str) -> pd.Timestamp:
     """날짜·일시 경계값을 검증해 tz-naive 자정 기준 datetime64[ns] pd.Timestamp로 정규화한다."""
-    # 1. datetime.date/pd.Timestamp 외 입력 및 NaT 차단
-    if not isinstance(boundary, (datetime.date, pd.Timestamp)) or pd.isna(boundary):
+    # 1. 공용 날짜 경계 정규화 호출 후 ValueError를 BuilderError로 래핑
+    try:
+        return normalize_boundary_timestamp(boundary, field_name=field_name)
+    except ValueError as exc:
         raise BuilderError(
-            message=f"{field_name}는 유효한 datetime.date/Timestamp 객체여야 합니다: {boundary!r}",
+            message=str(exc),
             details={"field_name": field_name},
+            original_exception=exc,
             should_retry=False,
-        )
-    ts = pd.Timestamp(boundary)
-    if ts.tzinfo is not None:
-        ts = ts.tz_localize(None)
-    return ts.normalize().as_unit("ns")
+        ) from exc
 
 
 def _select_valid_date_rows(raw_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series]:
@@ -191,40 +168,47 @@ def _normalize_macro_frame(
     spec: ResolvedJobSpec,
     *,
     schedule_group: str,
-    as_of_ts: pd.Timestamp,
 ) -> pd.DataFrame:
     """단일 거시경제·금리 DataFrame을 표준 macro Silver Long 스키마로 정규화한다."""
-    # 1. 거래일 정규화 및 유효 행 선별 (전체 유효 시 원본 0-copy 읽기 전용 참조)
+    # 1. 거래일 정규화·유효 행 선별 및 비일간(M/Q/S/A) 기간 말일 강제 보정
     work, trade_dates = _select_valid_date_rows(raw_df)
     if trade_dates.empty:
         return pd.DataFrame()
     result_index = pd.RangeIndex(len(trade_dates))
 
-    # 2. 거시 측정치 float32 캐스팅 및 비유한값·float32 오버플로우 품질 플래그 산출
-    if "value" in work.columns:
-        raw_float64 = pd.to_numeric(work["value"], errors="coerce").to_numpy(
-            dtype=np.float64, na_value=np.nan
-        )
-    else:
-        raw_float64 = np.full(len(trade_dates), np.nan, dtype=np.float64)
+    freq = (spec.frequency or "D").strip().upper() or "D"
+    trade_dates = resolve_period_end_dates(trade_dates, freq).reset_index(drop=True)
 
-    with np.errstate(over="ignore"):
-        cast_float32 = raw_float64.astype(np.float32)
-    finite_mask = np.isfinite(cast_float32)
-    if not finite_mask.all():
-        cast_float32[~finite_mask] = np.nan
+    # 2. 물리 확정 시각(available_at) 및 결정론적 가용일(as_of_date) 산출
+    available_at = compute_available_at_kst(
+        trade_dates,
+        schedule_group=schedule_group,
+        domain="macro",
+        frequency=freq,
+        release_lag_days=getattr(spec, "release_lag_days", 0),
+    ).reset_index(drop=True)
+    as_of_dates = available_at.dt.normalize().dt.as_unit("ns")
 
-    # 3. 표준 macro 스키마(8컬럼) 조립 반환
+    # 3. 거시 측정치 float32 정제 및 구조·물리 손상(±inf·오버플로우) 전용 품질 플래그 산출
+    clean_value, is_non_finite = _sanitize_numeric_column(
+        work,
+        "value",
+        dtype_name="float32",
+        target_index=result_index,
+    )
+
+    # 4. 표준 macro 스키마(9컬럼) 조립 반환 (순수 NaN 결측은 is_quality_valid=True 유지)
     return pd.DataFrame(
         {
             "trade_date": trade_dates,
             "job_id": spec.job_id,
             "canonical_key": spec.canonical_key or spec.job_id,
             "schedule_group": schedule_group,
-            "frequency": (spec.frequency or "D").strip().upper() or "D",
-            "value": pd.Series(cast_float32, index=result_index, dtype="float32"),
-            "as_of_date": pd.Series(as_of_ts, index=result_index, dtype="datetime64[ns]"),
-            "is_quality_valid": pd.Series(finite_mask, index=result_index, dtype=bool),
+            "frequency": freq,
+            "value": clean_value,
+            "as_of_date": as_of_dates,
+            "available_at": available_at,
+            "is_quality_valid": ~is_non_finite,
         },
         index=result_index,
     )
@@ -310,7 +294,15 @@ def _normalize_ohlcv_frame(
             else pd.Series(pd.NA, index=result_index, dtype="string")
         )
 
-    # 5. 사실 기반 구조 품질 플래그(역전 시세 high < low, 음수 가격·거래량·거래대금, 비유한값) 확정
+    # 5. 물리 확정 시각(available_at) 부여 및 사실 기반 구조 품질 플래그 확정
+    freq = (spec.frequency or "D").strip().upper() or "D"
+    result["available_at"] = compute_available_at_kst(
+        trade_dates,
+        schedule_group=schedule_group,
+        domain=domain,
+        frequency=freq,
+        release_lag_days=getattr(spec, "release_lag_days", 0),
+    ).reset_index(drop=True)
     invalid_hl = result["high"].notna() & result["low"].notna() & (result["high"] < result["low"])
     invalid_vol = result["volume"].notna() & (result["volume"] < 0.0)
     result["is_zero_price_fixed"] = zero_fixed
@@ -328,8 +320,8 @@ def _sanitize_positive_price_column(
 ) -> tuple[pd.Series, pd.Series, pd.Series, pd.Series]:
     """양수 필수 가격 컬럼의 비유한값·숨은 0·float32 오버플로우를 NaN으로 정제하고 품질 마스크를 반환한다."""
     # 1. 미보유 컬럼은 float32 NaN 및 전체 False 마스크 조기 반환
-    false_mask = pd.Series(False, index=target_index, dtype=bool)
     if col not in work.columns:
+        false_mask = pd.Series(False, index=target_index, dtype=bool)
         return (
             pd.Series(np.nan, index=target_index, dtype="float32"),
             false_mask,
@@ -374,9 +366,11 @@ def _sanitize_numeric_column(
 ) -> tuple[pd.Series, pd.Series]:
     """비-가격 수치 컬럼을 목표 dtype으로 캐스팅하고 비유한값·오버플로우를 NaN 정제한다."""
     # 1. 미보유 컬럼은 목표 dtype NaN 및 전체 False 마스크 조기 반환
-    false_mask = pd.Series(False, index=target_index, dtype=bool)
     if col not in work.columns:
-        return pd.Series(np.nan, index=target_index, dtype=dtype_name), false_mask
+        return (
+            pd.Series(np.nan, index=target_index, dtype=dtype_name),
+            pd.Series(False, index=target_index, dtype=bool),
+        )
 
     # 2. float64 정규화 → 목표 dtype 캐스팅 → 무복사 isinf 단일 패스 판정 및 원본 무변경 NaN 치환
     raw_values = pd.to_numeric(work[col], errors="coerce").to_numpy(
