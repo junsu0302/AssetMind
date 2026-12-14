@@ -13,6 +13,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from botocore.exceptions import ClientError
 
+from src.common.dates import normalize_datetime_series, normalize_trade_date_series
 from src.common.dtos import ExtractedDTO, TransformedDTO
 from src.common.s3 import (
     IOPolicyProtocol,
@@ -482,20 +483,24 @@ def _normalize_date_series(
     col_name: str,
     truncate_to_date: bool,
 ) -> pd.Series:
-    """날짜·타임스탬프 시리즈를 tz-naive datetime64[ns]로 통일하고 일 단위 키만 자정 정규화한다."""
-    # 1. datetime 파싱 실패를 재시도 불가 LoaderValidationError로 래핑하고 타임존 제거
-    try:
-        parsed = pd.to_datetime(series, errors="raise")
-    except (TypeError, ValueError) as exc:
+    """날짜·타임스탬프 시리즈를 공용 KST 정규화기로 통일하고 파싱 불가 손상 값을 즉시 차단한다."""
+    # 1. 공용 KST 정규화기에 위임(일 단위 키는 자정 정규화, 일중 키는 시각 정밀도 보존)
+    normalized = (
+        normalize_trade_date_series(series)
+        if truncate_to_date
+        else normalize_datetime_series(series)
+    )
+
+    # 2. 비결측 원소가 NaT로 변환된 파싱 불가 손상 값(빈 문자열 포함)을 재시도 불가 예외로 차단
+    corrupt_mask = series.notna() & normalized.isna()
+    if corrupt_mask.any():
+        sample_value = series.loc[corrupt_mask].iloc[0]
         raise LoaderValidationError(
-            message=f"Upsert/정렬 날짜 컬럼('{col_name}') 파싱에 실패했습니다: {exc}",
+            message=f"Upsert/정렬 날짜 컬럼('{col_name}') 파싱에 실패했습니다: {sample_value!r}",
             invalid_fields=[col_name],
             dto_name="TransformedDTO",
-        ) from exc
-    if getattr(parsed.dt, "tz", None) is not None:
-        parsed = parsed.dt.tz_localize(None)
-    # 2. trade_date 또는 순수 date 혼재 키만 자정 정규화(일반 일중 datetime64 시각 정밀도 보존)
-    return parsed.dt.normalize() if truncate_to_date else parsed
+        )
+    return normalized
 
 
 def _merge_upsert_frames(

@@ -104,7 +104,7 @@ class BronzeWorkflowConfig(_BaseWorkflowConfig):
     layer: Literal["bronze"]
     selector: WorkflowSelectorConfig
     concurrency: int = Field(default=10, ge=1)
-    min_success_rate: float = Field(default=0.70, gt=0.0, le=1.0)
+    min_success_rate: float = Field(default=1.0, gt=0.0, le=1.0)
 
 
 class SilverWorkflowConfig(_DownstreamWorkflowConfig):
@@ -135,7 +135,8 @@ class GoldWorkflowConfig(_DownstreamWorkflowConfig):
         target_dataset (str): 출력 논리 데이터셋 키.
         target_subpath (str): Gold 버킷 내 고정 논리 서브경로 (기본값 "feature_store").
         lookback_trading_days (int): 역산 확보 최소 거래일 수 (기본값 70).
-        max_search_days (int): 휴장일 포함 최대 역산 탐색 일수 (기본값 120).
+        max_search_days (int): 휴장일 포함 최대 역산 탐색 일수 (기본값 150).
+        domain_search_days (dict[SilverDomain, int]): 도메인별 개별 역산 탐색 일수 오버라이드 매핑.
         domains (list[SilverDomain]): 통합 판독할 대상 Silver 도메인 목록.
     """
 
@@ -144,15 +145,28 @@ class GoldWorkflowConfig(_DownstreamWorkflowConfig):
     layer: Literal["gold"]
     target_subpath: str = Field(default="feature_store", min_length=1)
     lookback_trading_days: int = Field(default=70, ge=1)
-    max_search_days: int = Field(default=120, ge=1)
+    max_search_days: int = Field(default=150, ge=1)
+    domain_search_days: dict[SilverDomain, int] = Field(default_factory=dict)
     domains: list[SilverDomain] = Field(
         default_factory=lambda: ["macro", "market", "commodity", "crypto"],
         min_length=1,
     )
 
+    def resolve_search_days(self, domain: str) -> int:
+        """도메인별 역산 탐색 일수를 조회하고 미지정 시 기본 ``max_search_days``를 반환한다.
+
+        Args:
+            domain (str): 조회할 Silver 도메인명(예: ``"macro"``, ``"market"``).
+
+        Returns:
+            int: 해당 도메인에 적용할 휴장일 포함 최대 역산 탐색 일수.
+        """
+        # 1. 도메인 전용 오버라이드 조회 후 미지정 시 공통 max_search_days 반환
+        return self.domain_search_days.get(domain, self.max_search_days)  # type: ignore[arg-type]
+
     @model_validator(mode="after")
     def _validate_gold_contract(self) -> Self:
-        """상류 워크플로우·대상 도메인 목록의 비공백·중복 여부와 룩백 탐색 일수 하한을 검증한다."""
+        """상류 워크플로우·대상 도메인 목록의 비공백·중복 여부와 룩백·도메인별 탐색 일수 하한을 검증한다."""
         # 1. 단일·다중 upstream 공백 및 중복 차단
         upstreams = self.resolved_upstreams()
         if not upstreams:
@@ -168,6 +182,14 @@ class GoldWorkflowConfig(_DownstreamWorkflowConfig):
                 f"gold 워크플로우 max_search_days({self.max_search_days})는 "
                 f"lookback_trading_days({self.lookback_trading_days}) 이상이어야 합니다."
             )
+
+        # 4. 도메인별 역산 탐색 일수 하한(>= 1) 검증
+        for domain_name, search_days in self.domain_search_days.items():
+            if search_days < 1:
+                raise ValueError(
+                    f"gold 워크플로우 domain_search_days['{domain_name}']({search_days})는 "
+                    "1 이상이어야 합니다."
+                )
         return self
 
 
