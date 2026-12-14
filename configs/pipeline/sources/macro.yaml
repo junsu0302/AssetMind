@@ -19,6 +19,7 @@ pipeline:
       chunk_size: 3650
       base_date: "20000101"
       lookback_fetch_days: 14
+      release_lag_days: 1
       catalog:
         file: "data/metadata/vendor_symbols.csv"
         filter:
@@ -46,6 +47,7 @@ pipeline:
       chunk_size: 10000
       base_date: "20000101"
       lookback_fetch_days: 14
+      release_lag_days: 0
       catalog: &ecos_catalog
         file: "data/metadata/vendor_symbols.csv"
         filter:
@@ -74,6 +76,7 @@ pipeline:
       chunk_size: 10000
       base_date: "20000101"
       lookback_fetch_days: 90
+      release_lag_days: 45
       catalog:
         <<: *ecos_catalog
         filter:
@@ -94,6 +97,7 @@ pipeline:
       chunk_size: 10000
       base_date: "20000101"
       lookback_fetch_days: 180
+      release_lag_days: 60
       catalog:
         <<: *ecos_catalog
         filter:

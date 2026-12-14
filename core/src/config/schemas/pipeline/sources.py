@@ -10,6 +10,7 @@ from src.config.schemas.base import BaseConfig
 from src.config.schemas.pipeline.types import (
     AssetClass,
     Frequency,
+    InstrumentType,
     Provider,
     ScheduleGroup,
 )
@@ -107,6 +108,7 @@ class SourceEndpointConfig(BaseConfig):
     Attributes:
         enabled (bool): 엔드포인트 수집 활성화 여부.
         asset_class (AssetClass): 소속 표준 자산군.
+        instrument_type (InstrumentType | None): 동일 자산군 내 세부 상품 유형 구분자("index", "fx").
         provider (Provider): 외부 데이터 공급자 (대문자 표준 식별자).
         schema_id (str): configs/pipeline/schemas.yaml의 정규화 스키마 ID.
         frequency (Frequency): 시계열 수집 주기 표준 코드 (기본값 "D").
@@ -117,6 +119,7 @@ class SourceEndpointConfig(BaseConfig):
         chunk_size (int): 단일 요청 최대 조회 단위.
         base_date (str): 백필 기준 시작일 (YYYYMMDD).
         lookback_fetch_days (int): TODAY 모드 증분 수집 시 발표 지연·수정을 포괄하는 룩백 일수.
+        release_lag_days (int): 공식 발표·공표 지연 보정 일수(available_at_kst 산출용, 기본값 0).
         schedule_group (ScheduleGroup | None): 엔드포인트 고정 스케줄 그룹(CSV 행별 컬럼 미사용 시).
         catalog (SourceCatalogConfig): 메타데이터 CSV 카탈로그 바인딩 정보.
         params (dict[str, Any]): API 고정/템플릿 쿼리 파라미터.
@@ -124,6 +127,7 @@ class SourceEndpointConfig(BaseConfig):
 
     enabled: bool = True
     asset_class: AssetClass
+    instrument_type: InstrumentType | None = None
     provider: Provider
     schema_id: str = Field(min_length=1)
     frequency: Frequency = "D"
@@ -134,6 +138,7 @@ class SourceEndpointConfig(BaseConfig):
     chunk_size: int = Field(ge=1)
     base_date: str = Field(pattern=r"^\d{8}$")
     lookback_fetch_days: int = Field(default=2, ge=1)
+    release_lag_days: int = Field(default=0, ge=0)
     schedule_group: ScheduleGroup | None = None
     catalog: SourceCatalogConfig
     params: dict[str, Any] = Field(default_factory=dict)

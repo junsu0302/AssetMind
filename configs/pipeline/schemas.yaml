@@ -11,67 +11,50 @@
 pipeline:
   schemas:
     # --------------------------------------------------------------------------
-    # [1] KIS 국내 주가지수 일봉 (KOSPI / KOSDAQ / VKOSPI)
+    # [1] KIS 국내 주가지수 일봉 (KOSPI / KOSDAQ / VKOSPI, output2 시계열 전용)
     # --------------------------------------------------------------------------
     kis_domestic_index:
       provider: "KIS"
       payload_type: "dict"
-      explode_targets: ["output1", "output2"]
+      explode_targets: ["output2"]
       columns:
         stck_bsop_date: { name: "trade_date", type: "date" } # 영업 일자
-        prdy_vrss_sign: { name: "price_change_sign", type: "string" } # 전일 대비 부호
         bstp_nmix_prpr: { name: "close", type: "float32" } # 종가 (업종 지수 현재가)
         bstp_nmix_oprc: { name: "open", type: "float32" } # 시가
         bstp_nmix_hgpr: { name: "high", type: "float32" } # 최고가
         bstp_nmix_lwpr: { name: "low", type: "float32" } # 최저가
-        prdy_nmix: { name: "prev_close", type: "float32" } # 전일 종가
-        bstp_nmix_prdy_ctrt: { name: "change_rate", type: "float32" } # 전일 대비율
         acml_vol: { name: "volume", type: "float64" } # 누적 거래량 (정밀도 보호)
-        prdy_vol: { name: "prev_volume", type: "float64" } # 전일 거래량
         acml_tr_pbmn: { name: "trading_value", type: "float64" } # 누적 거래대금 (10조원대 정밀도 보호)
-        futs_prdy_oprc: { name: "futures_prev_open", type: "float32" } # 선물 전일 시가
-        futs_prdy_hgpr: { name: "futures_prev_high", type: "float32" } # 선물 전일 최고가
-        futs_prdy_lwpr: { name: "futures_prev_low", type: "float32" } # 선물 전일 최저가
 
     # --------------------------------------------------------------------------
-    # [2] KIS 해외 주가지수 및 해외 환율 일봉 (FHKST03030100, ovrs_nmix_*)
+    # [2] KIS 해외 주가지수 및 해외 환율 일봉 (FHKST03030100, output2 ovrs_nmix_*)
     # --------------------------------------------------------------------------
     kis_overseas_index:
       provider: "KIS"
       payload_type: "dict"
-      explode_targets: ["output1", "output2"]
+      explode_targets: ["output2"]
       columns:
         stck_bsop_date: { name: "trade_date", type: "date" } # 영업 일자
-        prdy_vrss_sign: { name: "price_change_sign", type: "string" } # 전일 대비 부호
         ovrs_nmix_prpr: { name: "close", type: "float32" } # 종가
         ovrs_nmix_oprc: { name: "open", type: "float32" } # 시가
         ovrs_nmix_hgpr: { name: "high", type: "float32" } # 고가
         ovrs_nmix_lwpr: { name: "low", type: "float32" } # 저가
-        ovrs_nmix_prdy_clpr: { name: "prev_close", type: "float32" } # 전일 종가
-        ovrs_nmix_prdy_vrss: { name: "change_price", type: "float32" } # 전일 대비 변동폭
-        prdy_ctrt: { name: "change_rate", type: "float32" } # 전일 대비율
         acml_vol: { name: "volume", type: "float64" } # 누적 거래량
-        prdy_vol: { name: "prev_volume", type: "float64" } # 전일 거래량
 
     # --------------------------------------------------------------------------
-    # [3] KIS 해외 원자재·상품 근월물 일봉 (FHKST03030100, ovrs_prod_*)
+    # [3] KIS 해외 원자재·상품 근월물 일봉 (FHKST03030100, 실측 output2 ovrs_nmix_*)
     # --------------------------------------------------------------------------
     kis_overseas_commodity:
       provider: "KIS"
       payload_type: "dict"
-      explode_targets: ["output1", "output2"]
+      explode_targets: ["output2"]
       columns:
         stck_bsop_date: { name: "trade_date", type: "date" } # 영업 일자
-        prdy_vrss_sign: { name: "price_change_sign", type: "string" } # 전일 대비 부호
-        ovrs_prod_prpr: { name: "close", type: "float32" } # 종가
-        ovrs_prod_oprc: { name: "open", type: "float32" } # 시가
-        ovrs_prod_hgpr: { name: "high", type: "float32" } # 고가
-        ovrs_prod_lwpr: { name: "low", type: "float32" } # 저가
-        ovrs_prod_prdy_clpr: { name: "prev_close", type: "float32" } # 전일 종가
-        ovrs_prod_prdy_vrss: { name: "change_price", type: "float32" } # 전일 대비 변동폭
-        prdy_ctrt: { name: "change_rate", type: "float32" } # 전일 대비율
+        ovrs_nmix_prpr: { name: "close", type: "float32" } # 종가
+        ovrs_nmix_oprc: { name: "open", type: "float32" } # 시가
+        ovrs_nmix_hgpr: { name: "high", type: "float32" } # 고가
+        ovrs_nmix_lwpr: { name: "low", type: "float32" } # 저가
         acml_vol: { name: "volume", type: "float64" } # 누적 거래량
-        prdy_vol: { name: "prev_volume", type: "float64" } # 전일 거래량
 
     # --------------------------------------------------------------------------
     # [4] FRED 거시경제 시계열 공통

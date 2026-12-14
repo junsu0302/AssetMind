@@ -3,7 +3,6 @@
 from src.config.schemas.pipeline.indicators import (
     DomainIndicatorConfig,
     IndicatorOperation,
-    IndicatorScope,
 )
 from src.config.schemas.pipeline.pipeline import PipelineConfig
 from src.config.schemas.pipeline.preprocessing import (
@@ -33,8 +32,10 @@ from src.config.schemas.pipeline.sources import (
 from src.config.schemas.pipeline.types import (
     AssetClass,
     Frequency,
+    InstrumentType,
     Provider,
     ScheduleGroup,
+    SilverDomain,
 )
 from src.config.schemas.pipeline.workflows import (
     BronzeWorkflowConfig,
@@ -55,7 +56,7 @@ __all__ = [
     "GoldWorkflowConfig",
     "IQRParamsConfig",
     "IndicatorOperation",
-    "IndicatorScope",
+    "InstrumentType",
     "IsolationForestParamsConfig",
     "KalmanImputationConfig",
     "MissingValueDiagnosisConfig",
@@ -69,6 +70,7 @@ __all__ = [
     "ScheduleGroup",
     "SchemaColumnType",
     "SchemaPolicyConfig",
+    "SilverDomain",
     "SilverWorkflowConfig",
     "SourceCatalogConfig",
     "SourceEndpointConfig",

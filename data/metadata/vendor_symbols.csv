@@ -76,7 +76,7 @@ kis_dow_jones_industrial_daily,market,DJI,KIS,kis_overseas_index,.DJI,global,tru
 kis_dow_jones_internet_daily,market,DJINET,KIS,kis_overseas_index,.DJINET,global,true
 kis_dow_jones_transportation_daily,market,DJT,KIS,kis_overseas_index,.DJT,global,true
 kis_dow_jones_utilities_daily,market,DJU,KIS,kis_overseas_index,.DJU,global,true
-kis_dow_jones_commodity_daily,market,DJC,KIS,kis_overseas_index,DJC,global,true
+kis_dow_jones_commodity_daily,market,DJC,KIS,kis_overseas_index,DJC,global,false
 kis_dow_jones_reit_daily,market,DJR,KIS,kis_overseas_index,DJR,global,true
 kis_dow_jones_automobiles_daily,market,DJUSAP,KIS,kis_overseas_index,DJUSAP,global,true
 kis_dow_jones_auto_parts_daily,market,DJUSAT,KIS,kis_overseas_index,DJUSAT,global,true
@@ -96,7 +96,7 @@ kis_dow_jones_non_ferrous_metals_daily,market,DJUSNF,KIS,kis_overseas_index,DJUS
 kis_dow_jones_publishing_daily,market,DJUSPB,KIS,kis_overseas_index,DJUSPB,global,true
 kis_dow_jones_steel_daily,market,DJUSST,KIS,kis_overseas_index,DJUSST,global,true
 kis_dow_jones_trucking_daily,market,DJUSTK,KIS,kis_overseas_index,DJUSTK,global,true
-kis_dow_jones_tires_daily,market,DJUSTR,KIS,kis_overseas_index,DJUSTR,global,true
+kis_dow_jones_tires_daily,market,DJUSTR,KIS,kis_overseas_index,DJUSTR,global,false
 kis_dow_jones_wireless_comm_daily,market,DJUSWC,KIS,kis_overseas_index,DJUSWC,global,true
 kis_asia_china_shanghai_daily,market,CHINA_SHANGHAI,KIS,kis_overseas_index,SHANG,asia,true
 kis_asia_china_chinext_daily,market,CHINA_CHINEXT,KIS,kis_overseas_index,CZ#399102,asia,true
@@ -129,11 +129,11 @@ kis_fx_vnd_usd_daily,market,USDVND,KIS,kis_fx,FX@VND,asia,true
 kis_fx_myr_usd_daily,market,USDMYR,KIS,kis_fx,FX@MYR,asia,true
 kis_fx_php_usd_daily,market,USDPHP,KIS,kis_fx,FX@PHP,asia,true
 kis_fx_thb_usd_daily,market,USDTHB,KIS,kis_fx,FX@THB,asia,true
-upbit_krw_usdt_daily,market,USDT-KRW,UPBIT,upbit_daily,KRW-USDT,crypto,true
-upbit_krw_btc_daily,market,BTC-KRW,UPBIT,upbit_daily,KRW-BTC,crypto,true
-upbit_krw_eth_daily,market,ETH-KRW,UPBIT,upbit_daily,KRW-ETH,crypto,true
-upbit_krw_sol_daily,market,SOL-KRW,UPBIT,upbit_daily,KRW-SOL,crypto,true
-upbit_krw_xrp_daily,market,XRP-KRW,UPBIT,upbit_daily,KRW-XRP,crypto,true
+upbit_krw_usdt_daily,crypto,USDT-KRW,UPBIT,upbit_daily,KRW-USDT,crypto,true
+upbit_krw_btc_daily,crypto,BTC-KRW,UPBIT,upbit_daily,KRW-BTC,crypto,true
+upbit_krw_eth_daily,crypto,ETH-KRW,UPBIT,upbit_daily,KRW-ETH,crypto,true
+upbit_krw_sol_daily,crypto,SOL-KRW,UPBIT,upbit_daily,KRW-SOL,crypto,true
+upbit_krw_xrp_daily,crypto,XRP-KRW,UPBIT,upbit_daily,KRW-XRP,crypto,true
 kis_commodity_gold_daily,commodity,GOLD,KIS,kis_commodity,M0101,global,true
 kis_commodity_silver_daily,commodity,SILVER,KIS,kis_commodity,M0102,global,true
 kis_commodity_platinum_daily,commodity,PLATINUM,KIS,kis_commodity,M0103,global,true

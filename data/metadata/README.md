@@ -104,12 +104,12 @@
 | 컬럼명 | PostgreSQL 타입 | 필수 | 설명 | 예시 |
 | :--- | :--- | :---: | :--- | :--- |
 | `job_id` | `VARCHAR(64)` | `PK` | 파이프라인 표준 수집 작업 ID (Bronze 키·Silver 컬럼 접두사) | `kis_commodity_wti_daily`, `ecos_bok_base_rate_daily` |
-| `asset_class` | `VARCHAR(16)` | `NOT NULL` | 표준 5대 자산군 (`market`, `macro`, `commodity`, `equity`, `derivatives`) | `commodity` |
+| `asset_class` | `VARCHAR(16)` | `NOT NULL` | 표준 자산군 (`macro`, `market`, `commodity`, `crypto`, `equity`, `derivatives`) | `commodity` |
 | `canonical_key` | `VARCHAR(64)` | `NOT NULL` | 각 순수 마스터 CSV의 PK 참조값 (`symbol` 또는 `series_id`) | `WTI`, `KOSPI`, `722Y001/0101000` |
 | `provider` | `VARCHAR(16)` | `NOT NULL` | 외부 API 공급자 (`KIS`, `FRED`, `ECOS`, `UPBIT`) | `KIS` |
 | `source_id` | `VARCHAR(64)` | `NOT NULL` | `configs/pipeline/sources/*.yaml`의 엔드포인트 ID | `kis_commodity`, `ecos_daily` |
 | `vendor_symbol` | `VARCHAR(64)` | `NOT NULL` | 공급자 API 실제 요청 심볼/시계열 ID | `M0402`, `00001`, `FX@KRW`, `722Y001/0101000` |
-| `schedule_group` | `VARCHAR(16)` | `NOT NULL` | Airflow 일일 배치 스케줄 그룹 (`asia`, `global`) | `asia`, `global` |
+| `schedule_group` | `VARCHAR(16)` | `NOT NULL` | Airflow 일일 배치 스케줄 그룹 (`asia`, `global`, `crypto`) | `asia`, `global`, `crypto` |
 | `is_active` | `BOOLEAN` | `NOT NULL` | 수집 활성화 여부 | `true` |
 
 ---

@@ -8,6 +8,10 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from src.common.dates import (
+    normalize_datetime_series,
+    resolve_period_end_dates,
+)
 from src.common.decorators.log_decorator import log_decorator
 from src.common.log import LogManager
 from src.config.schemas.pipeline import SchemaPolicyConfig
@@ -16,16 +20,17 @@ from src.exceptions import AriaError, TransformerError
 # ==============================================================================
 # Constants & Configuration
 # ==============================================================================
-_DATE_NORMALIZATION_PATTERNS: tuple[tuple[str, str], ...] = (  # 원천 날짜 포맷 → 표준 ISO 문자열 치환 테이블
+_MONTHLY_DATE_PATTERN: str = r"^\d{6}$"  # 6자리 월별 날짜(YYYYMM) 판별 정규식
+_DATE_NORMALIZATION_PATTERNS: tuple[tuple[str, str], ...] = (  # 원천 날짜 포맷 → 기간 종료일 기준 표준 ISO 문자열 치환 테이블
     (r"^(\d{4})(\d{2})(\d{2})$", r"\1-\2-\3"),  # 8자리 일별 (YYYYMMDD)
-    (r"^(\d{4})(\d{2})$", r"\1-\2-01"),  # 6자리 월별 (YYYYMM)
-    (r"(?i)^(\d{4})S1$", r"\1-01-01"),  # 반기 상반기 (YYYYS1)
-    (r"(?i)^(\d{4})S2$", r"\1-07-01"),  # 반기 하반기 (YYYYS2)
-    (r"(?i)^(\d{4})Q1$", r"\1-01-01"),  # 분기 1분기 (YYYYQ1)
-    (r"(?i)^(\d{4})Q2$", r"\1-04-01"),  # 분기 2분기 (YYYYQ2)
-    (r"(?i)^(\d{4})Q3$", r"\1-07-01"),  # 분기 3분기 (YYYYQ3)
-    (r"(?i)^(\d{4})Q4$", r"\1-10-01"),  # 분기 4분기 (YYYYQ4)
-    (r"^(\d{4})$", r"\1-01-01"),  # 4자리 연간 (YYYY)
+    (r"^(\d{4})(\d{2})$", r"\1-\2-01"),  # 6자리 월별 (YYYYMM, 임시 1일 파싱 후 윤년 포함 말일 보정)
+    (r"(?i)^(\d{4})S1$", r"\1-06-30"),  # 반기 상반기 종료일 (YYYYS1)
+    (r"(?i)^(\d{4})S2$", r"\1-12-31"),  # 반기 하반기 종료일 (YYYYS2)
+    (r"(?i)^(\d{4})Q1$", r"\1-03-31"),  # 분기 1분기 종료일 (YYYYQ1)
+    (r"(?i)^(\d{4})Q2$", r"\1-06-30"),  # 분기 2분기 종료일 (YYYYQ2)
+    (r"(?i)^(\d{4})Q3$", r"\1-09-30"),  # 분기 3분기 종료일 (YYYYQ3)
+    (r"(?i)^(\d{4})Q4$", r"\1-12-31"),  # 분기 4분기 종료일 (YYYYQ4)
+    (r"^(\d{4})$", r"\1-12-31"),  # 4자리 연간 종료일 (YYYY)
 )
 
 
@@ -166,13 +171,10 @@ class SchemaTransformer:
         return df
 
     def _cast_datetime_vectorized(self, series: pd.Series) -> pd.Series:
-        """다양한 API 날짜 문자열(일·월·분기·반기·연간·ISO)을 tz-naive datetime64[ns]로 변환한다."""
-        # 1. 빈 시리즈 조기 반환 및 기존 datetime64 시리즈 해상도(ns)·tz-naive 정규화
-        if series.empty:
-            return pd.to_datetime(series).astype("datetime64[ns]")
-        if pd.api.types.is_datetime64_any_dtype(series):
-            normalized_dt = series.dt.tz_localize(None) if series.dt.tz is not None else series
-            return normalized_dt.astype("datetime64[ns]")
+        """다양한 API 날짜 문자열(일·월·분기·반기·연간·ISO)을 KST 기준 tz-naive datetime64[ns]로 변환한다."""
+        # 1. 빈 시리즈(tz-aware 포함) 및 기존 datetime64 시리즈는 공용 KST 정규화기에 즉시 위임
+        if series.empty or pd.api.types.is_datetime64_any_dtype(series.dtype):
+            return normalize_datetime_series(series)
 
         # 2. float 승격 4/6/8자리 날짜("2026.0", "202601.0", "20260101.0")의 소수점 제거
         clean_series = (
@@ -182,21 +184,26 @@ class SchemaTransformer:
         )
         non_null = clean_series.dropna()
 
-        # 3. 일별(8자리)·월별(6자리) 단일 포맷 고속 파싱 또는 반기·분기·연간·혼합 포맷 정규화 파싱
+        # 3. 일별(8자리)·월별(6자리, 기간 종료일) 단일 포맷 고속 파싱
         if not non_null.empty and non_null.str.match(r"^\d{8}$").all():
-            parsed = pd.to_datetime(clean_series, format="%Y%m%d", errors="coerce")
-        elif not non_null.empty and non_null.str.match(r"^\d{6}$").all():
-            parsed = pd.to_datetime(clean_series, format="%Y%m", errors="coerce")
-        else:
-            normalized_series = clean_series
-            for pattern, replacement in _DATE_NORMALIZATION_PATTERNS:
-                normalized_series = normalized_series.str.replace(pattern, replacement, regex=True)
-            parsed = pd.to_datetime(normalized_series, format="mixed", errors="coerce")
+            return pd.to_datetime(clean_series, format="%Y%m%d", errors="coerce").dt.as_unit("ns")
+        if not non_null.empty and non_null.str.match(_MONTHLY_DATE_PATTERN).all():
+            parsed_monthly = pd.to_datetime(clean_series, format="%Y%m", errors="coerce")
+            return resolve_period_end_dates(parsed_monthly, "M")
 
-        # 4. tz-aware 결과가 생성된 경우 타임존 제거 후 datetime64[ns] 해상도로 고정
-        if pd.api.types.is_datetime64_any_dtype(parsed) and parsed.dt.tz is not None:
-            parsed = parsed.dt.tz_localize(None)
-        return parsed.astype("datetime64[ns]")
+        # 4. 반기·분기·연간·월별·혼합 포맷 치환 후 공용 KST 정규화기에 위임하고 월별(YYYYMM) 행만 말일 보정
+        monthly_mask = clean_series.str.match(_MONTHLY_DATE_PATTERN, na=False)
+        normalized_series = clean_series
+        for pattern, replacement in _DATE_NORMALIZATION_PATTERNS:
+            normalized_series = normalized_series.str.replace(pattern, replacement, regex=True)
+
+        result = normalize_datetime_series(normalized_series)
+        if monthly_mask.any():
+            result = result.copy()
+            result.loc[monthly_mask] = resolve_period_end_dates(
+                result.loc[monthly_mask], "M"
+            ).to_numpy()
+        return result
 
     @staticmethod
     def _parse_nested_value(val: Any) -> Any:

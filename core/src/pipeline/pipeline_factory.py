@@ -1,8 +1,11 @@
 """통합 설정(ConfigManager)과 시크릿을 받아 메달리온 레이어별 파이프라인을 조립하는 팩토리."""
 
+from __future__ import annotations
+
 import csv
 from collections.abc import Mapping
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from src.common.dtos import EXTRACT_MODE_TODAY, ResolvedJobSpec
 from src.config import find_project_root
@@ -19,7 +22,9 @@ from src.config.schemas.pipeline import (
 from src.config.secrets import BaseSecretSettings, S3Settings
 from src.exceptions import ConfigErrorCode, ConfigurationError
 from src.pipeline.abstract_pipeline import AbstractPipeline
-from src.pipeline.protocols import ManifestStoreProtocol
+
+if TYPE_CHECKING:
+    from src.pipeline.controls.manifest import S3ManifestStore
 
 
 # ==============================================================================
@@ -273,7 +278,7 @@ def _create_silver_pipeline(
     job_schema_map = {job_id: spec.schema_id for job_id, spec in job_specs.items()}
     market = _resolve_silver_market(pipeline_cfg, workflow_id)
 
-    # 2. 스토리지·변환·매니페스트 서비스 조립 및 도메인 지표·파티션 정책 주입
+    # 2. 스토리지·변환·매니페스트 서비스 조립 및 파티션 정책 주입
     reader_service = ReaderService(
         storage_config=config.global_config.storage,
         s3_settings=s3_settings,
@@ -292,6 +297,11 @@ def _create_silver_pipeline(
         dataset_key=workflow.source_dataset,
         s3_settings=s3_settings,
     )
+    silver_manifest_store = _create_manifest_store(
+        config=config,
+        dataset_key=workflow.target_dataset,
+        s3_settings=s3_settings,
+    )
     partition_cols = config.global_config.storage.datasets[workflow.target_dataset].partition_cols
     return SilverPipeline(
         task_name=workflow_id,
@@ -302,7 +312,7 @@ def _create_silver_pipeline(
         job_specs=job_specs,
         market=market,
         manifest_store=manifest_store,
-        indicators=pipeline_cfg.indicators,
+        silver_manifest_store=silver_manifest_store,
         partition_cols=partition_cols,
     )
 
@@ -314,11 +324,10 @@ def _create_gold_pipeline(
     pipeline_cfg: PipelineConfig,
     s3_settings: S3Settings,
 ) -> AbstractPipeline:
-    """GoldPipeline과 Reader·Preprocessor·Loader·통합 상류 시장 의존 그래프를 조립한다."""
-    # 1. 지연 임포트 및 상류 Silver 워크플로우별 시장 그룹 목록 추출
+    """GoldPipeline과 Reader·Loader·통합 상류 시장·선언적 지표 의존 그래프를 조립한다."""
+    # 1. 지연 임포트 및 상류 Silver 워크플로우별 스케줄 그룹 목록 추출
     from src.loader.loader_service import LoaderService
     from src.pipeline.gold_pipeline import GoldPipeline
-    from src.preprocessor.preprocessor_service import PreprocessorService
     from src.reader.reader_service import ReaderService
 
     upstream_markets = tuple(
@@ -331,12 +340,14 @@ def _create_gold_pipeline(
         storage_config=config.global_config.storage,
         s3_settings=s3_settings,
     )
-    preprocessor_service = PreprocessorService(
-        preprocessing_config=pipeline_cfg.preprocessing,
-    )
     loader_service = LoaderService(
         storage_config=config.global_config.storage,
         target_dataset=workflow.target_dataset,
+        s3_settings=s3_settings,
+    )
+    silver_manifest_store = _create_manifest_store(
+        config=config,
+        dataset_key=workflow.source_dataset,
         s3_settings=s3_settings,
     )
     partition_cols = config.global_config.storage.datasets[workflow.target_dataset].partition_cols
@@ -344,10 +355,10 @@ def _create_gold_pipeline(
         task_name=workflow_id,
         workflow_config=workflow,
         reader_service=reader_service,
-        preprocessor_service=preprocessor_service,
         loader_service=loader_service,
         upstream_markets=upstream_markets,
         indicators=pipeline_cfg.indicators,
+        silver_manifest_store=silver_manifest_store,
         partition_cols=partition_cols,
     )
 
@@ -357,10 +368,10 @@ def _create_manifest_store(
     config: ConfigManager,
     dataset_key: str,
     s3_settings: S3Settings,
-) -> ManifestStoreProtocol:
-    """지정된 논리 데이터셋(Bronze)의 S3 백엔드 정책으로 S3ManifestStore를 생성한다."""
+) -> S3ManifestStore:
+    """지정된 논리 데이터셋(Bronze·Silver)의 S3 백엔드 정책으로 S3ManifestStore를 생성한다."""
     # 1. 논리 데이터셋·S3 백엔드 해석 후 S3ManifestStore 조립
-    from src.pipeline.manifest import S3ManifestStore
+    from src.pipeline.controls.manifest import S3ManifestStore
 
     dataset_cfg, backend_cfg = config.global_config.storage.resolve_s3_dataset(dataset_key)
     return S3ManifestStore(
@@ -632,6 +643,11 @@ def _build_resolved_job_spec(
         if catalog.schedule_group_column is not None
         else (source.schedule_group or "")
     )
+    extra_fields: dict[str, int] = (
+        {"release_lag_days": int(getattr(source, "release_lag_days", 0))}
+        if "release_lag_days" in ResolvedJobSpec.__dataclass_fields__
+        else {}
+    )
     return ResolvedJobSpec(
         job_id=job_id,
         source_id=source_id,
@@ -648,6 +664,8 @@ def _build_resolved_job_spec(
         asset_class=source.asset_class,
         schedule_group=schedule_group,
         lookback_fetch_days=source.lookback_fetch_days,
+        instrument_type=source.instrument_type,
+        **extra_fields,
     )
 
 

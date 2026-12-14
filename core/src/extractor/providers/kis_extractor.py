@@ -158,18 +158,24 @@ def _merge_kis_chunks(raw_data_list: list[Any], job_id: str) -> dict[str, Any]:
                 f"KIS API 비정상 {KIS_SERIES_KEY} 형식 (Chunk {chunk_no}/{total_chunks}): "
                 f"list가 필요합니다. (Type: {type(raw_output2).__name__})"
             )
+        # 휴장일 빈 딕셔너리 플레이스홀더([{}])를 제거해 다중 청크 혼입 차단
+        valid_output2 = (
+            [item for item in raw_output2 if not (isinstance(item, dict) and not item)]
+            if raw_output2
+            else []
+        )
 
         if idx == 0:
             merged_data = dict(raw_data)
-            merged_data[KIS_SERIES_KEY] = list(raw_output2) if raw_output2 else []
+            merged_data[KIS_SERIES_KEY] = valid_output2
             continue
 
         # 후속 청크에 유효한 최신 output1 요약 딕셔너리가 있으면 최신 값으로 갱신하고 output2 누적
         raw_output1 = raw_data.get(KIS_SUMMARY_KEY)
         if isinstance(raw_output1, dict) and raw_output1:
             merged_data[KIS_SUMMARY_KEY] = dict(raw_output1)
-        if raw_output2:
-            merged_data[KIS_SERIES_KEY].extend(raw_output2)
+        if valid_output2:
+            merged_data[KIS_SERIES_KEY].extend(valid_output2)
 
     # 2. 전체 병합 완료 후 output2 공백 + output1 가격 필드 0.0 플레이스홀더(시세 누락) 차단
     merged_output1 = merged_data.get(KIS_SUMMARY_KEY)
