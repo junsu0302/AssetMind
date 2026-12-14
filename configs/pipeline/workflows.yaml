@@ -23,7 +23,7 @@ pipeline:
         schedule_group: "asia"
         enabled_only: true
       concurrency: 10
-      min_success_rate: 0.70
+      min_success_rate: 1.0
 
     bronze_daily_global:
       description: "글로벌 주요 지수·원자재·미국 국채 금리 일일 수집 배치"
@@ -33,7 +33,7 @@ pipeline:
         schedule_group: "global"
         enabled_only: true
       concurrency: 10
-      min_success_rate: 0.70
+      min_success_rate: 1.0
 
     bronze_daily_crypto:
       description: "가상자산(UPBIT) UTC 마감 기준 일봉 일일 수집 배치"
@@ -43,7 +43,7 @@ pipeline:
         schedule_group: "crypto"
         enabled_only: true
       concurrency: 5
-      min_success_rate: 0.80
+      min_success_rate: 1.0
 
     # --------------------------------------------------------------------------
     # [Silver] Bronze Manifest 검증·정형화·Long Format 정규화·도메인 지표 → 월별 Upsert
@@ -83,9 +83,11 @@ pipeline:
       target_dataset: "gold"
       target_subpath: "feature_store"
       lookback_trading_days: 70
-      max_search_days: 120
+      max_search_days: 150
+      domain_search_days:
+        macro: 540
       domains:
         - "macro"
         - "market"
-        - "commodity"
+        # - "commodity" # kis_commodity(KIS S 피드) 2023-01-23 갱신 중단으로 임시 제외 (대체 벤더 이관 시 재포함)
         - "crypto"

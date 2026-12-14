@@ -9,7 +9,7 @@
 pipeline:
   sources:
     kis_commodity:
-      enabled: true
+      enabled: false # KIS FHKST03030100(S) M0101~M0405 피드가 2023-01-23 이후 갱신 중단됨 (대체 벤더 이관 후 재활성화)
       asset_class: "commodity"
       provider: "KIS"
       domain: "overseas-price"
@@ -17,7 +17,7 @@ pipeline:
       description: "KIS 원자재·에너지·농산물 근월물 일봉 (23개)"
       path: "/uapi/overseas-price/v1/quotations/inquire-daily-chartprice"
       tr_id: "FHKST03030100"
-      chunk_size: 100
+      chunk_size: 80 # FHKST03030100 구간 조회 안전화
       base_date: "20000101"
       lookback_fetch_days: 5
       catalog:
