@@ -515,7 +515,10 @@ def test_gold_feature_store_domains_multi_upstream_crypto_asset_and_indicator_in
     assert gold_wf.domains == ["macro", "market", "commodity", "crypto", "equity"]
     assert default_gold.target_subpath == "feature_store"
     assert default_gold.domains == ["macro", "market", "commodity", "crypto"]
-    assert (default_gold.lookback_trading_days, default_gold.max_search_days) == (70, 120)
+    assert (default_gold.lookback_trading_days, default_gold.max_search_days) == (70, 150)
+    assert default_gold.domain_search_days == {}
+    assert default_gold.resolve_search_days("macro") == 150
+    assert cfg.workflows["bronze_asia"].min_success_rate == pytest.approx(1.0)
     assert cfg.sources["upbit_daily"].asset_class == "crypto"
     assert cfg.sources["upbit_daily"].lookback_fetch_days == 3
     assert exc_persist_masks.value.errors()[0]["type"] == "extra_forbidden"
@@ -995,3 +998,40 @@ def test_source_endpoint_upbit_and_non_string_cycle_guard() -> None:
     assert valid_upbit.provider == "UPBIT"
     assert valid_upbit.schedule_group == "crypto"
     assert exc_bad_cycle.value.error_count() >= 1
+
+
+def test_source_release_lag_days_and_gold_domain_search_days_contract() -> None:
+    # 준비 (Arrange) — SourceEndpointConfig.release_lag_days · Gold domain_search_days 경계(1 vs 0)
+    default_source = _make_source_payload()
+    lagged_source = _make_source_payload(frequency="M", release_lag_days=15)
+    negative_lag_source = _make_source_payload(release_lag_days=-1)
+    gold_base: dict[str, Any] = {
+        "description": "gold feature store",
+        "layer": "gold",
+        "upstream": ["silver_asia"],
+        "source_dataset": "silver",
+        "target_dataset": "gold",
+    }
+
+    # 실행 (Act)
+    ep_default = SourceEndpointConfig.model_validate(default_source)
+    ep_lagged = SourceEndpointConfig.model_validate(lagged_source)
+    gold_override = GoldWorkflowConfig.model_validate(
+        {**gold_base, "domain_search_days": {"macro": 540, "market": 1}}
+    )
+    with pytest.raises(ValidationError) as exc_neg_lag:
+        SourceEndpointConfig.model_validate(negative_lag_source)
+    with pytest.raises(ValidationError) as exc_bad_domain:
+        GoldWorkflowConfig.model_validate({**gold_base, "domain_search_days": {"derivatives": 200}})
+    with pytest.raises(ValidationError, match="1 이상") as exc_zero_days:
+        GoldWorkflowConfig.model_validate({**gold_base, "domain_search_days": {"macro": 0}})
+
+    # 검증 (Assert)
+    assert ep_default.release_lag_days == 0
+    assert ep_lagged.release_lag_days == 15
+    assert gold_override.resolve_search_days("macro") == 540
+    assert gold_override.resolve_search_days("market") == 1
+    assert gold_override.resolve_search_days("crypto") == 150
+    assert exc_neg_lag.value.error_count() >= 1
+    assert exc_bad_domain.value.error_count() >= 1
+    assert exc_zero_days.value.error_count() >= 1

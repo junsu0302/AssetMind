@@ -21,6 +21,7 @@ from src.config.schemas.pipeline import (
 from src.config.secrets import KISSettings, S3Settings
 from src.exceptions import ConfigErrorCode, ConfigurationError
 from src.pipeline.bronze_pipeline import BronzePipeline
+from src.pipeline.controls.manifest import S3ManifestStore
 from src.pipeline.gold_pipeline import GoldPipeline
 from src.pipeline.pipeline_factory import create_pipeline, resolve_workflow_jobs
 from src.pipeline.silver_pipeline import SilverPipeline
@@ -59,6 +60,8 @@ def _make_equity_pipeline_cfg(
     catalog_overrides: dict[str, Any] | None = None,
     asset_class: str = "equity",
     instrument_type: str | None = None,
+    release_lag_days: int = 0,
+    schedule_group: str | None = "global",
 ) -> PipelineConfig:
     """단위 테스트용 합성 PipelineConfig(KIS 해외주식 카탈로그 + 거래소 조인)를 생성한다."""
     catalog_kwargs: dict[str, Any] = {
@@ -86,7 +89,8 @@ def _make_equity_pipeline_cfg(
                 chunk_size=100,
                 base_date="20200101",
                 lookback_fetch_days=5,
-                schedule_group="global",
+                release_lag_days=release_lag_days,
+                schedule_group=schedule_group,  # type: ignore[arg-type]
                 catalog=SourceCatalogConfig(**catalog_kwargs),
                 params={"GUBN": "0"},
             )
@@ -156,12 +160,20 @@ def _make_equity_pipeline_cfg(
 def test_resolve_workflow_jobs_expands_join_preserves_metadata_and_inherits_layers(
     tmp_path: Path,
 ) -> None:
-    # 준비 (Arrange) — DELISTED 행 미등록 거래소 무시, 조인 필터, Silver 상속, Gold 공백 반환
+    # 준비 (Arrange) — DELISTED 행 미등록 거래소 무시, 절대 경로·조인 schedule_group 2차 필터, Silver 상속, Gold 공백 반환
     meta_dir = tmp_path / "data" / "metadata"
     meta_dir.mkdir(parents=True)
-    (meta_dir / "exchanges.csv").write_text("exchange,kis_excd\nNASDAQ,NAS\nNYSE,NYS\n", encoding="utf-8")
-    (meta_dir / "equities.csv").write_text(
+    (meta_dir / "exchanges.csv").write_text(
+        "exchange,kis_excd,ex_group\nNASDAQ,NAS,global\nNYSE,NYS,asia\n",
+        encoding="utf-8",
+    )
+    equities_path = meta_dir / "equities.csv"
+    equities_path.write_text(
         "ticker,exchange,status\nAAPL,NASDAQ,ACTIVE\nOLDCO,DEAD_EX,DELISTED\nMSFT,NYSE,ACTIVE\n",
+        encoding="utf-8",
+    )
+    (meta_dir / "symbols_no_ticker.csv").write_text(
+        "symbol,exchange,status\nNVDA,NASDAQ,ACTIVE\n",
         encoding="utf-8",
     )
     cfg = _make_equity_pipeline_cfg(filter_spec={"status": "ACTIVE"})
@@ -175,20 +187,66 @@ def test_resolve_workflow_jobs_expands_join_preserves_metadata_and_inherits_laye
         "bronze_sp500",
         project_root=tmp_path,
     )
+    lagged_jobs = resolve_workflow_jobs(
+        _make_equity_pipeline_cfg(asset_class="macro", release_lag_days=15),
+        "bronze_sp500",
+        project_root=tmp_path,
+    )
+    abs_path_jobs = resolve_workflow_jobs(
+        _make_equity_pipeline_cfg(catalog_overrides={"file": str(equities_path.resolve())}),
+        "bronze_sp500",
+        project_root=tmp_path,
+    )
+    joined_group_jobs = resolve_workflow_jobs(
+        _make_equity_pipeline_cfg(
+            schedule_group=None,
+            catalog_overrides={"schedule_group_column": "ex_group"},
+        ),
+        "bronze_sp500",
+        project_root=tmp_path,
+    )
+    param_fallback_jobs = resolve_workflow_jobs(
+        _make_equity_pipeline_cfg(
+            catalog_overrides={
+                "file": "data/metadata/symbols_no_ticker.csv",
+                "param_columns": {"SYMB": "symbol", "EXCD": "kis_excd"},
+            }
+        ),
+        "bronze_sp500",
+        project_root=tmp_path,
+    )
 
     # 검증 (Assert)
     assert set(active_jobs) == {"kis_sp500_daily_aapl", "kis_sp500_daily_msft"}
     aapl = active_jobs["kis_sp500_daily_aapl"]
     assert aapl.params == {"GUBN": "0", "SYMB": "AAPL", "EXCD": "NAS"}
-    assert (aapl.asset_class, aapl.schedule_group, aapl.lookback_fetch_days, aapl.instrument_type) == (
+    assert (
+        aapl.asset_class,
+        aapl.schedule_group,
+        aapl.lookback_fetch_days,
+        aapl.instrument_type,
+        aapl.release_lag_days,
+    ) == (
         "equity",
         "global",
         5,
         None,
+        0,
     )
     assert set(silver_jobs) == set(active_jobs)
     assert gold_jobs == {}
     assert list(nasdaq_jobs) == ["kis_sp500_daily_aapl"]
+    assert lagged_jobs["kis_sp500_daily_aapl"].release_lag_days == 15
+    assert set(abs_path_jobs) == set(active_jobs)
+    assert list(joined_group_jobs) == ["kis_sp500_daily_aapl"]
+    assert joined_group_jobs["kis_sp500_daily_aapl"].schedule_group == "global"
+    assert list(param_fallback_jobs) == ["kis_sp500_daily_nvda"]
+    assert param_fallback_jobs["kis_sp500_daily_nvda"].canonical_key == "NVDA"
+    assert param_fallback_jobs["kis_sp500_daily_nvda"].params == {
+        "GUBN": "0",
+        "SYMB": "NVDA",
+        "EXCD": "NAS",
+    }
 
 
 def test_resolve_workflow_jobs_propagates_instrument_type_and_enforces_cross_source_guards(
@@ -330,17 +388,21 @@ def test_resolve_workflow_jobs_propagates_instrument_type_and_enforces_cross_sou
 def test_resolve_workflow_jobs_supports_disabled_sources_row_enabled_filter_and_data_root(
     tmp_path: Path,
 ) -> None:
-    # 준비 (Arrange) — 커스텀 data_root, 행별 enabled_column(true/false 혼재), 비활성 소스 포함/제외, 미등록 거래소·빈 셀 차단
+    # 준비 (Arrange) — 절대/상대 data_root, 행별·조인 거래소 enabled_column(true/false), 비활성 소스 포함/제외, 미등록 거래소·빈 셀 차단
     custom_data_root = tmp_path / "custom_data"
     meta_dir = custom_data_root / "metadata"
     meta_dir.mkdir(parents=True)
     exchanges_csv = meta_dir / "exchanges.csv"
     equities_csv = meta_dir / "equities.csv"
-    exchanges_csv.write_text("exchange,kis_excd\nNASDAQ,NAS\n", encoding="utf-8")
+    exchanges_csv.write_text(
+        "exchange,kis_excd,ex_active\nNASDAQ,NAS,true\nNYSE,NYS,false\n",
+        encoding="utf-8",
+    )
     equities_csv.write_text(
         "ticker,exchange,status,is_active\n"
         "AAPL,NASDAQ,ACTIVE,true\n"
-        "MSFT,NASDAQ,ACTIVE,false\n",
+        "MSFT,NASDAQ,ACTIVE,false\n"
+        "IBM,NYSE,ACTIVE,true\n",
         encoding="utf-8",
     )
 
@@ -348,6 +410,11 @@ def test_resolve_workflow_jobs_supports_disabled_sources_row_enabled_filter_and_
         source_enabled=True,
         enabled_only=True,
         catalog_overrides={"enabled_column": "is_active"},
+    )
+    joined_enabled_only = _make_equity_pipeline_cfg(
+        source_enabled=True,
+        enabled_only=True,
+        catalog_overrides={"enabled_column": "ex_active"},
     )
     include_disabled = _make_equity_pipeline_cfg(
         source_enabled=False,
@@ -360,9 +427,15 @@ def test_resolve_workflow_jobs_supports_disabled_sources_row_enabled_filter_and_
         catalog_overrides={"enabled_column": "is_active"},
     )
 
-    # 실행 (Act) — 행별 enabled_column 필터링, 비활성 포함/제외, 미등록 거래소·빈 매핑 셀 Fail-Fast
+    # 실행 (Act) — 행별·조인 거래소 enabled_column 2차 필터링, 상대 data_root 해석, 비활성 포함/제외, 미등록 거래소·빈 매핑 셀 Fail-Fast
     active_only_jobs = resolve_workflow_jobs(
         row_enabled_only, "bronze_sp500", project_root=tmp_path, data_root=custom_data_root
+    )
+    relative_data_root_jobs = resolve_workflow_jobs(
+        row_enabled_only, "bronze_sp500", project_root=tmp_path, data_root=Path("custom_data")
+    )
+    joined_enabled_jobs = resolve_workflow_jobs(
+        joined_enabled_only, "bronze_sp500", project_root=tmp_path, data_root=custom_data_root
     )
     all_jobs = resolve_workflow_jobs(
         include_disabled, "bronze_sp500", project_root=tmp_path, data_root=custom_data_root
@@ -377,13 +450,16 @@ def test_resolve_workflow_jobs_supports_disabled_sources_row_enabled_filter_and_
         resolve_workflow_jobs(include_disabled, "bronze_sp500", project_root=tmp_path, data_root=custom_data_root)
 
     equities_csv.write_text("ticker,exchange,status,is_active\nAAPL,NASDAQ,ACTIVE,true\n", encoding="utf-8")
-    exchanges_csv.write_text("exchange,kis_excd\nNASDAQ,\n", encoding="utf-8")
+    exchanges_csv.write_text("exchange,kis_excd,ex_active\nNASDAQ,,true\n", encoding="utf-8")
     with pytest.raises(ConfigurationError) as exc_blank:
         resolve_workflow_jobs(include_disabled, "bronze_sp500", project_root=tmp_path, data_root=custom_data_root)
 
-    # 검증 (Assert) — 행별 is_active=true(AAPL)만 생존·false(MSFT) 제외, 비활성 포함 시 2건 생존
-    assert list(active_only_jobs) == ["kis_sp500_daily_aapl"]
-    assert set(all_jobs) == {"kis_sp500_daily_aapl", "kis_sp500_daily_msft"}
+    # 검증 (Assert) — 행별 is_active=true(AAPL·IBM) 생존·상대 data_root 일치, 조인 ex_active=true(NASDAQ)만 생존·NYSE(IBM) 제외
+    assert set(active_only_jobs) == {"kis_sp500_daily_aapl", "kis_sp500_daily_ibm"}
+    assert set(relative_data_root_jobs) == set(active_only_jobs)
+    assert set(joined_enabled_jobs) == {"kis_sp500_daily_aapl", "kis_sp500_daily_msft"}
+    assert "kis_sp500_daily_ibm" not in joined_enabled_jobs
+    assert set(all_jobs) == {"kis_sp500_daily_aapl", "kis_sp500_daily_msft", "kis_sp500_daily_ibm"}
     assert exc_excluded.value.error_code == ConfigErrorCode.SCHEMA_VALIDATION
     assert exc_bad_ex.value.error_code == ConfigErrorCode.SCHEMA_VALIDATION
     assert exc_blank.value.error_code == ConfigErrorCode.SCHEMA_VALIDATION
@@ -473,10 +549,15 @@ def test_resolve_workflow_jobs_rejects_missing_or_malformed_csv(tmp_path: Path) 
             resolve_workflow_jobs(cfg, "bronze_sp500", project_root=tmp_path)
         malformed_codes.append(exc_bad.value.error_code)
 
+    equities_csv.write_bytes(b"\xff\xfe\x00invalid_utf8")
+    with pytest.raises(ConfigurationError) as exc_bad_encoding:
+        resolve_workflow_jobs(cfg, "bronze_sp500", project_root=tmp_path)
+
     # 검증 (Assert)
     assert exc_unknown_wf.value.error_code == ConfigErrorCode.SCHEMA_VALIDATION
     assert exc_missing.value.error_code == ConfigErrorCode.FILE_NOT_FOUND
     assert malformed_codes == [ConfigErrorCode.SCHEMA_VALIDATION] * len(malformed_samples)
+    assert exc_bad_encoding.value.error_code == ConfigErrorCode.YAML_LOAD_ERROR
 
 
 def test_resolve_workflow_jobs_rejects_duplicate_job_id_and_master_fk_violation(tmp_path: Path) -> None:
@@ -579,27 +660,57 @@ def test_create_pipeline_wires_all_three_layers_and_rejects_missing_domain_or_un
     s3_settings = S3Settings(AWS_ACCESS_KEY_ID="ak", AWS_SECRET_ACCESS_KEY="sk")
     kis_settings = {"KIS": KISSettings(KIS_APP_KEY="k", KIS_APP_SECRET="s", KIS_BASE_URL="https://kis.example.com")}
 
-    # 실행 (Act) — 3계층 정상 조립 및 도메인/워크플로우 누락 차단
+    # 실행 (Act) — 3계층 정상 조립 · 사전 전개 resolved_jobs 재사용(CSV 삭제 후 재파싱 생략) · 도메인/워크플로우 누락 차단
     bronze = create_pipeline("bronze_sp500", cfg, s3_settings, kis_settings)
     silver = create_pipeline("silver_sp500", cfg, s3_settings)
     gold = create_pipeline("gold_sp500", cfg, s3_settings)
+
+    pre_resolved = dict(bronze._job_specs) if isinstance(bronze, BronzePipeline) else {}
+    (meta_dir / "equities.csv").unlink()
+    bronze_pre = create_pipeline(
+        "bronze_sp500",
+        cfg,
+        s3_settings,
+        kis_settings,
+        resolved_jobs=pre_resolved,
+        extract_mode="LEGACY",
+    )
+    silver_pre = create_pipeline(
+        "silver_sp500",
+        cfg,
+        s3_settings,
+        resolved_jobs=pre_resolved,
+    )
 
     with pytest.raises(ConfigurationError) as exc_no_domain:
         create_pipeline("bronze_sp500", empty_domain_cfg, s3_settings)
     with pytest.raises(ConfigurationError) as exc_unknown_wf:
         create_pipeline("unknown_wf", cfg, s3_settings)
 
-    # 검증 (Assert) — Silver 순수 원장(indicators 미보유) · Gold Feature Store(Preprocessor 미주입 · 다중 시장·도메인·지표 배선)
-    assert isinstance(bronze, BronzePipeline) and bronze._manifest_store is not None
+    # 검증 (Assert) — Silver Bronze+Silver ManifestStore 배선 · Gold Silver ManifestStore 배선 · resolved_jobs 재사용·모드 바인딩
+    assert isinstance(bronze, BronzePipeline) and isinstance(bronze._manifest_store, S3ManifestStore)
+    assert (bronze._manifest_store._bucket_name, bronze._manifest_store._prefix) == ("b", "bronze")
     assert bronze._job_specs["kis_sp500_daily_aapl"].instrument_type == "index"
+
+    assert isinstance(bronze_pre, BronzePipeline)
+    assert bronze_pre._extract_mode == "LEGACY"
+    assert bronze_pre._job_specs == pre_resolved
 
     assert isinstance(silver, SilverPipeline) and silver._market == "global"
     assert not hasattr(silver, "_indicators")
-    assert silver._manifest_store is not None
+    assert isinstance(silver._manifest_store, S3ManifestStore)
+    assert (silver._manifest_store._bucket_name, silver._manifest_store._prefix) == ("b", "bronze")
+    assert isinstance(silver._silver_manifest_store, S3ManifestStore)
+    assert (silver._silver_manifest_store._bucket_name, silver._silver_manifest_store._prefix) == ("s", "silver")
     assert silver._partition_cols == ("year", "month")
+
+    assert isinstance(silver_pre, SilverPipeline)
+    assert silver_pre._job_specs == pre_resolved
 
     assert isinstance(gold, GoldPipeline)
     assert not hasattr(gold, "_preprocessor_service")
+    assert isinstance(gold._silver_manifest_store, S3ManifestStore)
+    assert (gold._silver_manifest_store._bucket_name, gold._silver_manifest_store._prefix) == ("s", "silver")
     assert gold._upstream_markets == ("global", "asia")
     assert gold._market_filenames == ("global.parquet", "asia.parquet")
     assert gold._workflow_config.domains == ["macro", "market", "commodity", "crypto", "equity"]

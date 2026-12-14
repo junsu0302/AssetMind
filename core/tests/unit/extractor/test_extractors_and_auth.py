@@ -207,14 +207,22 @@ def test_upbit_extract_supports_today_range_legacy_lookback_and_validation() -> 
 # 2. KIS · FRED · ECOS 공개 extract() 계약 및 에러 분기
 # ==============================================================================
 def test_kis_extract_blocks_zero_quote_allows_holiday_merges_chunks_and_adjusts_index_code() -> None:
-    # 준비 (Arrange) — 국내 업종지수("U") vs 개별주식("J"), 다중 청크 병합, tr_id 누락 가드
+    # 준비 (Arrange) — 국내 업종지수("U") vs 개별주식("J") vs 해외 도메인("overseas-price"), 다중 청크, tr_id 누락
     kis_settings = KISSettings(
         KIS_APP_KEY="kis-ak",
         KIS_APP_SECRET="kis-as",
         KIS_BASE_URL="https://kis.example.com",
     )
 
-    def _make_kis_spec(job_id: str, mrkt: str, iscd: str, *, tr_id: str | None = "FHKUP03500100", chunk_size: int = 100) -> ResolvedJobSpec:
+    def _make_kis_spec(
+        job_id: str,
+        mrkt: str,
+        iscd: str,
+        *,
+        tr_id: str | None = "FHKUP03500100",
+        domain: str = "domestic-stock",
+        chunk_size: int = 100,
+    ) -> ResolvedJobSpec:
         return ResolvedJobSpec(
             job_id=job_id,
             source_id="kis_src",
@@ -222,7 +230,7 @@ def test_kis_extract_blocks_zero_quote_allows_holiday_merges_chunks_and_adjusts_
             schema_id="kis_domestic_index",
             path="/uapi/domestic-stock/v1/quotations/inquire-daily-indexchartprice",
             tr_id=tr_id,
-            domain="domestic-stock",
+            domain=domain,
             chunk_size=chunk_size,
             base_date="20200101",
             params={"FID_COND_MRKT_DIV_CODE": mrkt, "FID_INPUT_ISCD": iscd},
@@ -231,6 +239,7 @@ def test_kis_extract_blocks_zero_quote_allows_holiday_merges_chunks_and_adjusts_
     index_spec = _make_kis_spec("kis_kospi_daily", "U", "00001")
     kosdaq_spec = _make_kis_spec("kis_kosdaq_daily", "U", "11001")
     equity_spec = _make_kis_spec("kis_samsung_daily", "J", "00593")
+    overseas_spec = _make_kis_spec("kis_overseas_daily", "U", "00001", domain="overseas-price")
     multi_spec = _make_kis_spec("kis_kospi_daily", "U", "00001", chunk_size=5)
 
     zero_quote_http = _RecordingHttpClient(
@@ -245,6 +254,9 @@ def test_kis_extract_blocks_zero_quote_allows_holiday_merges_chunks_and_adjusts_
     )
     equity_http = _RecordingHttpClient(
         get_response={"rt_cd": "0", "output1": {"stck_prpr": "75000"}, "output2": []}
+    )
+    overseas_http = _RecordingHttpClient(
+        get_response={"rt_cd": "0", "output1": {"ovrs_nmix_prpr": "5200.0"}, "output2": []}
     )
     multi_http = _RecordingHttpClient(
         get_sequence=[
@@ -267,6 +279,11 @@ def test_kis_extract_blocks_zero_quote_allows_holiday_merges_chunks_and_adjusts_
             RequestDTO(job_id="kis_samsung_daily", params={"EXECUTION_DATE": "20260515"})
         )
     )
+    overseas_dto = asyncio.run(
+        KISExtractor(overseas_http, _StubAuthStrategy(), kis_settings, overseas_spec).extract(
+            RequestDTO(job_id="kis_overseas_daily", params={"EXECUTION_DATE": "20260515"})
+        )
+    )
     multi_dto = asyncio.run(
         KISExtractor(multi_http, _StubAuthStrategy(), kis_settings, multi_spec).extract(
             RequestDTO(
@@ -275,24 +292,144 @@ def test_kis_extract_blocks_zero_quote_allows_holiday_merges_chunks_and_adjusts_
             )
         )
     )
+    with pytest.raises(ExtractorError) as exc_zero:
+        asyncio.run(KISExtractor(zero_quote_http, _StubAuthStrategy(), kis_settings, index_spec).extract(req_idx))
+    with pytest.raises(ExtractorError) as exc_api:
+        asyncio.run(KISExtractor(api_err_http, _StubAuthStrategy(), kis_settings, index_spec).extract(req_idx))
+    with pytest.raises(ExtractorError) as exc_tr:
+        asyncio.run(
+            KISExtractor(
+                holiday_http, _StubAuthStrategy(), kis_settings, _make_kis_spec("kis_kospi_daily", "U", "00001", tr_id="   ")
+            ).extract(req_idx)
+        )
 
-    # 검증 (Assert)
+    # 검증 (Assert) — URL·필수 인증 헤더·도메인별 코드 보정 가드·다중 청크 병합·예외 차단
     assert holiday_dto.meta["status"] == "success" and holiday_dto.data["output2"] == []
+    assert holiday_http.get_calls[0]["url"] == (
+        "https://kis.example.com/uapi/domestic-stock/v1/quotations/inquire-daily-indexchartprice"
+    )
+    assert holiday_http.get_calls[0]["headers"] == {
+        "content-type": "application/json",
+        "authorization": "Bearer stub-token",
+        "appkey": "kis-ak",
+        "appsecret": "kis-as",
+        "tr_id": "FHKUP03500100",
+        "custtype": "P",
+    }
     assert holiday_http.get_calls[0]["params"]["FID_INPUT_ISCD"] == "0001"
     assert kosdaq_dto.meta["status"] == "success"
     assert kosdaq_http.get_calls[0]["params"]["FID_INPUT_ISCD"] == "1001"
     assert equity_dto.meta["status"] == "success"
     assert equity_http.get_calls[0]["params"]["FID_INPUT_ISCD"] == "00593"
+    assert overseas_dto.meta["status"] == "success"
+    assert overseas_http.get_calls[0]["params"]["FID_INPUT_ISCD"] == "00001"
     assert multi_dto.data["output1"]["bstp_nmix_prpr"] == "2600.0"
     assert len(multi_dto.data["output2"]) == 2
+    assert "시세 데이터가 누락" in str(exc_zero.value)
+    assert "invalid tr" in str(exc_api.value)
+    assert "tr_id" in str(exc_tr.value)
+
+
+def test_kis_extract_strips_empty_dict_output2_placeholders_and_guards_zero_quote_and_malformed_chunks() -> None:
+    # 준비 (Arrange) — 빈 {} 플레이스홀더 청크 병합, 0.0 시세 방어, 비정상 응답 형식 및 4자리 코드 보존
+    kis_settings = KISSettings(
+        KIS_APP_KEY="kis-ak",
+        KIS_APP_SECRET="kis-as",
+        KIS_BASE_URL="https://kis.example.com",
+    )
+    multi_spec = ResolvedJobSpec(
+        job_id="kis_kospi_daily",
+        source_id="kis_src",
+        provider="KIS",
+        schema_id="kis_domestic_index",
+        path="/uapi/domestic-stock/v1/quotations/inquire-daily-indexchartprice",
+        tr_id="FHKUP03500100",
+        domain="domestic-stock",
+        chunk_size=5,
+        base_date="20200101",
+        params={"FID_COND_MRKT_DIV_CODE": "U", "FID_INPUT_ISCD": "0001"},
+    )
+    single_spec = ResolvedJobSpec(
+        job_id="kis_kospi_daily",
+        source_id="kis_src",
+        provider="KIS",
+        schema_id="kis_domestic_index",
+        path="/uapi/domestic-stock/v1/quotations/inquire-daily-indexchartprice",
+        tr_id="FHKUP03500100",
+        domain="domestic-stock",
+        chunk_size=100,
+        base_date="20200101",
+        params={"FID_COND_MRKT_DIV_CODE": "U", "FID_INPUT_ISCD": "0001"},
+    )
+    # 다중 청크: 1청크 output1에 0.0 가격 포함 + output2 유효행 공존(오탐 차단), 2청크 output1={}·output2=[{}]
+    multi_placeholder_http = _RecordingHttpClient(
+        get_sequence=[
+            {
+                "rt_cd": "0",
+                "output1": {"bstp_nmix_prpr": "2550.0", "stck_clpr": "0.00"},
+                "output2": [{}, {"stck_bsop_date": "20260501", "bstp_nmix_prpr": "2550.0"}],
+            },
+            {
+                "rt_cd": "0",
+                "output1": {},
+                "output2": [{}],
+            },
+        ]
+    )
+    # 단일 휴장 청크 output2=[{}] + None/bool/공백/비숫자/비문자열 필드는 0.0 오탐 금지
+    holiday_placeholder_http = _RecordingHttpClient(
+        get_response={
+            "rt_cd": "0",
+            "output1": {
+                "bstp_nmix_prpr": "2650.50",
+                "stck_clpr": None,
+                "last": False,
+                "clos": "   ",
+                "ovrs_nmix_prpr": "N/A",
+                "last_price": ["unexpected"],
+            },
+            "output2": [{}],
+        }
+    )
+    # output2=[{}] 제거 후 output1 수치 0.0 플레이스홀더 차단
+    placeholder_zero_quote_http = _RecordingHttpClient(
+        get_response={"rt_cd": "0", "output1": {"last": 0}, "output2": [{}]}
+    )
+    non_dict_chunk_http = _RecordingHttpClient(get_response=["not-a-dict"])
+    non_list_output2_http = _RecordingHttpClient(get_response={"rt_cd": "0", "output2": "bad"})
+
+    req_single = RequestDTO(job_id="kis_kospi_daily", params={"EXECUTION_DATE": "20260515"})
+
+    # 실행 (Act)
+    merged_dto = asyncio.run(
+        KISExtractor(multi_placeholder_http, _StubAuthStrategy(), kis_settings, multi_spec).extract(
+            RequestDTO(
+                job_id="kis_kospi_daily",
+                params={"EXTRACT_MODE": "RANGE", "START_DATE": "20260501", "END_DATE": "20260508"},
+            )
+        )
+    )
+    holiday_dto = asyncio.run(
+        KISExtractor(holiday_placeholder_http, _StubAuthStrategy(), kis_settings, single_spec).extract(req_single)
+    )
+
+    # 검증 (Assert)
+    assert multi_placeholder_http.get_calls[0]["params"]["FID_INPUT_ISCD"] == "0001"
+    assert merged_dto.data["output1"] == {"bstp_nmix_prpr": "2550.0", "stck_clpr": "0.00"}
+    assert merged_dto.data["output2"] == [{"stck_bsop_date": "20260501", "bstp_nmix_prpr": "2550.0"}]
+    assert holiday_dto.meta["status"] == "success" and holiday_dto.data["output2"] == []
 
     with pytest.raises(ExtractorError, match="시세 데이터가 누락"):
-        asyncio.run(KISExtractor(zero_quote_http, _StubAuthStrategy(), kis_settings, index_spec).extract(req_idx))
-    with pytest.raises(ExtractorError):
-        asyncio.run(KISExtractor(api_err_http, _StubAuthStrategy(), kis_settings, index_spec).extract(req_idx))
-    with pytest.raises(ExtractorError, match="tr_id"):
         asyncio.run(
-            KISExtractor(holiday_http, _StubAuthStrategy(), kis_settings, _make_kis_spec("kis_kospi_daily", "U", "00001", tr_id="   ")).extract(req_idx)
+            KISExtractor(placeholder_zero_quote_http, _StubAuthStrategy(), kis_settings, single_spec).extract(req_single)
+        )
+    with pytest.raises(ExtractorError, match="비정상 응답 형식"):
+        asyncio.run(
+            KISExtractor(non_dict_chunk_http, _StubAuthStrategy(), kis_settings, single_spec).extract(req_single)
+        )
+    with pytest.raises(ExtractorError, match="비정상 output2 형식"):
+        asyncio.run(
+            KISExtractor(non_list_output2_http, _StubAuthStrategy(), kis_settings, single_spec).extract(req_single)
         )
 
 
@@ -357,12 +494,18 @@ def test_ecos_extractor_formats_all_cycles_skips_info200_and_raises_on_error_pay
             params={"series_id": "722Y001/0101000", "cycle": cycle, "start_date": "$START_DATE", "end_date": "$END_DATE"},
         )
 
-    cycle_urls: dict[str, str] = {}
-    for cycle in ("M", "Q", "S", "A"):
-        client = _RecordingHttpClient(
+    cycle_clients = {
+        cycle: _RecordingHttpClient(
             get_response={"StatisticSearch": {"list_total_count": 1, "row": [{"TIME": "202605", "DATA_VALUE": "3.0"}]}}
         )
-        # 실행 (Act)
+        for cycle in ("M", "Q", "S", "A")
+    }
+    info200_http = _RecordingHttpClient(get_response={"RESULT": {"CODE": "INFO-200", "MESSAGE": "해당하는 데이터가 없습니다."}})
+    err_http = _RecordingHttpClient(get_response={"RESULT": {"CODE": "ERROR-300", "MESSAGE": "invalid key"}})
+
+    # 실행 (Act)
+    cycle_urls: dict[str, str] = {}
+    for cycle, client in cycle_clients.items():
         asyncio.run(
             ECOSExtractor(client, ecos_settings, _make_ecos_spec(cycle)).extract(
                 RequestDTO(job_id=f"ecos_test_{cycle.lower()}", params={"EXECUTION_DATE": "20260515"})
@@ -370,13 +513,17 @@ def test_ecos_extractor_formats_all_cycles_skips_info200_and_raises_on_error_pay
         )
         cycle_urls[cycle] = client.get_calls[0]["url"]
 
-    info200_http = _RecordingHttpClient(get_response={"RESULT": {"CODE": "INFO-200", "MESSAGE": "해당하는 데이터가 없습니다."}})
-    err_http = _RecordingHttpClient(get_response={"RESULT": {"CODE": "ERROR-300", "MESSAGE": "invalid key"}})
     empty_dto = asyncio.run(
         ECOSExtractor(info200_http, ecos_settings, _make_ecos_spec("D")).extract(
             RequestDTO(job_id="ecos_test_d", params={"EXECUTION_DATE": "20260515"})
         )
     )
+    with pytest.raises(ExtractorError) as exc_err:
+        asyncio.run(
+            ECOSExtractor(err_http, ecos_settings, _make_ecos_spec("D")).extract(
+                RequestDTO(job_id="ecos_test_d", params={"EXECUTION_DATE": "20260515"})
+            )
+        )
 
     # 검증 (Assert)
     assert "/722Y001/M/202605/202605/0101000" in cycle_urls["M"]
@@ -384,12 +531,7 @@ def test_ecos_extractor_formats_all_cycles_skips_info200_and_raises_on_error_pay
     assert "/722Y001/S/2026S1/2026S1/0101000" in cycle_urls["S"]
     assert "/722Y001/A/2026/2026/0101000" in cycle_urls["A"]
     assert empty_dto.data["StatisticSearch"]["row"] == []
-    with pytest.raises(ExtractorError, match="ERROR-300"):
-        asyncio.run(
-            ECOSExtractor(err_http, ecos_settings, _make_ecos_spec("D")).extract(
-                RequestDTO(job_id="ecos_test_d", params={"EXECUTION_DATE": "20260515"})
-            )
-        )
+    assert "ERROR-300" in str(exc_err.value)
 
 
 # ==============================================================================

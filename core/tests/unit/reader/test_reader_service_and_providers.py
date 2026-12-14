@@ -3,8 +3,10 @@
 import datetime
 import io
 import json
+import logging
 from collections.abc import Iterator
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import pyarrow as pa
@@ -14,6 +16,7 @@ import zstandard as zstd
 from botocore.exceptions import ClientError
 
 from src.common.dtos import ExtractedDTO
+from src.common.log import LogManager
 from src.config.schemas.global_config import (
     DatasetStorageConfig,
     S3BackendConfig,
@@ -21,6 +24,7 @@ from src.config.schemas.global_config import (
 )
 from src.config.secrets import S3Settings
 from src.exceptions import (
+    ConfigErrorCode,
     ConfigurationError,
     DataReadStreamError,
     ReaderInitializationError,
@@ -31,6 +35,17 @@ from src.reader.providers.abstract_reader import AbstractReader
 from src.reader.providers.s3_parquet_reader import S3ParquetStreamingReader
 from src.reader.providers.s3_zstd_reader import S3ZstdStreamingReader
 from src.reader.reader_service import ReaderService
+
+
+class _ListLogHandler(logging.Handler):
+    """ReaderService 공개 로그 요약 출력을 임시 포획하는 경량 핸들러."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
 
 
 def _dummy_s3_settings() -> S3Settings:
@@ -48,6 +63,7 @@ class _InMemoryS3ReadClient:
         self._objects = objects
         self._error_keys = error_keys or {}
         self.requested_prefixes: list[str] = []
+        self.requested_keys: list[str] = []
 
     def get_paginator(self, op_name: str) -> Any:
         store = self._objects
@@ -62,6 +78,7 @@ class _InMemoryS3ReadClient:
         return _Paginator()
 
     def get_object(self, *, Bucket: str, Key: str) -> dict[str, Any]:
+        self.requested_keys.append(Key)
         if Key in self._error_keys:
             raise ClientError({"Error": {"Code": self._error_keys[Key], "Message": "err"}}, "GetObject")
         if Key not in self._objects:
@@ -170,12 +187,12 @@ def test_s3_zstd_reader_blocks_prefix_collision_and_fails_fast_on_corrupt_jsonl(
 def test_s3_parquet_reader_read_date_range_prunes_months_promotes_schema_and_blocks_lookahead(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # 준비 (Arrange) — 연도 경계 2개월(2025-12 float32, 2026-01 float64) + 미래 행(2026-01-20) 포함
+    # 준비 (Arrange) — 범위 밖 월(2025-11, 2026-02) + 연도 경계 2개월(NaT 정상 행·미래 행 포함)
     dec_bytes = _to_parquet_bytes(
         pd.DataFrame(
             {
-                "trade_date": pd.to_datetime(["2025-12-20", "2025-12-31"]),
-                "close": pd.Series([100.0, 102.0], dtype="float32"),
+                "trade_date": pd.to_datetime(["2025-12-20", "2025-12-31", pd.NaT]),
+                "close": pd.Series([100.0, 102.0, 500.0], dtype="float32"),
             }
         )
     )
@@ -195,8 +212,10 @@ def test_s3_parquet_reader_read_date_range_prunes_months_promotes_schema_and_blo
 
     fake_s3 = _InMemoryS3ReadClient(
         {
+            "silver/market_ohlcv/market=asia/year=2025/month=11/data.parquet": dec_bytes,
             "silver/market_ohlcv/market=asia/year=2025/month=12/data.parquet": dec_bytes,
             "silver/market_ohlcv/market=asia/year=2026/month=01/data.parquet": jan_bytes,
+            "silver/market_ohlcv/market=asia/year=2026/month=02/data.parquet": jan_bytes,
             "silver/corrupt/year=2026/month=01/data.parquet": corrupt_date_bytes,
             "silver/missing_col/year=2026/month=01/data.parquet": missing_col_bytes,
         },
@@ -213,12 +232,13 @@ def test_s3_parquet_reader_read_date_range_prunes_months_promotes_schema_and_blo
         lambda *_args, **_kwargs: fake_s3,
     )
 
-    # 실행 (Act) — 1) 연도 경계 범위 조회(미래일 제외)  2) 공백 테이블 조회  3) 경계·손상·누락·권한 오류 포획
+    # 실행 (Act) — 1) 연도 경계 범위 조회(월별 프루닝·NaT 안전 제외·미래일 제외)  2) 공백 테이블  3) 오류 포획
     df = reader.read_date_range(
         "silver/market_ohlcv/market=asia",
         datetime.date(2025, 12, 25),
         datetime.date(2026, 1, 5),
     )
+    pruned_requested_keys = list(fake_s3.requested_keys)
     empty_df = reader.read_date_range(
         "silver/nonexistent_table",
         datetime.date(2026, 1, 1),
@@ -228,22 +248,28 @@ def test_s3_parquet_reader_read_date_range_prunes_months_promotes_schema_and_blo
         reader.read_date_range("silver/ok", datetime.date(2026, 1, 10), datetime.date(2026, 1, 5))
     with pytest.raises(ReaderInitializationError) as exc_nat:
         reader.read_date_range("silver/ok", pd.NaT, datetime.date(2026, 1, 5))  # type: ignore[arg-type]
-    with pytest.raises(DataReadStreamError, match="파싱 불가 손상 값") as exc_corrupt_date:
+    with pytest.raises(DataReadStreamError) as exc_corrupt_date:
         reader.read_date_range("silver/corrupt", datetime.date(2026, 1, 1), datetime.date(2026, 1, 5))
-    with pytest.raises(DataReadStreamError, match="존재하지 않습니다") as exc_missing_col:
+    with pytest.raises(DataReadStreamError) as exc_missing_col:
         reader.read_date_range("silver/missing_col", datetime.date(2026, 1, 1), datetime.date(2026, 1, 5))
     with pytest.raises(DataReadStreamError) as exc_forbidden:
         reader.read_date_range("silver/forbidden", datetime.date(2026, 1, 1), datetime.date(2026, 1, 5))
 
-    # 검증 (Assert)
+    # 검증 (Assert) — 범위 내 2개월만 조회(월별 프루닝), NaT 안전 제외, 예외 메시지·원인 확인
+    assert set(pruned_requested_keys) == {
+        "silver/market_ohlcv/market=asia/year=2025/month=12/data.parquet",
+        "silver/market_ohlcv/market=asia/year=2026/month=01/data.parquet",
+    }
     assert list(df["trade_date"]) == list(pd.to_datetime(["2025-12-31", "2026-01-02"]))
     assert list(df["close"]) == pytest.approx([102.0, 105.0])
     assert empty_df.empty
-    assert exc_reversed.value is not None
-    assert exc_nat.value is not None
-    assert exc_corrupt_date.value is not None
-    assert exc_missing_col.value is not None
-    assert exc_forbidden.value is not None
+    assert "늦습니다" in str(exc_reversed.value)
+    assert "start_date" in str(exc_nat.value) and isinstance(exc_nat.value.__cause__, ValueError)
+    assert "파싱 불가 손상 값" in str(exc_corrupt_date.value)
+    assert "trade_date" in str(exc_missing_col.value)
+    assert "AccessDenied" in str(exc_forbidden.value) and isinstance(
+        exc_forbidden.value.__cause__, ClientError
+    )
 
 
 def test_s3_parquet_reader_read_date_range_merges_multiple_filenames_and_skips_missing(
@@ -322,7 +348,7 @@ def test_s3_parquet_reader_read_date_range_merges_multiple_filenames_and_skips_m
 def test_s3_parquet_reader_rejects_corrupt_bytes_and_invalid_filenames_fail_fast(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # 준비 (Arrange) — 손상된 Parquet 바이트 및 잘못된 filenames 12종 대표 입력
+    # 준비 (Arrange) — 손상된 Parquet 바이트 및 잘못된 filenames 13종 대표 입력
     fake_s3 = _InMemoryS3ReadClient(
         {"silver/corrupt_bytes/year=2026/month=05/data.parquet": b"not-a-parquet-file"}
     )
@@ -376,11 +402,81 @@ def test_s3_parquet_reader_rejects_corrupt_bytes_and_invalid_filenames_fail_fast
     assert rejected_count == len(bad_filenames_cases)
 
 
+def test_s3_parquet_reader_normalizes_kst_boundaries_and_rejects_invalid_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 준비 (Arrange) — KST 자정 경계 전환(UTC 15:30Z → 익일) + tz-aware KST 종료 경계 + 무효 경계 대표 2종
+    kst_zone = ZoneInfo("Asia/Seoul")
+    mixed_rows_bytes = _to_parquet_bytes(
+        pd.DataFrame(
+            {
+                "trade_date": pd.Series(
+                    [
+                        "2026-05-14 00:00:00",
+                        "2026-05-14T15:30:00Z",
+                        "2026-05-16 00:00:00",
+                    ],
+                    dtype=object,
+                ),
+                "job_id": ["before_kst", "utc_midnight_rollover", "after_kst"],
+                "close": [100.0, 200.0, 300.0],
+            }
+        )
+    )
+    fake_s3 = _InMemoryS3ReadClient(
+        {"silver/kst_boundary/year=2026/month=05/data.parquet": mixed_rows_bytes}
+    )
+    reader = S3ParquetStreamingReader(
+        bucket_name="test-silver",
+        region="ap-northeast-2",
+        s3_settings=_dummy_s3_settings(),
+        provider_name="TEST_PARQUET",
+    )
+    monkeypatch.setattr(
+        "src.reader.providers.abstract_s3_reader.create_boto3_s3_client",
+        lambda *_args, **_kwargs: fake_s3,
+    )
+    invalid_boundary_cases: tuple[tuple[Any, Any, str], ...] = (
+        (True, datetime.date(2026, 5, 15), "start_date"),
+        (datetime.date(2026, 5, 15), pd.NaT, "end_date"),
+    )
+
+    # 실행 (Act)
+    result_df = reader.read_date_range(
+        "silver/kst_boundary",
+        pd.Timestamp("2026-05-14T15:30:00Z"),
+        datetime.datetime(2026, 5, 15, 23, 59, tzinfo=kst_zone),
+    )
+    captured_errors: list[tuple[str, type[BaseException] | None]] = []
+    for bad_start, bad_end, _ in invalid_boundary_cases:
+        with pytest.raises(ReaderInitializationError) as exc_bad:
+            reader.read_date_range("silver/kst_boundary", bad_start, bad_end)
+        captured_errors.append(
+            (str(exc_bad.value), type(exc_bad.value.__cause__) if exc_bad.value.__cause__ else None)
+        )
+
+    # 검증 (Assert) — KST 2026-05-15 단독 일치 및 start_date/end_date 필드명·ValueError 체이닝 확인
+    assert list(result_df["job_id"]) == ["utc_midnight_rollover"]
+    pd.testing.assert_series_equal(
+        result_df["trade_date"],
+        pd.Series([pd.Timestamp("2026-05-15")], dtype="datetime64[ns]", name="trade_date"),
+    )
+    assert result_df["trade_date"].dt.tz is None
+    assert len(captured_errors) == len(invalid_boundary_cases)
+    for (msg, cause_type), (_, _, expected_field) in zip(
+        captured_errors, invalid_boundary_cases, strict=True
+    ):
+        assert expected_field in msg
+        assert cause_type is ValueError
+
+
 # ==============================================================================
 # 4. ReaderService (source 파티션 로더-리더 경로 일치 · read_object_stream · read_date_range)
 # ==============================================================================
-def test_reader_service_aligns_source_partition_closes_generator_and_validates_object_and_range() -> None:
-    # 준비 (Arrange) — 현행 Bronze source 파티션 설정으로 로더-리더 경로 일치 및 에러 가드 검증
+def test_reader_service_aligns_source_partition_closes_generator_and_validates_object_and_range(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 준비 (Arrange) — 실제 Bronze S3ZstdStreamingReader 경유 로더-리더 경로 일치·조기 종료·오류 가드
     storage_cfg = StorageConfig(
         backends={"s3": S3BackendConfig(region="ap-northeast-2")},
         datasets={
@@ -402,26 +498,18 @@ def test_reader_service_aligns_source_partition_closes_generator_and_validates_o
         s3_settings=s3_settings,
         partition_cols=["provider", "source", "year", "month", "day"],
     )
+    two_line_zst = zstd.ZstdCompressor(level=1).compress(
+        "\n".join([json.dumps({"row": 1}), json.dumps({"row": 2})]).encode("utf-8")
+    )
+    expected_prefix = "bronze/api_raw/provider=kis/source=kis_domestic_index/year=2026/month=05/day=14/"
+    fake_s3 = _InMemoryS3ReadClient(
+        {f"{expected_prefix}kis_domestic_index_20260514.jsonl.zst": two_line_zst}
+    )
+    monkeypatch.setattr(
+        "src.reader.providers.abstract_s3_reader.create_boto3_s3_client",
+        lambda *_args, **_kwargs: fake_s3,
+    )
     reader_svc = ReaderService(storage_config=storage_cfg, s3_settings=s3_settings)
-    captured_paths: list[str] = []
-    stream_closed = {"flag": False}
-
-    class _CapturingReader(AbstractReader):
-        def _initialize_client(self) -> Any:
-            return object()
-
-        def _validate_source(self, source_path: str) -> None:
-            return None
-
-        def _generate_chunks(self, source_path: str, batch_size: int) -> Iterator[list[Any]]:
-            captured_paths.append(source_path)
-            try:
-                yield [{"row": 1}]
-                yield [{"row": 2}]
-            finally:
-                stream_closed["flag"] = True
-
-    reader_svc._reader_cache["bronze"] = _CapturingReader(provider_name="CAPTURE_BRONZE")
 
     # 실행 (Act) — 경로 조립·조기 종료 close() 및 디렉터리 키·미지원 범위 판독 Fail-Fast 포획
     written_uri = loader.resolve_target_uri(
@@ -440,11 +528,13 @@ def test_reader_service_aligns_source_partition_closes_generator_and_validates_o
         job_id="KIS_KOSPI_DAILY",
         execution_date="20260514",
         source_layer="bronze",
+        batch_size=1,
         provider="KIS",
         source="KIS_DOMESTIC_INDEX",
     )
     first_chunk = next(gen)
     gen.close()
+    after_close = next(gen, None)
 
     with pytest.raises(ReaderServiceError) as exc_dir_key:
         list(reader_svc.read_object_stream("bronze/dir/", source_layer="bronze"))
@@ -467,19 +557,19 @@ def test_reader_service_aligns_source_partition_closes_generator_and_validates_o
 
     # 검증 (Assert)
     assert first_chunk == [{"row": 1}]
-    assert stream_closed["flag"] is True
-    assert captured_paths == ["bronze/api_raw/provider=kis/source=kis_domestic_index/year=2026/month=05/day=14/"]
-    assert written_uri.startswith(f"s3://aria-dev-bronze/{captured_paths[0]}")
-    assert all(
-        exc.value is not None
-        for exc in (exc_dir_key, exc_slash_key, exc_unsupported_range, exc_blank_subpath)
-    )
+    assert after_close is None
+    assert fake_s3.requested_prefixes == [expected_prefix]
+    assert written_uri.startswith(f"s3://aria-dev-bronze/{expected_prefix}")
+    assert "디렉터리('/')" in str(exc_dir_key.value)
+    assert "디렉터리('/')" in str(exc_slash_key.value)
+    assert "날짜 범위 판독을 지원하지 않습니다" in str(exc_unsupported_range.value)
+    assert "유효하지 않은 범위 판독 subpath" in str(exc_blank_subpath.value)
 
 
 def test_reader_service_read_date_range_forwards_filenames_preserves_none_compat_and_caches_readers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # 준비 (Arrange) — 실제 S3ParquetStreamingReader 지연 생성·캐싱 및 레거시 리더 하위 호환 준비
+    # 준비 (Arrange) — 실제 S3ParquetStreamingReader 지연 생성·캐싱(클라이언트 생성 1회) 및 요약 로그 검증
     asia_bytes = _to_parquet_bytes(
         pd.DataFrame(
             {
@@ -514,22 +604,20 @@ def test_reader_service_read_date_range_forwards_filenames_preserves_none_compat
             "silver/market/year=2026/month=05/data.parquet": default_bytes,
         }
     )
+    client_create_count = {"n": 0}
+
+    def _counting_client(*_args: Any, **_kwargs: Any) -> _InMemoryS3ReadClient:
+        client_create_count["n"] += 1
+        return fake_s3
+
     monkeypatch.setattr(
         "src.reader.providers.abstract_s3_reader.create_boto3_s3_client",
-        lambda *_args, **_kwargs: fake_s3,
+        _counting_client,
     )
 
     storage_cfg = StorageConfig(
         backends={"s3": S3BackendConfig(region="ap-northeast-2")},
         datasets={
-            "bronze": DatasetStorageConfig(
-                backend="s3",
-                bucket_name="aria-dev-bronze",
-                prefix="bronze/api_raw",
-                format="json",
-                compression="zstd",
-                partition_cols=["provider", "source", "year", "month", "day"],
-            ),
             "silver": DatasetStorageConfig(
                 backend="s3",
                 bucket_name="aria-dev-silver",
@@ -552,43 +640,11 @@ def test_reader_service_read_date_range_forwards_filenames_preserves_none_compat
                 format="parquet",
                 compression="snappy",
             ),
-            "legacy": DatasetStorageConfig(
-                backend="s3",
-                bucket_name="aria-dev-silver",
-                prefix="silver",
-                format="parquet",
-                compression="snappy",
-            ),
         },
     )
     service = ReaderService(storage_config=storage_cfg, s3_settings=_dummy_s3_settings())
 
-    legacy_calls: list[tuple[str, str]] = []
-
-    class _LegacyRangeReader(AbstractReader):
-        def _initialize_client(self) -> Any:
-            return object()
-
-        def _validate_source(self, source_path: str) -> None:
-            return None
-
-        def _generate_chunks(self, source_path: str, batch_size: int) -> Iterator[list[Any]]:
-            return iter([])
-
-        def read_date_range(
-            self,
-            source_path: str,
-            start_date: datetime.date,
-            end_date: datetime.date,
-            *,
-            date_col: str = "trade_date",
-        ) -> pd.DataFrame:
-            legacy_calls.append((source_path, date_col))
-            return pd.DataFrame({"trade_date": [pd.Timestamp("2026-05-15")]})
-
-    service._reader_cache["legacy"] = _LegacyRangeReader(provider_name="LEGACY")
-
-    # 실행 (Act) — 다중 파일명·하위 호환·공백·프리픽스 정규화·오류 Fail-Fast·요약 리셋 일괄 실행
+    # 실행 (Act) — 다중 파일명·하위 호환·공백·프리픽스 정규화·오류 Fail-Fast·공개 요약 로그 2회 호출
     multi_df = service.read_date_range(
         subpath="market",
         start_date=datetime.date(2026, 5, 1),
@@ -608,18 +664,13 @@ def test_reader_service_read_date_range_forwards_filenames_preserves_none_compat
         end_date=datetime.date(2026, 5, 15),
         source_layer="silver",
     )
+    silver_client_creates = client_create_count["n"]
+
     rootless_df = service.read_date_range(
         subpath="silver/market",
         start_date=datetime.date(2026, 5, 1),
         end_date=datetime.date(2026, 5, 15),
         source_layer="rootless",
-    )
-    legacy_df = service.read_date_range(
-        subpath="market",
-        start_date=datetime.date(2026, 5, 1),
-        end_date=datetime.date(2026, 5, 15),
-        source_layer="legacy",
-        filenames=None,
     )
     with pytest.raises(ReaderInitializationError) as exc_str_filename:
         service.read_date_range(
@@ -636,32 +687,54 @@ def test_reader_service_read_date_range_forwards_filenames_preserves_none_compat
             end_date=datetime.date(2026, 5, 15),
             source_layer="raw_csv",
         )
-    counts_before_summary = (service._success_count, service._empty_count, service._fail_count)
-    service.log_batch_summary()
-    counts_after_summary = (service._success_count, service._empty_count, service._fail_count)
 
-    # 검증 (Assert)
-    assert isinstance(service._reader_cache["silver"], S3ParquetStreamingReader)
+    logger = LogManager.get_logger("ReaderService")
+    handler = _ListLogHandler()
+    logger.addHandler(handler)
+    try:
+        service.log_batch_summary()
+        service.log_batch_summary()
+    finally:
+        logger.removeHandler(handler)
+    summary_lines = [msg for msg in handler.messages if msg.startswith("[Reader 요약 리포트]")]
+
+    # 검증 (Assert) — silver 리더 캐싱(1회 생성), 공개 요약 집계·리셋 및 구체 예외 확인
+    assert silver_client_creates == 1
     assert set(multi_df["job_id"]) == {"kis_kospi_daily", "kis_nasdaq_daily"}
     assert list(default_df["job_id"]) == ["default_job"]
     assert empty_df.empty
     assert list(rootless_df["job_id"]) == ["default_job"]
-    assert legacy_calls == [("silver/market", "trade_date")] and len(legacy_df) == 1
-    assert exc_str_filename.value is not None
-    assert exc_bad_fmt.value is not None
-    assert counts_before_summary == (4, 1, 2)
-    assert counts_after_summary == (0, 0, 0)
+    assert "시퀀스여야 합니다" in str(exc_str_filename.value)
+    assert exc_bad_fmt.value.error_code == ConfigErrorCode.SCHEMA_VALIDATION
+    assert summary_lines == [
+        "[Reader 요약 리포트] 총 6건 중 성공 3건, 빈값 1건, 실패 2건",
+        "[Reader 요약 리포트] 총 0건 중 성공 0건, 빈값 0건, 실패 0건",
+    ]
 
 
 def test_reader_service_handles_object_stream_dataframe_and_error_wrapping(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # 준비 (Arrange) — Bronze Zstd 지연 생성, 유연 리더(0청크·빈배치·중단오류·DF) 및 동기 구동 크래시 리더
+    # 준비 (Arrange) — 실제 S3ZstdStreamingReader 경유 오브젝트·공백·손상·미등록·파티션 오류 검증
     zst_payload = zstd.ZstdCompressor(level=1).compress(json.dumps({"k": 1}).encode("utf-8"))
-    fake_s3 = _InMemoryS3ReadClient({"bronze/api_raw/sample.jsonl.zst": zst_payload})
+    empty_zst_payload = zstd.ZstdCompressor(level=1).compress(b"")
+    corrupt_zst_payload = zstd.ZstdCompressor(level=1).compress(b"{broken-json")
+    fake_s3 = _InMemoryS3ReadClient(
+        {
+            "bronze/api_raw/sample.jsonl.zst": zst_payload,
+            "bronze/api_raw/empty.jsonl.zst": empty_zst_payload,
+            "bronze/api_raw/corrupt.jsonl.zst": corrupt_zst_payload,
+        }
+    )
+    client_create_count = {"n": 0}
+
+    def _counting_client(*_args: Any, **_kwargs: Any) -> _InMemoryS3ReadClient:
+        client_create_count["n"] += 1
+        return fake_s3
+
     monkeypatch.setattr(
         "src.reader.providers.abstract_s3_reader.create_boto3_s3_client",
-        lambda *_args, **_kwargs: fake_s3,
+        _counting_client,
     )
     storage_cfg = StorageConfig(
         backends={"s3": S3BackendConfig(region="ap-northeast-2")},
@@ -674,90 +747,46 @@ def test_reader_service_handles_object_stream_dataframe_and_error_wrapping(
                 compression="zstd",
                 partition_cols=["provider", "source", "year", "month", "day"],
             ),
-            "gold": DatasetStorageConfig(
-                backend="s3",
-                bucket_name="aria-dev-gold",
-                prefix="gold",
-                format="parquet",
-                compression="snappy",
-            ),
-            "crash_layer": DatasetStorageConfig(
-                backend="s3",
-                bucket_name="aria-dev-gold",
-                prefix="crash",
-                format="parquet",
-                compression="snappy",
-                partition_cols=["year", "month"],
-            ),
         },
     )
     service = ReaderService(storage_config=storage_cfg, s3_settings=_dummy_s3_settings())
 
-    class _FlexibleReader(AbstractReader):
-        def _initialize_client(self) -> Any:
-            return object()
-
-        def _validate_source(self, source_path: str) -> None:
-            return None
-
-        def _generate_chunks(self, source_path: str, batch_size: int) -> Iterator[list[Any]]:
-            if source_path == "zero_chunks":
-                return
-            if source_path == "empty_batch":
-                yield []
-                return
-            raise RuntimeError("mid stream boom")
-
-        def read_dataframe(self, source_path: str) -> pd.DataFrame:
-            if source_path == "ok":
-                return pd.DataFrame({"v": [1.0]})
-            if source_path == "empty":
-                return pd.DataFrame()
-            raise DataReadStreamError("df read boom", source_path=source_path)
-
-    class _StartupCrashReader(AbstractReader):
-        def _initialize_client(self) -> Any:
-            return object()
-
-        def _validate_source(self, source_path: str) -> None:
-            return None
-
-        def _generate_chunks(self, source_path: str, batch_size: int) -> Iterator[list[Any]]:
-            return iter([])
-
-        def read_stream(self, source_path: str, batch_size: int = 10000) -> Iterator[Any]:
-            raise RuntimeError("sync startup crash")
-
-    service._reader_cache["gold"] = _FlexibleReader(provider_name="FLEX_GOLD")
-    service._reader_cache["crash_layer"] = _StartupCrashReader(provider_name="CRASH")
-
-    # 실행 (Act) — Zstd 지연 생성, 스트림/DF 집계, 파티션 조립 실패·동기 구동 예외 래핑, 입력 검증 Fail-Fast
-    zst_chunks = list(
+    # 실행 (Act) — Zstd 지연 생성·캐싱, 0청크·빈배치·중단오류·read_dataframe 미지원·입력 검증 Fail-Fast
+    zst_chunks_first = list(
         service.read_object_stream(
             "bronze/api_raw/sample.jsonl.zst",
             source_layer="bronze",
             label="sample_src",
         )
     )
-    zero_chunks = list(service.read_object_stream("zero_chunks", source_layer="gold"))
-    empty_batch = list(service.read_object_stream("empty_batch", source_layer="gold"))
-    with pytest.raises(DataReadStreamError) as exc_mid:
-        list(service.read_object_stream("boom_mid", source_layer="gold"))
-
-    ok_df = service.read_dataframe("ok", job_id="g1", source_layer="gold")
-    empty_df = service.read_dataframe("empty", job_id="g2", source_layer="gold")
-    with pytest.raises(DataReadStreamError) as exc_df_fail:
-        service.read_dataframe("fail", job_id="g3", source_layer="gold")
+    zst_chunks_second = list(
+        service.read_object_stream(
+            "bronze/api_raw/sample.jsonl.zst",
+            source_layer="bronze",
+        )
+    )
+    empty_batch = list(
+        service.read_object_stream("bronze/api_raw/empty.jsonl.zst", source_layer="bronze")
+    )
+    zero_chunks = list(
+        service.read_stream(
+            "missing_job",
+            "20260515",
+            "bronze",
+            provider="kis",
+            source="missing_src",
+        )
+    )
+    with pytest.raises(DataReadStreamError) as exc_corrupt:
+        list(service.read_object_stream("bronze/api_raw/corrupt.jsonl.zst", source_layer="bronze"))
+    with pytest.raises(NotImplementedError) as exc_df_unsupported:
+        service.read_dataframe("bronze/api_raw/sample.jsonl.zst", job_id="b1", source_layer="bronze")
     with pytest.raises(ConfigurationError) as exc_unreg_stream:
         list(service.read_stream("j1", "20260515", "unregistered_layer"))
     with pytest.raises(ConfigurationError) as exc_unreg_obj:
         list(service.read_object_stream("bronze/a.jsonl.zst", source_layer="unregistered_layer"))
     with pytest.raises(ReaderServiceError) as exc_bad_partition:
         service.read_stream("j1", "20260515", "bronze", provider="bad/prov", source="src")
-    with pytest.raises(ReaderServiceError) as exc_stream_startup:
-        service.read_stream("j1", "20260515", "crash_layer")
-    with pytest.raises(ReaderServiceError) as exc_obj_startup:
-        service.read_object_stream("crash/obj.parquet", source_layer="crash_layer")
 
     bad_input_count = 0
     for bad_call in (
@@ -770,21 +799,29 @@ def test_reader_service_handles_object_stream_dataframe_and_error_wrapping(
             bad_call()
         bad_input_count += 1
 
-    counts_before_summary = (service._success_count, service._empty_count, service._fail_count)
-    service.log_batch_summary()
-    counts_after_summary = (service._success_count, service._empty_count, service._fail_count)
+    logger = LogManager.get_logger("ReaderService")
+    handler = _ListLogHandler()
+    logger.addHandler(handler)
+    try:
+        service.log_batch_summary()
+        service.log_batch_summary()
+    finally:
+        logger.removeHandler(handler)
+    summary_lines = [msg for msg in handler.messages if msg.startswith("[Reader 요약 리포트]")]
 
-    # 검증 (Assert)
-    assert isinstance(service._reader_cache["bronze"], S3ZstdStreamingReader)
-    assert zst_chunks == [[{"k": 1}]]
-    assert zero_chunks == [] and empty_batch == [[]]
-    assert isinstance(exc_mid.value.__cause__, RuntimeError)
-    assert len(ok_df) == 1 and empty_df.empty
-    assert exc_df_fail.value is not None
-    assert exc_unreg_stream.value is not None and exc_unreg_obj.value is not None
+    # 검증 (Assert) — bronze 리더 캐싱(1회 생성), 공개 요약 집계·리셋 및 구체 예외 확인
+    assert client_create_count["n"] == 1
+    assert zst_chunks_first == [[{"k": 1}]]
+    assert zst_chunks_second == [[{"k": 1}]]
+    assert empty_batch == []
+    assert zero_chunks == []
+    assert "손상된 JSON 라인" in str(exc_corrupt.value)
+    assert "read_dataframe" in str(exc_df_unsupported.value)
+    assert exc_unreg_stream.value.error_code == ConfigErrorCode.SCHEMA_VALIDATION
+    assert exc_unreg_obj.value.error_code == ConfigErrorCode.SCHEMA_VALIDATION
     assert isinstance(exc_bad_partition.value.__cause__, ValueError)
-    assert isinstance(exc_stream_startup.value.__cause__, RuntimeError)
-    assert isinstance(exc_obj_startup.value.__cause__, RuntimeError)
     assert bad_input_count == 4
-    assert counts_before_summary == (2, 3, 7)
-    assert counts_after_summary == (0, 0, 0)
+    assert summary_lines == [
+        "[Reader 요약 리포트] 총 9건 중 성공 2건, 빈값 2건, 실패 5건",
+        "[Reader 요약 리포트] 총 0건 중 성공 0건, 빈값 0건, 실패 0건",
+    ]

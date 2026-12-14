@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import datetime
-from collections.abc import Mapping
+import logging
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -11,6 +13,7 @@ import pytest
 
 from src.builder import FEATURE_STORE_TABLE_CROSS_DOMAIN, build_feature_store_tables
 from src.builder import feature_store_builder as fsb_mod
+from src.common.log import LogManager
 from src.config.schemas.pipeline.indicators import DomainIndicatorConfig
 from src.exceptions import BuilderError, RequiredColumnNotFoundError
 from src.feature.store import (
@@ -26,20 +29,25 @@ def _make_ohlcv_series_df(
     closes: np.ndarray,
     *,
     canonical_key: str | None = None,
+    available_at: Sequence[Any] | pd.DatetimeIndex | None = None,
+    is_quality_valid: Sequence[Any] | None = None,
 ) -> pd.DataFrame:
     """결정론적 OHLCV Silver 원장 Toy DataFrame을 생성한다."""
-    return pd.DataFrame(
-        {
-            "trade_date": dates,
-            "job_id": [job_id] * len(dates),
-            "canonical_key": [canonical_key or job_id] * len(dates),
-            "open": closes * 0.99,
-            "high": closes * 1.02,
-            "low": closes * 0.98,
-            "close": closes,
-            "volume": np.full(len(dates), 1000.0, dtype=np.float64),
-        }
-    )
+    data: dict[str, Any] = {
+        "trade_date": dates,
+        "job_id": [job_id] * len(dates),
+        "canonical_key": [canonical_key or job_id] * len(dates),
+        "open": closes * 0.99,
+        "high": closes * 1.02,
+        "low": closes * 0.98,
+        "close": closes,
+        "volume": np.full(len(dates), 1000.0, dtype=np.float64),
+    }
+    if available_at is not None:
+        data["available_at"] = list(available_at)
+    if is_quality_valid is not None:
+        data["is_quality_valid"] = list(is_quality_valid)
+    return pd.DataFrame(data)
 
 
 def _make_macro_series_df(
@@ -48,16 +56,27 @@ def _make_macro_series_df(
     values: np.ndarray,
     *,
     canonical_key: str | None = None,
+    frequency: str | None = None,
+    as_of_date: Sequence[Any] | pd.DatetimeIndex | None = None,
+    available_at: Sequence[Any] | pd.DatetimeIndex | None = None,
+    is_quality_valid: Sequence[Any] | None = None,
 ) -> pd.DataFrame:
     """결정론적 Macro Silver 원장 Toy DataFrame을 생성한다."""
-    return pd.DataFrame(
-        {
-            "trade_date": dates,
-            "job_id": [job_id] * len(dates),
-            "canonical_key": [canonical_key or job_id] * len(dates),
-            "value": values,
-        }
-    )
+    data: dict[str, Any] = {
+        "trade_date": dates,
+        "job_id": [job_id] * len(dates),
+        "canonical_key": [canonical_key or job_id] * len(dates),
+        "value": values,
+    }
+    if frequency is not None:
+        data["frequency"] = [frequency] * len(dates)
+    if as_of_date is not None:
+        data["as_of_date"] = list(as_of_date)
+    if available_at is not None:
+        data["available_at"] = list(available_at)
+    if is_quality_valid is not None:
+        data["is_quality_valid"] = list(is_quality_valid)
+    return pd.DataFrame(data)
 
 
 def test_build_feature_store_tables_assembles_five_domains_and_cross_domain_with_indicators() -> (
@@ -83,7 +102,7 @@ def test_build_feature_store_tables_assembles_five_domains_and_cross_domain_with
                     "kis_kospi_daily", dates, np.array([2500, 2510, 2520, 2530, 2540, 2560], float)
                 ),
                 _make_ohlcv_series_df(
-                    "kis_nasdaq_daily",
+                    "kis_nasdaq_composite_daily",
                     dates,
                     np.array([16000, 16100, 16200, 16300, 16400, 16600], float),
                 ),
@@ -134,6 +153,8 @@ def test_build_feature_store_tables_assembles_five_domains_and_cross_domain_with
         assert tuple(tables[domain].columns) == OHLCV_PANEL_OUTPUT_COLS
     assert tuple(tables["macro"].columns) == MACRO_PANEL_OUTPUT_COLS
     assert tuple(tables[FEATURE_STORE_TABLE_CROSS_DOMAIN].columns) == CROSS_DOMAIN_OUTPUT_COLS
+    assert len(tables[FEATURE_STORE_TABLE_CROSS_DOMAIN].columns) == 5
+    assert tables[FEATURE_STORE_TABLE_CROSS_DOMAIN]["available_at"].dtype == np.dtype("datetime64[ns]")
 
     # 모든 출력 테이블의 거래일은 [2026-05-08, 2026-05-11] 구간에만 존재
     expected_dates = [pd.Timestamp("2026-05-08"), pd.Timestamp("2026-05-11")]
@@ -194,7 +215,7 @@ def test_build_feature_store_tables_blocks_lookahead_bias_against_extreme_future
         "market": pd.concat(
             [
                 _make_ohlcv_series_df("kis_kospi_daily", base_dates, kospi_base),
-                _make_ohlcv_series_df("kis_nasdaq_daily", base_dates, nasdaq_base),
+                _make_ohlcv_series_df("kis_nasdaq_composite_daily", base_dates, nasdaq_base),
             ],
             ignore_index=True,
         ),
@@ -218,7 +239,7 @@ def test_build_feature_store_tables_blocks_lookahead_bias_against_extreme_future
             [
                 baseline_frames["market"],
                 _make_ohlcv_series_df("kis_kospi_daily", future_dates, extreme_vals),
-                _make_ohlcv_series_df("kis_nasdaq_daily", future_dates, extreme_vals),
+                _make_ohlcv_series_df("kis_nasdaq_composite_daily", future_dates, extreme_vals),
             ],
             ignore_index=True,
         )
@@ -375,6 +396,11 @@ def test_build_feature_store_tables_handles_holiday_partial_domain_empty_and_nul
         eval_start=datetime.date(2026, 5, 9),
         eval_end=datetime.date(2026, 5, 9),
     )
+    crypto_only_weekend_out = build_feature_store_tables(
+        {"crypto": crypto_weekend_df},
+        eval_start=datetime.date(2026, 5, 9),
+        eval_end=datetime.date(2026, 5, 9),
+    )
     empty_dict_out = build_feature_store_tables(
         {},
         eval_start=datetime.date(2026, 5, 8),
@@ -395,14 +421,469 @@ def test_build_feature_store_tables_handles_holiday_partial_domain_empty_and_nul
         eval_end=datetime.date(2026, 5, 8),
     )
 
-    # 검증 (Assert) — 휴장일·빈 입력은 빈 dict 반환, 부분 개장 시 유효 도메인만 반환
+    # 검증 (Assert) — 휴장일·빈 입력 빈 dict, 평일 비-crypto 공존 시 주말 cross_domain 비오염, crypto 단독 폴백 확인
     assert holiday_out == {}
-    assert set(partial_weekend_out.keys()) == {"crypto", FEATURE_STORE_TABLE_CROSS_DOMAIN}
+    assert set(partial_weekend_out.keys()) == {"crypto"}
     assert list(partial_weekend_out["crypto"]["trade_date"]) == [pd.Timestamp("2026-05-09")]
+    assert set(crypto_only_weekend_out.keys()) == {"crypto", FEATURE_STORE_TABLE_CROSS_DOMAIN}
+    assert list(crypto_only_weekend_out[FEATURE_STORE_TABLE_CROSS_DOMAIN]["trade_date"].unique()) == [
+        pd.Timestamp("2026-05-09")
+    ]
     assert empty_dict_out == {}
     assert empty_and_future_out == {}
     # null job_id 패널은 빈 프레임으로 생략되되 유효 거래일 달력 피처만 유지
     assert set(null_job_out.keys()) == {FEATURE_STORE_TABLE_CROSS_DOMAIN}
+
+
+def test_build_feature_store_tables_blocks_quality_invalid_rows_and_logs_warnings(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # 준비 (Arrange) — 부분 불량(False/NaN/pd.NA 혼재) equity, 전량 불량 commodity, 대조용 정상 equity
+    dates = pd.bdate_range("2026-05-04", periods=5)
+    equity_mixed_quality = _make_ohlcv_series_df(
+        "kis_005930_daily",
+        dates,
+        np.array([100.0, 999999.0, 999999.0, 999999.0, 121.0]),
+        is_quality_valid=[True, False, np.nan, pd.NA, True],
+    )
+    equity_clean_only = _make_ohlcv_series_df(
+        "kis_005930_daily",
+        pd.DatetimeIndex([dates[0], dates[4]]),
+        np.array([100.0, 121.0]),
+        is_quality_valid=[True, True],
+    )
+    commodity_all_bad = _make_ohlcv_series_df(
+        "kis_wti_daily",
+        dates[:2],
+        np.array([70.0, 71.0]),
+        is_quality_valid=[False, pd.NA],
+    )
+    monkeypatch.setattr(LogManager.get_logger(), "propagate", True)
+
+    # 실행 (Act) — 부분 차단+전량 차단 혼합 실행, 대조 정상 실행, 전 도메인 전량 차단 실행
+    with caplog.at_level(logging.WARNING):
+        mixed_out = build_feature_store_tables(
+            {"equity": equity_mixed_quality, "commodity": commodity_all_bad},
+            eval_start=dates[0].date(),
+            eval_end=dates[-1].date(),
+        )
+    clean_out = build_feature_store_tables(
+        {"equity": equity_clean_only},
+        eval_start=dates[0].date(),
+        eval_end=dates[-1].date(),
+    )
+    all_blocked_out = build_feature_store_tables(
+        {"commodity": commodity_all_bad},
+        eval_start=dates[0].date(),
+        eval_end=dates[-1].date(),
+    )
+
+    # 검증 (Assert) — 부분 차단 후 정상 행과 100% 동치, 전량 차단 도메인 격리, WARNING 로그 2종 기록
+    assert set(mixed_out.keys()) == {"equity", FEATURE_STORE_TABLE_CROSS_DOMAIN}
+    assert "commodity" not in mixed_out
+    pd.testing.assert_frame_equal(mixed_out["equity"], clean_out["equity"])
+    assert mixed_out["equity"].loc[1, "log_return_1d"] == pytest.approx(np.log(121.0 / 100.0))
+    assert all_blocked_out == {}
+
+    warning_messages = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.WARNING]
+    assert any("equity" in msg and "3/5건" in msg and "차단했습니다" in msg for msg in warning_messages)
+    assert any("commodity" in msg and "2/2건" in msg and "전량 차단" in msg for msg in warning_messages)
+
+
+def test_build_feature_store_tables_enforces_krx_1600_cutoff_and_macro_fallbacks() -> None:
+    # 준비 (Arrange) — 평가일 2026-05-12(KRX 컷오프 05-12 16:00 KST) 기준 통과·차단 경계 전 도메인 구성
+    eval_day = datetime.date(2026, 5, 12)
+    d_prev2 = pd.Timestamp("2026-05-08")
+    d_prev1 = pd.Timestamp("2026-05-11")
+    d_curr = pd.Timestamp("2026-05-12")
+    dates_3 = pd.DatetimeIndex([d_prev2, d_prev1, d_curr])
+
+    # asia(T 16:00) 통과 vs NaT 차단
+    equity_valid = _make_ohlcv_series_df(
+        "kis_005930_daily",
+        dates_3,
+        np.array([100.0, 102.0, 105.0]),
+        available_at=[d + pd.Timedelta(hours=16) for d in dates_3],
+    )
+    equity_nat = _make_ohlcv_series_df(
+        "kis_nat_equity",
+        pd.DatetimeIndex([d_curr]),
+        np.array([999999.0]),
+        available_at=[pd.NaT],
+    )
+    # market: asia KOSPI(05-12 16:00 통과) + global NASDAQ(05-11 avail 05-12 06:00 통과, 05-12 avail 05-13 06:00 차단)
+    kospi_df = _make_ohlcv_series_df(
+        "kis_kospi_daily",
+        dates_3,
+        np.array([2500.0, 2525.0, 2550.0]),
+        available_at=[d + pd.Timedelta(hours=16) for d in dates_3],
+    )
+    nasdaq_clean = _make_ohlcv_series_df(
+        "kis_nasdaq_composite_daily",
+        pd.DatetimeIndex([d_prev2, d_prev1]),
+        np.array([16000.0, 16160.0]),
+        available_at=[d_prev2 + pd.Timedelta(days=1, hours=6), d_prev1 + pd.Timedelta(days=1, hours=6)],
+    )
+    nasdaq_future_avail = _make_ohlcv_series_df(
+        "kis_nasdaq_composite_daily",
+        pd.DatetimeIndex([d_curr]),
+        np.array([999999.0]),
+        available_at=[d_curr + pd.Timedelta(days=1, hours=6)],  # 05-13 06:00 -> 차단 필수
+    )
+    # commodity(global T+1 06:00) 및 crypto(T+1 09:00)
+    wti_clean = _make_ohlcv_series_df(
+        "kis_wti_daily",
+        pd.DatetimeIndex([d_prev2, d_prev1]),
+        np.array([70.0, 72.0]),
+        available_at=[d_prev2 + pd.Timedelta(days=1, hours=6), d_prev1 + pd.Timedelta(days=1, hours=6)],
+    )
+    wti_future_avail = _make_ohlcv_series_df(
+        "kis_wti_daily",
+        pd.DatetimeIndex([d_curr]),
+        np.array([999999.0]),
+        available_at=[d_curr + pd.Timedelta(days=1, hours=6)],
+    )
+    btc_clean = _make_ohlcv_series_df(
+        "upbit_krw_btc_daily",
+        pd.DatetimeIndex([d_prev2, d_prev1]),
+        np.array([90000.0, 91800.0]),
+        available_at=[d_prev2 + pd.Timedelta(days=1, hours=9), d_prev1 + pd.Timedelta(days=1, hours=9)],
+    )
+    btc_future_avail = _make_ohlcv_series_df(
+        "upbit_krw_btc_daily",
+        pd.DatetimeIndex([d_curr]),
+        np.array([999999.0]),
+        available_at=[d_curr + pd.Timedelta(days=1, hours=9)],
+    )
+    # macro: 일간 FRED(T+1 06:00), 장 마감 후 macro(T 18:00), 부분 NaT -> as_of_date 폴백, 둘 다 NaT 차단
+    fred_clean = _make_macro_series_df(
+        "fred_us_treasury_10y_daily",
+        pd.DatetimeIndex([d_prev2, d_prev1]),
+        np.array([4.10, 4.20]),
+        as_of_date=[d_prev2 + pd.Timedelta(days=1), d_prev1 + pd.Timedelta(days=1)],
+        available_at=[d_prev2 + pd.Timedelta(days=1, hours=6), d_prev1 + pd.Timedelta(days=1, hours=6)],
+    )
+    fred_future_avail = _make_macro_series_df(
+        "fred_us_treasury_10y_daily",
+        pd.DatetimeIndex([d_curr]),
+        np.array([999.0]),
+        as_of_date=[d_curr + pd.Timedelta(days=1)],
+        available_at=[d_curr + pd.Timedelta(days=1, hours=6)],
+    )
+    after_hours_clean = _make_macro_series_df(
+        "ecos_after_hours_daily",
+        pd.DatetimeIndex([d_prev2, d_prev1]),
+        np.array([3.00, 3.10]),
+        as_of_date=[d_prev2, d_prev1],
+        available_at=[d_prev2 + pd.Timedelta(hours=18), d_prev1 + pd.Timedelta(hours=18)],
+    )
+    after_hours_blocked = _make_macro_series_df(
+        "ecos_after_hours_daily",
+        pd.DatetimeIndex([d_curr]),
+        np.array([999.0]),
+        as_of_date=[d_curr],
+        available_at=[d_curr + pd.Timedelta(hours=18)],  # 05-12 18:00 > 16:00 -> 차단 필수
+    )
+    partial_nat_clean = _make_macro_series_df(
+        "ecos_partial_nat",
+        pd.DatetimeIndex([d_prev1]),
+        np.array([2.50]),
+        as_of_date=[d_curr],  # available_at=NaT -> as_of_date(05-12 00:00 <= 16:00) 보완 통과
+        available_at=[pd.NaT],
+    )
+    partial_nat_blocked = _make_macro_series_df(
+        "ecos_partial_nat",
+        pd.DatetimeIndex([d_curr]),
+        np.array([999.0]),
+        as_of_date=[d_curr + pd.Timedelta(days=1)],  # as_of_date 05-13 > 05-12 16:00 -> 차단
+        available_at=[pd.NaT],
+    )
+    both_nat_blocked = _make_macro_series_df(
+        "ecos_both_nat",
+        pd.DatetimeIndex([d_curr]),
+        np.array([999.0]),
+        as_of_date=[pd.NaT],
+        available_at=[pd.NaT],
+    )
+
+    clean_domains = {
+        "equity": equity_valid,
+        "market": pd.concat([kospi_df, nasdaq_clean], ignore_index=True),
+        "commodity": wti_clean,
+        "crypto": btc_clean,
+        "macro": pd.concat([fred_clean, after_hours_clean, partial_nat_clean], ignore_index=True),
+    }
+    contaminated_domains = {
+        "equity": pd.concat([equity_valid, equity_nat], ignore_index=True),
+        "market": pd.concat([kospi_df, nasdaq_clean, nasdaq_future_avail], ignore_index=True),
+        "commodity": pd.concat([wti_clean, wti_future_avail], ignore_index=True),
+        "crypto": pd.concat([btc_clean, btc_future_avail], ignore_index=True),
+        "macro": pd.concat(
+            [
+                fred_clean,
+                fred_future_avail,
+                after_hours_clean,
+                after_hours_blocked,
+                partial_nat_clean,
+                partial_nat_blocked,
+                both_nat_blocked,
+            ],
+            ignore_index=True,
+        ),
+    }
+    # available_at 컬럼 자체가 부재한 구 macro 원장의 as_of_date 단독 폴백 검증 입력
+    macro_as_of_only = _make_macro_series_df(
+        "ecos_legacy_as_of",
+        pd.DatetimeIndex([d_prev1, d_curr]),
+        np.array([3.20, 999.0]),
+        as_of_date=[d_curr, d_curr + pd.Timedelta(days=1)],
+    )
+
+    # 실행 (Act)
+    clean_out = build_feature_store_tables(clean_domains, eval_start=eval_day, eval_end=eval_day)
+    contaminated_out = build_feature_store_tables(
+        contaminated_domains, eval_start=eval_day, eval_end=eval_day
+    )
+    as_of_only_out = build_feature_store_tables(
+        {"macro": macro_as_of_only}, eval_start=eval_day, eval_end=eval_day
+    )
+
+    # 검증 (Assert) — 미래 가용 행 전량 차단으로 깨끗한 입력과 전 6대 테이블 100% 일치
+    assert set(contaminated_out.keys()) == set(clean_out.keys()) == {
+        "macro",
+        "market",
+        "commodity",
+        "crypto",
+        "equity",
+        FEATURE_STORE_TABLE_CROSS_DOMAIN,
+    }
+    for key, expected_df in clean_out.items():
+        pd.testing.assert_frame_equal(contaminated_out[key], expected_df)
+
+    # 각 도메인별 통과 행(trade_date, job_id) 확인
+    assert list(contaminated_out["equity"]["job_id"]) == ["kis_005930_daily"]
+    assert list(contaminated_out["equity"]["trade_date"]) == [d_curr]
+    market_pairs = set(
+        zip(contaminated_out["market"]["job_id"], contaminated_out["market"]["trade_date"], strict=True)
+    )
+    assert market_pairs == {("kis_kospi_daily", d_curr), ("kis_nasdaq_composite_daily", d_prev1)}
+    assert list(contaminated_out["commodity"]["trade_date"]) == [d_prev1]
+    assert list(contaminated_out["crypto"]["trade_date"]) == [d_prev1]
+    macro_pairs = set(
+        zip(contaminated_out["macro"]["job_id"], contaminated_out["macro"]["trade_date"], strict=True)
+    )
+    assert macro_pairs == {
+        ("fred_us_treasury_10y_daily", d_prev1),
+        ("ecos_after_hours_daily", d_prev1),
+        ("ecos_partial_nat", d_prev1),
+    }
+    # as_of_date 단독 폴백: 05-11(as_of=05-12) 통과, 05-12(as_of=05-13) 차단
+    assert list(as_of_only_out["macro"]["trade_date"]) == [d_prev1]
+    assert list(as_of_only_out["macro"]["available_at"]) == [d_curr]
+
+
+def test_build_feature_store_tables_incremental_daily_union_matches_batch_across_all_six_tables() -> (
+    None
+):
+    # 준비 (Arrange) — 26평일 워밍업 + 6연속 달력일(05-06 수 ~ 05-11 월, 주말 포함) 전 6대 테이블 원장
+    bdates = pd.bdate_range("2026-04-06", "2026-05-11")  # 26평일 (20일 상관·변동성 활성화)
+    all_days = pd.date_range("2026-04-06", "2026-05-11", freq="D")  # 36달력일 (주말 포함 crypto)
+    eval_days = pd.date_range("2026-05-06", "2026-05-11", freq="D")  # 수·목·금·토·일·월 6일
+
+    b_idx = np.arange(len(bdates), dtype=np.float64)
+    c_idx = np.arange(len(all_days), dtype=np.float64)
+
+    kospi_closes = 2500.0 + 8.0 * b_idx + 12.0 * np.sin(b_idx * 0.6)
+    nasdaq_closes = 16000.0 + 35.0 * b_idx + 60.0 * np.cos(b_idx * 0.5)
+    wti_closes = 70.0 + 0.3 * b_idx + 0.8 * np.sin(b_idx * 0.4)
+    equity_closes = 70000.0 + 250.0 * b_idx + 400.0 * np.cos(b_idx * 0.7)
+    btc_closes = 90000.0 + 200.0 * c_idx + 500.0 * np.sin(c_idx * 0.45)
+    dgs10_vals = 4.10 + 0.01 * b_idx + 0.04 * np.sin(b_idx * 0.5)
+    dgs2_vals = 3.75 + 0.006 * b_idx
+    after_hours_vals = 3.20 + 0.005 * b_idx
+
+    # 비일간(M) macro: 04-30 월말 행이 평가 구간 내 05-08 09:00 KST에 공식 가용됨
+    monthly_cpi_df = _make_macro_series_df(
+        "ecos_cpi_monthly",
+        pd.DatetimeIndex(["2026-02-28", "2026-03-31", "2026-04-30"]),
+        np.array([113.0, 113.4, 113.9]),
+        frequency="M",
+        as_of_date=pd.DatetimeIndex(["2026-03-10", "2026-04-10", "2026-05-08"]),
+        available_at=pd.DatetimeIndex(
+            ["2026-03-10 09:00:00", "2026-04-10 09:00:00", "2026-05-08 09:00:00"]
+        ),
+    )
+    # 지연 asia 거시: trade_date < eval_start(05-06)이면서 available_at == end_cutoff(05-06 16:00, 05-11 16:00) 경계 검증
+    delayed_asia_macro_df = _make_macro_series_df(
+        "ecos_lagged_asia_daily",
+        pd.DatetimeIndex(["2026-05-01", "2026-05-04", "2026-05-05"]),
+        np.array([2.80, 2.85, 2.92]),
+        frequency="D",
+        as_of_date=pd.DatetimeIndex(["2026-05-04", "2026-05-06", "2026-05-11"]),
+        available_at=pd.DatetimeIndex(
+            [
+                "2026-05-04 16:00:00",  # 평가 구간 이전 가용 -> 출력 제외
+                "2026-05-06 16:00:00",  # trade_date(05-04) < eval_start, 05-06 일간 증분 end_cutoff 정각 포함
+                "2026-05-11 16:00:00",  # trade_date(05-05) < eval_start, 일괄·05-11 증분 end_cutoff 정각 포함
+            ]
+        ),
+    )
+
+    domain_frames = {
+        "market": pd.concat(
+            [
+                _make_ohlcv_series_df(
+                    "kis_kospi_daily",
+                    bdates,
+                    kospi_closes,
+                    available_at=[d + pd.Timedelta(hours=16) for d in bdates],
+                ),
+                _make_ohlcv_series_df(
+                    "kis_nasdaq_composite_daily",
+                    bdates,
+                    nasdaq_closes,
+                    available_at=[d + pd.Timedelta(days=1, hours=6) for d in bdates],
+                ),
+            ],
+            ignore_index=True,
+        ),
+        "commodity": _make_ohlcv_series_df(
+            "kis_wti_daily",
+            bdates,
+            wti_closes,
+            available_at=[d + pd.Timedelta(days=1, hours=6) for d in bdates],
+        ),
+        "crypto": _make_ohlcv_series_df(
+            "upbit_krw_btc_daily",
+            all_days,
+            btc_closes,
+            available_at=[d + pd.Timedelta(days=1, hours=9) for d in all_days],
+        ),
+        "equity": _make_ohlcv_series_df(
+            "kis_005930_daily",
+            bdates,
+            equity_closes,
+            available_at=[d + pd.Timedelta(hours=16) for d in bdates],
+        ),
+        "macro": pd.concat(
+            [
+                _make_macro_series_df(
+                    "fred_us_treasury_10y_daily",
+                    bdates,
+                    dgs10_vals,
+                    frequency="D",
+                    available_at=[d + pd.Timedelta(days=1, hours=6) for d in bdates],
+                ),
+                _make_macro_series_df(
+                    "fred_us_treasury_2y_daily",
+                    bdates,
+                    dgs2_vals,
+                    frequency="D",
+                    available_at=[d + pd.Timedelta(days=1, hours=6) for d in bdates],
+                ),
+                _make_macro_series_df(
+                    "ecos_after_hours_daily",
+                    bdates,
+                    after_hours_vals,
+                    frequency="D",
+                    available_at=[d + pd.Timedelta(hours=18) for d in bdates],
+                ),
+                monthly_cpi_df,
+                delayed_asia_macro_df,
+            ],
+            ignore_index=True,
+        ),
+    }
+    indicators = {
+        "us_yield_spread_10y_2y": DomainIndicatorConfig(
+            description="미국채 10Y-2Y 장단기 금리차",
+            category="yield_spread",
+            operation="spread",
+            left_job="fred_us_treasury_10y_daily",
+            left_col="value",
+            right_job="fred_us_treasury_2y_daily",
+            right_col="value",
+        )
+    }
+
+    # 실행 (Act) — 전체 구간 일괄 산출 vs 연속 일간(6일) 증분 누적
+    batch_tables = build_feature_store_tables(
+        domain_frames,
+        eval_start=eval_days[0].date(),
+        eval_end=eval_days[-1].date(),
+        indicators=indicators,
+    )
+    inc_buckets: dict[str, list[pd.DataFrame]] = {}
+    for day_ts in eval_days:
+        day_tables = build_feature_store_tables(
+            domain_frames,
+            eval_start=day_ts.date(),
+            eval_end=day_ts.date(),
+            indicators=indicators,
+        )
+        for table_name, df in day_tables.items():
+            inc_buckets.setdefault(table_name, []).append(df)
+
+    # 검증 (Assert) — 전 6대 테이블 중복 0건 · 유실 0건 · 값 100% 일치 + 특수 지연 도메인 실존 확인
+    expected_keys = {
+        "macro",
+        "market",
+        "commodity",
+        "crypto",
+        "equity",
+        FEATURE_STORE_TABLE_CROSS_DOMAIN,
+    }
+    assert set(batch_tables.keys()) == expected_keys
+    assert set(inc_buckets.keys()) == expected_keys
+
+    for table_name in expected_keys:
+        pk_cols = (
+            ["trade_date", "feature_id"]
+            if table_name == FEATURE_STORE_TABLE_CROSS_DOMAIN
+            else ["trade_date", "job_id"]
+        )
+        inc_combined = pd.concat(inc_buckets[table_name], ignore_index=True)
+        # 일간 증분 간 동일 PK 중복 산출 0건
+        assert not inc_combined.duplicated(subset=pk_cols).any(), f"{table_name} PK 중복 발생"
+
+        inc_sorted = inc_combined.sort_values(pk_cols, kind="mergesort").reset_index(drop=True)
+        batch_sorted = batch_tables[table_name].sort_values(pk_cols, kind="mergesort").reset_index(
+            drop=True
+        )
+        pd.testing.assert_frame_equal(inc_sorted, batch_sorted)
+
+    # 비자명성 확인: global/crypto/일간 FRED/비일간 macro/장후 macro/정각 end_cutoff 지연 asia/순수 미국·크립토 cross_domain 모두 포함
+    macro_out = batch_tables["macro"]
+    assert pd.Timestamp("2026-04-30") in set(
+        macro_out.loc[macro_out["job_id"] == "ecos_cpi_monthly", "trade_date"]
+    )
+    lagged_asia_dates = list(
+        macro_out.loc[macro_out["job_id"] == "ecos_lagged_asia_daily", "trade_date"]
+    )
+    assert lagged_asia_dates == [pd.Timestamp("2026-05-04"), pd.Timestamp("2026-05-05")]
+    assert pd.Timestamp("2026-05-05") in set(
+        macro_out.loc[macro_out["job_id"] == "ecos_after_hours_daily", "trade_date"]
+    )
+    assert pd.Timestamp("2026-05-05") in set(
+        macro_out.loc[macro_out["job_id"] == "fred_us_treasury_10y_daily", "trade_date"]
+    )
+    assert pd.Timestamp("2026-05-05") in set(
+        batch_tables["market"].loc[
+            batch_tables["market"]["job_id"] == "kis_nasdaq_composite_daily", "trade_date"
+        ]
+    )
+    assert pd.Timestamp("2026-05-10") in set(batch_tables["crypto"]["trade_date"])
+    assert pd.Timestamp("2026-05-11") not in set(batch_tables["crypto"]["trade_date"])
+
+    cross_ids = set(batch_tables[FEATURE_STORE_TABLE_CROSS_DOMAIN]["feature_id"])
+    assert {
+        "us_yield_spread_10y_2y",
+        "us_yield_spread_change_20d",
+        "btc_nasdaq_correlation_20d",
+        "nasdaq_kospi_lag_return_1d",
+        "month_sin",
+    }.issubset(cross_ids)
 
 
 def test_build_feature_store_tables_fails_fast_on_invalid_window_domain_schema_or_indicator() -> (

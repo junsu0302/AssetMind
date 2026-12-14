@@ -21,9 +21,15 @@ from src.feature.store.cross_domain_features import (
 # Helper Builders
 # ==============================================================================
 def _extract_feature_series(out: pd.DataFrame, feature_id: str) -> pd.Series:
-    """4컬럼 Long 출력에서 특정 feature_id의 trade_date 인덱스 시리즈를 추출한다."""
+    """5컬럼 Long 출력에서 특정 feature_id의 trade_date 인덱스 value 시리즈를 추출한다."""
     sub = out.loc[out["feature_id"] == feature_id]
     return sub.set_index("trade_date")["value"]
+
+
+def _extract_feature_avail(out: pd.DataFrame, feature_id: str) -> pd.Series:
+    """5컬럼 Long 출력에서 특정 feature_id의 trade_date 인덱스 available_at 시리즈를 추출한다."""
+    sub = out.loc[out["feature_id"] == feature_id]
+    return sub.set_index("trade_date")["available_at"]
 
 
 def _make_indicator(
@@ -67,6 +73,7 @@ def test_declarative_indicators_three_ops_hand_calc_safety_and_fail_fast() -> No
         {
             "trade_date": market_dates,
             "job_id": ["fut_asset"] * 7,
+            "available_at": [d + pd.Timedelta(hours=16) for d in market_dates],  # intraday_range·ratio_minus_one 비자정 가용시각 전파 검증
             "open": [100.0, 100.0, 1e-12, 100.0, 100.0, 100.0, 100.0],  # 2행: 극소 분모(<=1e-8) 격리
             "high": [110.0, 100.0, 105.0, 95.0, 120.0, 110.0, 110.0],  # 1행: high==low, 3행: high<low(역전)
             "low": [90.0, 100.0, 95.0, 105.0, 100.0, 90.0, 90.0],
@@ -144,30 +151,37 @@ def test_declarative_indicators_three_ops_hand_calc_safety_and_fail_fast() -> No
         indicators=indicators,
     )
 
-    # 검증 (Assert) — 입력 원본 불변, 4컬럼 스키마·정렬·비유한 제거, 3종 연산 손계산 및 미지원 연산 Fail-Fast
+    # 검증 (Assert) — 입력 원본 불변, 5컬럼(available_at 포함) 스키마·정렬·비유한 제거, 3종 연산 손계산 및 미지원 연산 Fail-Fast
     pd.testing.assert_frame_equal(macro_df, macro_backup)
     pd.testing.assert_frame_equal(market_df, market_backup)
+    assert len(out.columns) == 5
     assert tuple(out.columns) == CROSS_DOMAIN_OUTPUT_COLS
     assert out["trade_date"].dtype == np.dtype("datetime64[ns]")
+    assert out["available_at"].dtype == np.dtype("datetime64[ns]")
+    assert out["available_at"].dt.tz is None
     assert out["value"].dtype == np.dtype("float64")
     assert out["value"].notna().all() and np.isfinite(out["value"]).all()
     expected_sorted = out.sort_values(["trade_date", "feature_id"], kind="mergesort").reset_index(drop=True)
     pd.testing.assert_frame_equal(out, expected_sorted)
 
-    # spread: 음수(-1.0)·0.0 보존, NaN·Inf 날짜 제거
+    # spread: 음수(-1.0)·0.0 보존, NaN·Inf 날짜 제거 및 available_at 미보유 시 trade_date 자정 폴백
     spread_s = _extract_feature_series(out, "rate_spread")
     assert list(spread_s.index) == list(dates[:3])
     np.testing.assert_allclose(spread_s.to_numpy(), [-1.0, 0.0, 1.5])
+    assert list(_extract_feature_avail(out, "rate_spread")) == list(dates[:3])
     # 캐시 재사용 역방향 spread 일치 검증
     rev_spread_s = _extract_feature_series(out, "rate_spread_cached")
     np.testing.assert_allclose(rev_spread_s.to_numpy(), [1.0, 0.0, -1.5])
 
-    # ratio_minus_one: 우항(close <= 0, 1e-12) 및 좌항(futures_prev_open <= 0, 5~6행) 격리 후 정상 2건만 산출
+    # ratio_minus_one: 우항(close <= 0, 1e-12) 및 좌항(futures_prev_open <= 0, 5~6행) 격리 후 정상 2건 + 16:00 전파
     basis_s = _extract_feature_series(out, "fut_basis")
     assert list(basis_s.index) == [market_dates[0], market_dates[4]]
     np.testing.assert_allclose(basis_s.to_numpy(), [0.05, 0.25])
+    assert list(_extract_feature_avail(out, "fut_basis")) == [
+        d + pd.Timedelta(hours=16) for d in basis_s.index
+    ]
 
-    # intraday_range: high==low(0.0) 보존, open<=1e-8 및 high<low 역전 시세 제거
+    # intraday_range: high==low(0.0) 보존, open<=1e-8 및 high<low 역전 시세 제거, 원본 left_avail(16:00) 전파
     range_s = _extract_feature_series(out, "fut_range")
     assert list(range_s.index) == [
         market_dates[0],
@@ -177,6 +191,9 @@ def test_declarative_indicators_three_ops_hand_calc_safety_and_fail_fast() -> No
         market_dates[6],
     ]
     np.testing.assert_allclose(range_s.to_numpy(), [0.2, 0.0, 0.2, 0.2, 0.2])
+    assert list(_extract_feature_avail(out, "fut_range")) == [
+        d + pd.Timedelta(hours=16) for d in range_s.index
+    ]
 
     # 원천·분모 누락 및 비겹침 날짜 지표 안전 생략, category 메타데이터 일치
     assert "missing_operand" not in set(out["feature_id"])
@@ -344,14 +361,15 @@ def test_nasdaq_kospi_lag_return_asynchronous_holidays_and_zero_lookahead() -> N
     base_market = pd.DataFrame(
         {
             "trade_date": list(nasdaq_dates) + list(kospi_dates),
-            "job_id": ["kis_nasdaq_daily"] * len(nasdaq_dates) + ["kis_kospi_daily"] * len(kospi_dates),
+            "job_id": ["kis_nasdaq_composite_daily"] * len(nasdaq_dates)
+            + ["kis_kospi_daily"] * len(kospi_dates),
             "close": nasdaq_closes + kospi_closes,
         }
     )
     # 동일일/미래 NASDAQ(2025-01-21) 종가를 10배 급등시킨 반사실(Counterfactual) 입력
     shocked_market = base_market.copy()
     shocked_market.loc[
-        (shocked_market["job_id"] == "kis_nasdaq_daily")
+        (shocked_market["job_id"] == "kis_nasdaq_composite_daily")
         & (shocked_market["trade_date"] == pd.Timestamp("2025-01-21")),
         "close",
     ] = 1_210.0
@@ -363,7 +381,7 @@ def test_nasdaq_kospi_lag_return_asynchronous_holidays_and_zero_lookahead() -> N
             pd.DataFrame(
                 {
                     "trade_date": pd.to_datetime(["2025-01-23", "2025-01-23"]),
-                    "job_id": ["kis_nasdaq_daily", "kis_kospi_daily"],
+                    "job_id": ["kis_nasdaq_composite_daily", "kis_kospi_daily"],
                     "close": [0.0, -5.0],
                 }
             ),
@@ -375,11 +393,11 @@ def test_nasdaq_kospi_lag_return_asynchronous_holidays_and_zero_lookahead() -> N
     kospi_before_us = pd.DataFrame(
         {
             "trade_date": list(nasdaq_dates) + list(pd.to_datetime(["2025-01-15", "2025-01-16"])),
-            "job_id": ["kis_nasdaq_daily"] * 3 + ["kis_kospi_daily"] * 2,
+            "job_id": ["kis_nasdaq_composite_daily"] * 3 + ["kis_kospi_daily"] * 2,
             "close": [100.0, 110.0, 121.0, 200.0, 205.0],
         }
     )
-    nasdaq_only = base_market.loc[base_market["job_id"] == "kis_nasdaq_daily"].copy()
+    nasdaq_only = base_market.loc[base_market["job_id"] == "kis_nasdaq_composite_daily"].copy()
 
     # 독립 손계산 오라클: 엄격 과거(t_US < t_KR) 직전 미국 거래일 로그수익률 - 당일 한국 로그수익률
     us_ret_jan17 = math.log(110.0 / 100.0)
@@ -444,9 +462,34 @@ def test_btc_nasdaq_correlation_20d_aligns_365d_calendar_and_handles_edge_cases(
     btc_custom_map = dict(zip(us_days, btc_custom_on_us, strict=True))
     btc_custom_close = [btc_custom_map.get(d, 70_000_000.0) for d in all_days]
 
-    market_df = pd.DataFrame({"trade_date": us_days, "job_id": ["kis_nasdaq_daily"] * len(us_days), "close": nasdaq_close})
-    crypto_sync_df = pd.DataFrame({"trade_date": all_days, "job_id": ["upbit_krw_btc_daily"] * len(all_days), "close": btc_sync_close})
-    crypto_custom_df = pd.DataFrame({"trade_date": all_days, "job_id": ["upbit_krw_btc_daily"] * len(all_days), "close": btc_custom_close})
+    market_df = pd.DataFrame(
+        {
+            "trade_date": us_days,
+            "job_id": ["kis_nasdaq_composite_daily"] * len(us_days),
+            "close": nasdaq_close,
+            "available_at": [d + pd.Timedelta(days=1, hours=6) for d in us_days],
+        }
+    )
+    crypto_sync_df = pd.DataFrame(
+        {
+            "trade_date": all_days,
+            "job_id": ["upbit_krw_btc_daily"] * len(all_days),
+            "close": btc_sync_close,
+            "available_at": [d + pd.Timedelta(days=1, hours=9) for d in all_days],
+        }
+    )
+    # 마지막 공통 거래일에 NASDAQ 가용 시각이 지연된 경우 max(avail) 전파 검증
+    nasdaq_delayed_avail = [d + pd.Timedelta(days=1, hours=6) for d in us_days]
+    nasdaq_delayed_avail[-1] = us_days[-1] + pd.Timedelta(days=1, hours=12)
+    market_delayed_df = market_df.assign(available_at=nasdaq_delayed_avail)
+    crypto_custom_df = pd.DataFrame(
+        {
+            "trade_date": all_days,
+            "job_id": ["upbit_krw_btc_daily"] * len(all_days),
+            "close": btc_custom_close,
+            "available_at": [d + pd.Timedelta(days=1, hours=9) for d in all_days],
+        }
+    )
 
     # 경계 케이스: 공통 거래일 부족(10일 < 21일), 완전 비겹침(주말 BTC vs 평일 NASDAQ)
     crypto_short_df = crypto_sync_df.iloc[:12].copy()
@@ -462,27 +505,32 @@ def test_btc_nasdaq_correlation_20d_aligns_365d_calendar_and_handles_edge_cases(
 
     # 실행 (Act)
     sync_out = compute_cross_domain_features({"market": market_df, "crypto": crypto_sync_df})
-    custom_out = compute_cross_domain_features({"market": market_df, "crypto": crypto_custom_df})
+    custom_out = compute_cross_domain_features({"market": market_delayed_df, "crypto": crypto_custom_df})
     reversed_custom_out = compute_cross_domain_features(
         {
-            "market": market_df.iloc[::-1].reset_index(drop=True),
+            "market": market_delayed_df.iloc[::-1].reset_index(drop=True),
             "crypto": crypto_custom_df.iloc[::-1].reset_index(drop=True),
         }
     )
     short_out = compute_cross_domain_features({"market": market_df, "crypto": crypto_short_df})
     disjoint_out = compute_cross_domain_features({"market": market_df, "crypto": crypto_disjoint_df})
 
-    # 검증 (Assert) — 주말 노이즈 격리(참 상관 1.0 복원), 비자명 상관 손계산·역순 입력 불변성, 부족/비겹침 안전 생략
+    # 검증 (Assert) — 주말 노이즈 격리(참 상관 1.0 복원), max(avail) 전파, 비자명 상관 손계산, 부족/비겹침 안전 생략
     sync_corr = _extract_feature_series(sync_out, "btc_nasdaq_correlation_20d")
+    sync_avail = _extract_feature_avail(sync_out, "btc_nasdaq_correlation_20d")
     assert set(sync_out.loc[sync_out["feature_id"] == "btc_nasdaq_correlation_20d", "category"]) == {
         "cross_correlation"
     }
     assert list(sync_corr.index) == list(us_days[20:])
     np.testing.assert_allclose(sync_corr.to_numpy(), np.ones(len(us_days) - 20), atol=1e-12)
+    assert list(sync_avail) == [d + pd.Timedelta(days=1, hours=9) for d in us_days[20:]]
 
     pd.testing.assert_frame_equal(reversed_custom_out, custom_out)
     custom_corr = _extract_feature_series(custom_out, "btc_nasdaq_correlation_20d")
+    custom_avail = _extract_feature_avail(custom_out, "btc_nasdaq_correlation_20d")
     assert custom_corr.iloc[-1] == pytest.approx(expected_last_corr, rel=1e-11, abs=1e-12)
+    assert custom_avail.iloc[-2] == us_days[-2] + pd.Timedelta(days=1, hours=9)  # btc(09:00) > nasdaq(06:00)
+    assert custom_avail.iloc[-1] == us_days[-1] + pd.Timedelta(days=1, hours=12)  # nasdaq 지연(12:00) > btc(09:00)
 
     assert "btc_nasdaq_correlation_20d" not in set(short_out["feature_id"])
     assert "btc_nasdaq_correlation_20d" not in set(disjoint_out["feature_id"])
@@ -566,8 +614,496 @@ def test_calendar_features_boundaries_mixed_inputs_and_empty_domains() -> None:
     assert month_cos.loc[pd.Timestamp("2025-12-31")] == pytest.approx(1.0, abs=1e-12)
     assert is_qe.loc[pd.Timestamp("2025-12-31")] == pytest.approx(1.0)
 
-    # 2) 전 도메인 빈/무효 입력은 표준 4컬럼 빈 DataFrame 반환
+    # 2) 전 도메인 빈/무효 입력은 표준 5컬럼 빈 DataFrame 반환
     assert empty_out.empty
     assert tuple(empty_out.columns) == CROSS_DOMAIN_OUTPUT_COLS
     assert empty_out["trade_date"].dtype == np.dtype("datetime64[ns]")
+    assert empty_out["available_at"].dtype == np.dtype("datetime64[ns]")
     assert empty_out["value"].dtype == np.dtype("float64")
+    pd.testing.assert_series_equal(out["available_at"], out["trade_date"], check_names=False)
+
+
+# ==============================================================================
+# 7. 이종 시차 시장 엄격 인과 asof 매칭(kr_us_10y_spread · 한미 금리차 · NASDAQ-KOSPI)
+# ==============================================================================
+def test_cross_domain_causal_asof_alignment_for_cross_timezone_markets_and_zero_lookahead() -> None:
+    # 준비 (Arrange) — 1) 선언적 kr_us_10y_spread(미국 휴장 NaN 포함)  2) 한미 금리차 20d  3) NASDAQ-KOSPI available_at 경로
+    kr_dates = pd.to_datetime(["2025-01-16", "2025-01-17", "2025-01-20", "2025-01-21", "2025-01-22"])
+    kr_avail = [d + pd.Timedelta(hours=16) for d in kr_dates]
+    us_dates = pd.to_datetime(["2025-01-16", "2025-01-17", "2025-01-20", "2025-01-21"])
+    us_avail = [d + pd.Timedelta(days=1, hours=6) for d in us_dates]
+
+    # 2025-01-20 미국 국채는 공휴일 NaN -> drop_na_right=True로 직전 유효(01-17) 유지 검증
+    kr_10y_vals = [3.10, 3.20, 3.25, 3.30, 3.35]
+    us_10y_vals = [4.10, 4.30, np.nan, 4.50]
+
+    # 동시 가용 경계(available_at_right == available_at_left) 검증용 지연 asia 우항(T-1 -> T 16:00 KST)
+    same_ts_right_dates = pd.to_datetime(["2025-01-16", "2025-01-17", "2025-01-20", "2025-01-21"])
+    same_ts_right_avail = [d + pd.Timedelta(hours=16) for d in kr_dates[1:]]  # 정확히 좌항 01-17~01-22 16:00과 동시 가용
+    same_ts_right_vals = [1.00, 2.00, 3.00, 4.00]
+
+    # 한미 기준금리 20일 모멘텀용 24거래일(asia T 16:00 vs global T+1 06:00)
+    rate_dates = pd.bdate_range("2025-02-03", periods=24)
+    rate_idx = np.arange(24, dtype=np.float64)
+    bok_vals = 3.00 + 0.01 * rate_idx + 0.002 * (rate_idx**2)
+    fed_vals = 4.50 - 0.02 * rate_idx
+
+    macro_df = pd.concat(
+        [
+            pd.DataFrame(
+                {
+                    "trade_date": kr_dates,
+                    "job_id": ["ecos_kr_10y"] * len(kr_dates),
+                    "value": kr_10y_vals,
+                    "available_at": kr_avail,
+                }
+            ),
+            pd.DataFrame(
+                {
+                    "trade_date": us_dates,
+                    "job_id": ["fred_us_10y"] * len(us_dates),
+                    "value": us_10y_vals,
+                    "available_at": us_avail,
+                }
+            ),
+            pd.DataFrame(
+                {
+                    "trade_date": same_ts_right_dates,
+                    "job_id": ["ecos_lag1_asia_right"] * len(same_ts_right_dates),
+                    "value": same_ts_right_vals,
+                    "available_at": same_ts_right_avail,
+                }
+            ),
+            pd.DataFrame(
+                {
+                    "trade_date": us_dates,
+                    "job_id": ["fred_all_nan"] * len(us_dates),
+                    "value": [np.nan] * len(us_dates),
+                    "available_at": us_avail,
+                }
+            ),
+            pd.DataFrame(
+                {
+                    "trade_date": pd.to_datetime(["2025-01-22"]),
+                    "job_id": ["fred_late_only"],
+                    "value": [4.90],
+                    "available_at": [pd.Timestamp("2025-01-23 06:00:00")],
+                }
+            ),
+            pd.DataFrame(
+                {
+                    "trade_date": rate_dates,
+                    "job_id": ["ecos_bok_base_rate_daily"] * len(rate_dates),
+                    "value": bok_vals,
+                    "available_at": [d + pd.Timedelta(hours=16) for d in rate_dates],
+                }
+            ),
+            pd.DataFrame(
+                {
+                    "trade_date": rate_dates,
+                    "job_id": ["fred_us_base_rate_daily"] * len(rate_dates),
+                    "value": fed_vals,
+                    "available_at": [d + pd.Timedelta(days=1, hours=6) for d in rate_dates],
+                }
+            ),
+        ],
+        ignore_index=True,
+    )
+
+    # NASDAQ-KOSPI available_at 보유 인과 매핑용 시세:
+    # 미국 01-20 휴장 + 유효 수익률 이후 중반 날짜(01-22)에 결측 종가(available_at 유효) 배치해 drop_na_right=False 검증
+    nasdaq_dates = pd.to_datetime(["2025-01-16", "2025-01-17", "2025-01-21", "2025-01-22"])
+    nasdaq_closes = [100.0, 110.0, 121.0, np.nan]
+    kospi_dates = pd.to_datetime(
+        ["2025-01-16", "2025-01-17", "2025-01-20", "2025-01-21", "2025-01-22", "2025-01-23"]
+    )
+    kospi_closes = [200.0, 204.0, 210.0, 214.2, 220.0, 224.4]
+    market_df = pd.DataFrame(
+        {
+            "trade_date": list(nasdaq_dates) + list(kospi_dates),
+            "job_id": ["kis_nasdaq_composite_daily"] * len(nasdaq_dates)
+            + ["kis_kospi_daily"] * len(kospi_dates),
+            "close": nasdaq_closes + kospi_closes,
+            "available_at": [d + pd.Timedelta(days=1, hours=6) for d in nasdaq_dates]
+            + [d + pd.Timedelta(hours=16) for d in kospi_dates],
+        }
+    )
+
+    # 반사실 변조 입력: 당일 01-21 미국 10Y·NASDAQ 및 마지막 날 fed 금리를 극단값으로 충격
+    shocked_macro = macro_df.copy()
+    shocked_macro.loc[
+        (shocked_macro["job_id"] == "fred_us_10y")
+        & (shocked_macro["trade_date"] == pd.Timestamp("2025-01-21")),
+        "value",
+    ] = 500.0
+    shocked_macro.loc[
+        (shocked_macro["job_id"] == "fred_us_base_rate_daily")
+        & (shocked_macro["trade_date"] == rate_dates[-1]),
+        "value",
+    ] = 999.0
+    shocked_market = market_df.copy()
+    shocked_market.loc[
+        (shocked_market["job_id"] == "kis_nasdaq_composite_daily")
+        & (shocked_market["trade_date"] == pd.Timestamp("2025-01-21")),
+        "close",
+    ] = 1_210.0
+
+    indicators = {
+        "kr_us_10y_spread": _make_indicator(
+            category="yield_spread",
+            operation="spread",
+            left_job="ecos_kr_10y",
+            left_col="value",
+            right_job="fred_us_10y",
+            right_col="value",
+        ),
+        "kr_same_timestamp_lag_spread": _make_indicator(
+            category="yield_spread",
+            operation="spread",
+            left_job="ecos_kr_10y",
+            left_col="value",
+            right_job="ecos_lag1_asia_right",
+            right_col="value",
+        ),
+        "kr_vs_all_nan_us": _make_indicator(
+            category="yield_spread",
+            operation="spread",
+            left_job="ecos_kr_10y",
+            left_col="value",
+            right_job="fred_all_nan",
+            right_col="value",
+        ),
+        "kr_vs_late_us": _make_indicator(
+            category="yield_spread",
+            operation="spread",
+            left_job="ecos_kr_10y",
+            left_col="value",
+            right_job="fred_late_only",
+            right_col="value",
+        ),
+    }
+
+    # 독립 손계산 오라클
+    exp_kr_us_dates = pd.to_datetime(["2025-01-17", "2025-01-20", "2025-01-21", "2025-01-22"])
+    exp_kr_us_vals = [
+        3.20 - 4.10,  # 01-17 KR(16:00) - 01-16 US(01-17 06:00)
+        3.25 - 4.30,  # 01-20 KR(16:00) - 01-17 US(01-18 06:00)
+        3.30 - 4.30,  # 01-21 KR(16:00) - 01-20 US가 NaN이므로 직전 유효 01-17 US 유지
+        3.35 - 4.50,  # 01-22 KR(16:00) - 01-21 US(01-22 06:00)
+    ]
+    exp_same_ts_vals = [
+        3.20 - 1.00,  # 01-17 16:00 == right 01-16(avail 01-17 16:00) 동시 가용 경계 매칭
+        3.25 - 2.00,  # 01-20 16:00 == right 01-17(avail 01-20 16:00)
+        3.30 - 3.00,  # 01-21 16:00 == right 01-20(avail 01-21 16:00)
+        3.35 - 4.00,  # 01-22 16:00 == right 01-21(avail 01-22 16:00)
+    ]
+    causal_rate_spread = np.array([bok_vals[i] - fed_vals[i - 1] for i in range(1, 24)])
+    exp_rate_mom = causal_rate_spread[20:] - causal_rate_spread[:3]
+
+    us_ret_17 = math.log(110.0 / 100.0)
+    us_ret_21 = math.log(121.0 / 110.0)
+    exp_lag_vals = [
+        us_ret_17 - math.log(210.0 / 204.0),  # 01-20 KR - 01-17 US
+        us_ret_17 - math.log(214.2 / 210.0),  # 01-21 KR - 01-17 US(당일 US 미사용)
+        us_ret_21 - math.log(220.0 / 214.2),  # 01-22 KR - 01-21 US
+    ]
+
+    # 실행 (Act)
+    out = compute_cross_domain_features({"macro": macro_df, "market": market_df}, indicators=indicators)
+    shocked_out = compute_cross_domain_features(
+        {"macro": shocked_macro, "market": shocked_market}, indicators=indicators
+    )
+
+    # 검증 (Assert) — 1) kr_us_10y_spread 및 동시 가용 경계(avail_right == avail_left) 손계산·반사실 불변
+    kr_us = _extract_feature_series(out, "kr_us_10y_spread")
+    kr_us_avail = _extract_feature_avail(out, "kr_us_10y_spread")
+    assert list(kr_us.index) == list(exp_kr_us_dates)
+    np.testing.assert_allclose(kr_us.to_numpy(), exp_kr_us_vals)
+    assert list(kr_us_avail) == [d + pd.Timedelta(hours=16) for d in exp_kr_us_dates]
+
+    same_ts = _extract_feature_series(out, "kr_same_timestamp_lag_spread")
+    same_ts_avail = _extract_feature_avail(out, "kr_same_timestamp_lag_spread")
+    assert list(same_ts.index) == list(exp_kr_us_dates)
+    np.testing.assert_allclose(same_ts.to_numpy(), exp_same_ts_vals)
+    assert list(same_ts_avail) == [d + pd.Timedelta(hours=16) for d in exp_kr_us_dates]
+
+    shocked_kr_us = _extract_feature_series(shocked_out, "kr_us_10y_spread")
+    assert shocked_kr_us.loc[pd.Timestamp("2025-01-21")] == pytest.approx(
+        kr_us.loc[pd.Timestamp("2025-01-21")], abs=0.0
+    )
+    assert shocked_kr_us.loc[pd.Timestamp("2025-01-22")] == pytest.approx(3.35 - 500.0)
+    assert "kr_vs_all_nan_us" not in set(out["feature_id"])
+    assert "kr_vs_late_us" not in set(out["feature_id"])
+
+    # 2) korea_us_rate_diff_momentum_20d 엄격 인과 asof 손계산·반사실 불변·available_at 전파
+    rate_mom = _extract_feature_series(out, "korea_us_rate_diff_momentum_20d")
+    rate_mom_avail = _extract_feature_avail(out, "korea_us_rate_diff_momentum_20d")
+    assert list(rate_mom.index) == list(rate_dates[21:])
+    np.testing.assert_allclose(rate_mom.to_numpy(), exp_rate_mom)
+    assert list(rate_mom_avail) == [d + pd.Timedelta(hours=16) for d in rate_dates[21:]]
+    shocked_rate_mom = _extract_feature_series(shocked_out, "korea_us_rate_diff_momentum_20d")
+    pd.testing.assert_series_equal(shocked_rate_mom, rate_mom)
+
+    # 3) nasdaq_kospi_lag_return_1d available_at 인과 경로 손계산·반사실 불변·중반 결측 시 과거 수익률 오염 차단(drop_na_right=False)
+    lag_s = _extract_feature_series(out, "nasdaq_kospi_lag_return_1d")
+    lag_avail = _extract_feature_avail(out, "nasdaq_kospi_lag_return_1d")
+    exp_lag_dates = pd.to_datetime(["2025-01-20", "2025-01-21", "2025-01-22"])
+    assert list(lag_s.index) == list(exp_lag_dates)
+    assert pd.Timestamp("2025-01-23") not in lag_s.index  # 01-22 결측 종가(avail 유효) -> 01-23 제외(01-21 수익률 재사용 금지)
+    np.testing.assert_allclose(lag_s.to_numpy(), exp_lag_vals)
+    assert list(lag_avail) == [d + pd.Timedelta(hours=16) for d in exp_lag_dates]
+
+    shocked_lag = _extract_feature_series(shocked_out, "nasdaq_kospi_lag_return_1d")
+    assert shocked_lag.loc[pd.Timestamp("2025-01-21")] == pytest.approx(
+        lag_s.loc[pd.Timestamp("2025-01-21")], abs=0.0
+    )
+    assert shocked_lag.loc[pd.Timestamp("2025-01-22")] > lag_s.loc[pd.Timestamp("2025-01-22")]
+
+
+# ==============================================================================
+# 8. 공통 trade_date 미존재 이종 시차 asof vs 동일 시차 차단 · 1:1 max(avail) 전파
+# ==============================================================================
+def test_cross_domain_disjoint_dates_asof_vs_same_lag_blocking_and_max_avail_propagation() -> None:
+    # 준비 (Arrange) — 공통 날짜 부재 3조합(단기 KR/US, 토요일 월간 vs 평일 일간, 동일 시차 불일치) + 동일 시차 1:1 max(avail)
+    macro_df = pd.concat(
+        [
+            # A) 단기 KR/US: KR 04-02(avail 04-02 16:00, lag 16h) vs US 04-01(avail 04-02 06:00, lag 30h)
+            pd.DataFrame(
+                {
+                    "trade_date": [pd.Timestamp("2026-04-02")],
+                    "job_id": ["short_kr"],
+                    "value": [3.50],
+                    "available_at": [pd.Timestamp("2026-04-02 16:00:00")],
+                }
+            ),
+            pd.DataFrame(
+                {
+                    "trade_date": [pd.Timestamp("2026-04-01")],
+                    "job_id": ["short_us"],
+                    "value": [4.20],
+                    "available_at": [pd.Timestamp("2026-04-02 06:00:00")],
+                }
+            ),
+            # B) 동일 시차 불일치 날짜: KR_B 04-01(avail 04-01 16:00, lag 16h) -> short_kr(lag 16h)와 시차 동일 -> 차단 필수
+            pd.DataFrame(
+                {
+                    "trade_date": [pd.Timestamp("2026-04-01")],
+                    "job_id": ["same_lag_kr_prev"],
+                    "value": [3.10],
+                    "available_at": [pd.Timestamp("2026-04-01 16:00:00")],
+                }
+            ),
+            # C) 토요일 말일 월간(2026-02-28 토, avail 03-15 09:00) vs 평일 일간(2026-05-15 금, avail 05-15 16:00)
+            pd.DataFrame(
+                {
+                    "trade_date": [pd.Timestamp("2026-05-15")],
+                    "job_id": ["daily_kr_rate"],
+                    "value": [3.40],
+                    "available_at": [pd.Timestamp("2026-05-15 16:00:00")],
+                }
+            ),
+            pd.DataFrame(
+                {
+                    "trade_date": [pd.Timestamp("2026-02-28")],
+                    "job_id": ["monthly_sat_cpi"],
+                    "value": [2.10],
+                    "available_at": [pd.Timestamp("2026-03-15 09:00:00")],
+                }
+            ),
+            # D) 동일 시차 1:1 매칭(us_yield_spread_10y_2y) + 한쪽 NaT/미보유 available_at 폴백 경로
+            pd.DataFrame(
+                {
+                    "trade_date": pd.to_datetime(["2026-04-06", "2026-04-07", "2026-04-08"]),
+                    "job_id": ["us_10y_same_lag"] * 3,
+                    "value": [4.50, 4.60, 4.70],
+                    "available_at": [
+                        pd.Timestamp("2026-04-07 07:00:00"),  # left > right -> left(07:00) 선택
+                        pd.Timestamp("2026-04-08 06:00:00"),  # left == right -> 06:00
+                        pd.NaT,  # left NaT -> right(06:00) 보존
+                    ],
+                }
+            ),
+            pd.DataFrame(
+                {
+                    "trade_date": pd.to_datetime(["2026-04-06", "2026-04-07", "2026-04-08"]),
+                    "job_id": ["us_2y_same_lag"] * 3,
+                    "value": [4.00, 4.05, 4.10],
+                    "available_at": [
+                        pd.Timestamp("2026-04-07 06:00:00"),
+                        pd.Timestamp("2026-04-08 06:00:00"),
+                        pd.Timestamp("2026-04-09 06:00:00"),
+                    ],
+                }
+            ),
+            # 전량 NaT available_at(3거래일) -> _lookup_domain_series에서 avail_series=None 정규화 및 부분 NaT trade_date 폴백 검증
+            pd.DataFrame(
+                {
+                    "trade_date": pd.to_datetime(["2026-04-06", "2026-04-07", "2026-04-08"]),
+                    "job_id": ["all_nat_avail_job"] * 3,
+                    "value": [1.00, 1.00, 1.00],
+                    "available_at": [pd.NaT, pd.NaT, pd.NaT],
+                }
+            ),
+            # 엇갈린 NaN으로 aligned_left - aligned_right가 전량 NaN -> spread.empty 분기 검증
+            pd.DataFrame(
+                {
+                    "trade_date": pd.to_datetime(["2026-04-06", "2026-04-07"]),
+                    "job_id": ["fred_us_treasury_10y_daily"] * 2,
+                    "value": [4.50, np.nan],
+                    "available_at": [
+                        pd.Timestamp("2026-04-07 06:00:00"),
+                        pd.Timestamp("2026-04-08 06:00:00"),
+                    ],
+                }
+            ),
+            pd.DataFrame(
+                {
+                    "trade_date": pd.to_datetime(["2026-04-06", "2026-04-07"]),
+                    "job_id": ["fred_us_treasury_2y_daily"] * 2,
+                    "value": [np.nan, 4.00],
+                    "available_at": [
+                        pd.Timestamp("2026-04-07 06:00:00"),
+                        pd.Timestamp("2026-04-08 06:00:00"),
+                    ],
+                }
+            ),
+        ],
+        ignore_index=True,
+    )
+
+    indicators = {
+        "disjoint_kr_us_spread": _make_indicator(
+            category="yield_spread",
+            operation="spread",
+            left_job="short_kr",
+            left_col="value",
+            right_job="short_us",
+            right_col="value",
+        ),
+        "disjoint_same_lag_blocked": _make_indicator(
+            category="yield_spread",
+            operation="spread",
+            left_job="short_kr",
+            left_col="value",
+            right_job="same_lag_kr_prev",
+            right_col="value",
+        ),
+        "disjoint_daily_vs_sat_monthly": _make_indicator(
+            category="real_rate",
+            operation="spread",
+            left_job="daily_kr_rate",
+            left_col="value",
+            right_job="monthly_sat_cpi",
+            right_col="value",
+        ),
+        "us_yield_spread_10y_2y": _make_indicator(
+            category="yield_spread",
+            operation="spread",
+            left_job="us_10y_same_lag",
+            left_col="value",
+            right_job="us_2y_same_lag",
+            right_col="value",
+        ),
+        "left_avail_none_spread": _make_indicator(
+            category="yield_spread",
+            operation="spread",
+            left_job="all_nat_avail_job",
+            left_col="value",
+            right_job="us_10y_same_lag",
+            right_col="value",
+        ),
+        "right_avail_none_spread": _make_indicator(
+            category="yield_spread",
+            operation="spread",
+            left_job="us_10y_same_lag",
+            left_col="value",
+            right_job="all_nat_avail_job",
+            right_col="value",
+        ),
+    }
+
+    # 실행 (Act)
+    out = compute_cross_domain_features({"macro": macro_df}, indicators=indicators)
+
+    # 검증 (Assert) — 이종 시차 공통 날짜 부재 시 asof 발동, 동일 시차 불일치 날짜 차단, 1:1 max(avail) 전파
+    disjoint_kr_us = _extract_feature_series(out, "disjoint_kr_us_spread")
+    assert list(disjoint_kr_us.index) == [pd.Timestamp("2026-04-02")]
+    assert disjoint_kr_us.iloc[0] == pytest.approx(3.50 - 4.20)
+    assert _extract_feature_avail(out, "disjoint_kr_us_spread").iloc[0] == pd.Timestamp(
+        "2026-04-02 16:00:00"
+    )
+
+    disjoint_monthly = _extract_feature_series(out, "disjoint_daily_vs_sat_monthly")
+    assert list(disjoint_monthly.index) == [pd.Timestamp("2026-05-15")]
+    assert disjoint_monthly.iloc[0] == pytest.approx(3.40 - 2.10)
+    assert _extract_feature_avail(out, "disjoint_daily_vs_sat_monthly").iloc[0] == pd.Timestamp(
+        "2026-05-15 16:00:00"
+    )
+
+    assert "disjoint_same_lag_blocked" not in set(out["feature_id"])
+    assert "us_yield_spread_change_20d" not in set(out["feature_id"])
+
+    us_spread = _extract_feature_series(out, "us_yield_spread_10y_2y")
+    us_spread_avail = _extract_feature_avail(out, "us_yield_spread_10y_2y")
+    np.testing.assert_allclose(us_spread.to_numpy(), [0.50, 0.55, 0.60])
+    assert list(us_spread_avail) == list(
+        pd.to_datetime(["2026-04-07 07:00:00", "2026-04-08 06:00:00", "2026-04-09 06:00:00"])
+    )
+
+    # 한쪽 avail None + 타측 부분 NaT 셀(04-08) -> _build_long_feature_frame에서 trade_date 자정(04-08 00:00) 폴백 검증
+    expected_partial_fallback_avail = list(
+        pd.to_datetime(["2026-04-07 07:00:00", "2026-04-08 06:00:00", "2026-04-08 00:00:00"])
+    )
+    assert list(_extract_feature_avail(out, "left_avail_none_spread")) == expected_partial_fallback_avail
+    assert list(_extract_feature_avail(out, "right_avail_none_spread")) == expected_partial_fallback_avail
+
+
+# ==============================================================================
+# 9. 달력 축 3단계 우선순위 (kis_kospi_daily -> 비-crypto -> 전체 합집합 폴백)
+# ==============================================================================
+def test_cross_domain_calendar_axis_three_tier_priority() -> None:
+    # 준비 (Arrange) — 서로 다른 거래일 축을 가진 KOSPI, NASDAQ, equity, crypto 프레임
+    kospi_dates = pd.to_datetime(["2026-05-04", "2026-05-05"])
+    nasdaq_dates = pd.to_datetime(["2026-05-04", "2026-05-05", "2026-05-06"])
+    equity_dates = pd.to_datetime(["2026-05-07"])
+    crypto_dates = pd.to_datetime(["2026-05-09", "2026-05-10"])  # 주말(토·일)
+
+    market_with_kospi = pd.DataFrame(
+        {
+            "trade_date": list(kospi_dates) + list(nasdaq_dates),
+            "job_id": ["kis_kospi_daily"] * 2 + ["kis_nasdaq_composite_daily"] * 3,
+            "close": [2500.0, 2510.0, 16000.0, 16100.0, 16200.0],
+        }
+    )
+    equity_df = pd.DataFrame(
+        {"trade_date": equity_dates, "job_id": ["kis_005930_daily"], "close": [70000.0]}
+    )
+    crypto_df = pd.DataFrame(
+        {
+            "trade_date": crypto_dates,
+            "job_id": ["upbit_krw_btc_daily"] * 2,
+            "close": [90000.0, 91000.0],
+        }
+    )
+
+    # 실행 (Act) — 1순위(KOSPI 존재), 2순위(KOSPI 부재 + 비-crypto 존재), 3순위(crypto 단독)
+    tier1_out = compute_cross_domain_features(
+        {"market": market_with_kospi, "equity": equity_df, "crypto": crypto_df}
+    )
+    tier2_out = compute_cross_domain_features({"equity": equity_df, "crypto": crypto_df})
+    tier3_out = compute_cross_domain_features({"crypto": crypto_df})
+
+    # 검증 (Assert) — 각 우선순위 단계별 달력 거래일 축 및 available_at == trade_date(자정) 일치
+    tier1_cal = tier1_out.loc[tier1_out["feature_id"] == "month_sin"]
+    tier2_cal = tier2_out.loc[tier2_out["feature_id"] == "month_sin"]
+    tier3_cal = tier3_out.loc[tier3_out["feature_id"] == "month_sin"]
+
+    assert list(tier1_cal["trade_date"]) == list(kospi_dates)
+    assert list(tier2_cal["trade_date"]) == list(equity_dates)
+    assert list(tier3_cal["trade_date"]) == list(crypto_dates)
+    for cal_df in (tier1_cal, tier2_cal, tier3_cal):
+        pd.testing.assert_series_equal(
+            cal_df["available_at"].reset_index(drop=True),
+            cal_df["trade_date"].reset_index(drop=True),
+            check_names=False,
+        )

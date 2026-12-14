@@ -25,6 +25,8 @@ from src.exceptions import (
     ConfigurationError,
     LoaderError,
     LoaderValidationError,
+    S3UploadError,
+    ZstdCompressionError,
 )
 from src.loader.loader_service import LoaderService
 from src.loader.providers.s3_parquet_loader import (
@@ -46,11 +48,19 @@ def _dummy_s3_settings() -> S3Settings:
 class _InMemoryS3Store:
     """월별 Atomic PUT Upsert 및 Zstd JSONL 업로드를 네트워크 없이 검증하는 인메모리 S3 더블."""
 
-    def __init__(self, *, error_keys: dict[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        error_keys: dict[str, str] | None = None,
+        upload_error: Exception | None = None,
+    ) -> None:
         self.objects: dict[str, bytes] = {}
+        self.put_keys: list[str] = []
         self._error_keys: dict[str, str] = error_keys or {}
+        self._upload_error = upload_error
 
     def put_object(self, *, Bucket: str, Key: str, Body: bytes, **kwargs: Any) -> None:
+        self.put_keys.append(Key)
         self.objects[Key] = Body
 
     def get_object(self, *, Bucket: str, Key: str) -> dict[str, Any]:
@@ -63,6 +73,8 @@ class _InMemoryS3Store:
         return {"Body": io.BytesIO(self.objects[Key])}
 
     def upload_fileobj(self, Fileobj: io.BytesIO, Bucket: str, Key: str, **kwargs: Any) -> None:
+        if self._upload_error is not None:
+            raise self._upload_error
         self.objects[Key] = Fileobj.read()
 
 
@@ -380,7 +392,7 @@ def test_s3_parquet_loader_rejects_malformed_filenames_fail_fast(
 def test_s3_parquet_loader_resolves_target_uri_and_normalizes_tz_and_float_partitions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # 준비 (Arrange) — tz-aware 거래일 + 정수형 float 파티션 및 prefix 중복 세그먼트
+    # 준비 (Arrange) — tz-aware 거래일 + 동일 월 혼합 타입 파티션(2026.0/"2026", 5.0/"05") 및 prefix 중복
     s3_store = _InMemoryS3Store()
     loader = S3ParquetLoader(
         bucket_name="aria-dev-silver",
@@ -402,11 +414,11 @@ def test_s3_parquet_loader_resolves_target_uri_and_normalizes_tz_and_float_parti
     )
     tz_and_float_partition_df = pd.DataFrame(
         {
-            "trade_date": pd.to_datetime(["2026-05-14T09:00:00Z"]),
-            "job_id": ["kospi"],
-            "close": [2600.0],
-            "year": [2026.0],
-            "month": [5.0],
+            "trade_date": pd.to_datetime(["2026-05-14T09:00:00Z", "2026-05-15T09:00:00Z"]),
+            "job_id": ["kospi", "kospi"],
+            "close": [2600.0, 2620.0],
+            "year": pd.Series([2026.0, "2026"], dtype=object),
+            "month": pd.Series([5.0, "05"], dtype=object),
         }
     )
 
@@ -428,15 +440,128 @@ def test_s3_parquet_loader_resolves_target_uri_and_normalizes_tz_and_float_parti
         )
     )
 
-    # 검증 (Assert)
+    # 검증 (Assert) — 혼합 타입(float/str) 동일 월 2행이 단일 PUT(1회)으로 병합 보존됨
+    expected_key = "silver/tz_ok/year=2026/month=05/data.parquet"
     assert uri_non_dict == "s3://aria-dev-silver/silver"
     assert uri_empty_meta == "s3://aria-dev-silver/silver"
     assert uri_dedup_suffix == "s3://aria-dev-silver/silver/market"
     assert loaded_tz is True
-    tz_out = pq.read_table(
-        io.BytesIO(s3_store.objects["silver/tz_ok/year=2026/month=05/data.parquet"])
+    assert s3_store.put_keys == [expected_key]
+    tz_out = pq.read_table(io.BytesIO(s3_store.objects[expected_key])).to_pandas()
+    assert list(tz_out["trade_date"]) == list(pd.to_datetime(["2026-05-14", "2026-05-15"]))
+    assert list(tz_out["close"]) == pytest.approx([2600.0, 2620.0])
+
+
+def test_s3_parquet_loader_delegates_kst_mixed_tz_intraday_and_blocks_corrupt_date_cells(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 준비 (Arrange) — 기존 naive KST 일중 키 + 혼합 TZ 신규 행(KST 자정 전환·중복 갱신) 및 손상 일중 날짜
+    s3_store = _InMemoryS3Store()
+    existing_events = pd.DataFrame(
+        {
+            "event_ts": pd.to_datetime(["2026-05-14 10:00:00"]),
+            "val": [1.0],
+        }
+    )
+    buf = io.BytesIO()
+    pq.write_table(pa.Table.from_pandas(existing_events, preserve_index=False), buf)
+    s3_store.objects["silver/mixed_events/year=2026/month=05/data.parquet"] = buf.getvalue()
+
+    loader = S3ParquetLoader(
+        bucket_name="aria-dev-silver",
+        region="ap-northeast-2",
+        prefix="silver",
+        s3_settings=_dummy_s3_settings(),
+        partition_cols=["year", "month"],
+    )
+    monkeypatch.setattr(
+        "src.loader.providers.s3_parquet_loader.create_boto3_s3_client",
+        lambda *_args, **_kwargs: s3_store,
+    )
+
+    mixed_intraday_df = pd.DataFrame(
+        {
+            "event_ts": pd.Series(
+                ["2026-05-14T10:00:00+09:00", "2026-05-14T15:30:00Z"],
+                dtype=object,
+            ),
+            "val": [2.0, 3.0],
+            "year": [2026, 2026],
+            "month": [5, 5],
+        }
+    )
+    utc_rollover_trade_df = pd.DataFrame(
+        {
+            "trade_date": pd.Series(
+                ["2026-05-14 09:00:00", "2026-05-14T15:30:00Z"],
+                dtype=object,
+            ),
+            "job_id": ["kospi", "kospi"],
+            "close": [2600.0, 2610.0],
+            "year": [2026, 2026],
+            "month": [5, 5],
+        }
+    )
+    corrupt_intraday_df = pd.DataFrame(
+        {
+            "event_ts": pd.Series([pd.Timestamp("2026-05-14 09:30:00"), "corrupt-ts"], dtype=object),
+            "val": [1.0, 2.0],
+            "year": [2026, 2026],
+            "month": [5, 5],
+        }
+    )
+
+    # 실행 (Act)
+    loaded_events = loader.load(
+        TransformedDTO(
+            data=mixed_intraday_df,
+            meta={
+                "table_path": "mixed_events",
+                "write_mode": WRITE_MODE_UPSERT_MONTHLY,
+                "upsert_keys": ("event_ts",),
+                "sort_by": ("event_ts",),
+            },
+        )
+    )
+    loaded_trade = loader.load(
+        TransformedDTO(
+            data=utc_rollover_trade_df,
+            meta={
+                "table_path": "kst_rollover",
+                "write_mode": WRITE_MODE_UPSERT_MONTHLY,
+                "upsert_keys": ("job_id", "trade_date"),
+                "sort_by": ("trade_date", "job_id"),
+            },
+        )
+    )
+    with pytest.raises(LoaderValidationError) as exc_corrupt_ts:
+        loader.load(
+            TransformedDTO(
+                data=corrupt_intraday_df,
+                meta={
+                    "table_path": "corrupt_events",
+                    "write_mode": WRITE_MODE_UPSERT_MONTHLY,
+                    "upsert_keys": ("event_ts",),
+                    "sort_by": ("event_ts",),
+                },
+            )
+        )
+
+    # 검증 (Assert) — +09:00과 naive KST 중복 병합(2.0) · UTC 15:30Z → KST 익일 00:30 보존 · 손상 셀 차단
+    assert loaded_events is True and loaded_trade is True
+    events_out = pq.read_table(
+        io.BytesIO(s3_store.objects["silver/mixed_events/year=2026/month=05/data.parquet"])
     ).to_pandas()
-    assert tz_out.loc[0, "trade_date"] == pd.Timestamp("2026-05-14")
+    trade_out = pq.read_table(
+        io.BytesIO(s3_store.objects["silver/kst_rollover/year=2026/month=05/data.parquet"])
+    ).to_pandas()
+
+    assert list(events_out["event_ts"]) == list(
+        pd.to_datetime(["2026-05-14 10:00:00", "2026-05-15 00:30:00"])
+    )
+    assert list(events_out["val"]) == pytest.approx([2.0, 3.0])
+    assert list(trade_out["trade_date"]) == list(pd.to_datetime(["2026-05-14", "2026-05-15"]))
+    assert exc_corrupt_ts.value.details.get("invalid_fields") == ["event_ts"]
 
 
 def test_s3_parquet_loader_validates_partitions_upsert_metadata_dates_and_wraps_s3_errors(
@@ -700,6 +825,214 @@ def test_s3_zstd_loader_bundles_jsonl_handles_range_suffix_and_rejects_invalid_m
     assert rejected_metas == len(bad_metas)
 
 
+def test_s3_zstd_loader_isolates_schedule_group_keys_preserves_compat_and_validates_inputs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 준비 (Arrange) — 동일 source_id·일자 내 asia vs global 격리, 미지정 하위 호환, 비정상 schedule_group·DTO·업로드 오류
+    s3_store = _InMemoryS3Store()
+    loader = S3ZstdLoader(
+        bucket_name="aria-dev-bronze",
+        region="ap-northeast-2",
+        prefix="bronze/api_raw",
+        s3_settings=_dummy_s3_settings(),
+        partition_cols=["provider", "source", "year", "month", "day"],
+    )
+    legacy_loader = S3ZstdLoader(
+        bucket_name="aria-dev-bronze",
+        region="ap-northeast-2",
+        prefix="bronze/api_raw",
+        s3_settings=_dummy_s3_settings(),
+        partition_cols=["provider", "job", "year", "month", "day"],
+    )
+    monkeypatch.setattr(
+        "src.loader.providers.s3_zstd_loader.create_boto3_s3_client",
+        lambda *_args, **_kwargs: s3_store,
+    )
+
+    asia_dto = ExtractedDTO(
+        data=[{"job_id": "kis_hsi_daily", "payload": {"market": "asia"}}],
+        meta={
+            "source": "KIS",
+            "source_id": "kis_overseas_index",
+            "schedule_group": "  ASIA  ",
+            "partition_date": "20260514",
+            "bundle_format": "jsonl",
+        },
+    )
+    global_dto = ExtractedDTO(
+        data=[{"job_id": "kis_sp500_daily", "payload": {"market": "global"}}],
+        meta={
+            "source": "KIS",
+            "source_id": "kis_overseas_index",
+            "schedule_group": "global",
+            "partition_date": "20260514",
+            "bundle_format": "jsonl",
+        },
+    )
+    compat_dto = ExtractedDTO(
+        data=[{"job_id": "kis_legacy_daily", "payload": {"market": "compat"}}],
+        meta={
+            "source": "KIS",
+            "source_id": "kis_overseas_index",
+            "partition_date": "20260514",
+            "bundle_format": "jsonl",
+        },
+    )
+    bad_schedule_groups: tuple[Any, ...] = (
+        "   ",
+        123,
+        "asia/global",
+        "asia\\global",
+        "..asia",
+        "asia\x00",
+    )
+
+    # 실행 (Act) — asia/global/하위호환/레거시(.json.zst, bytes/str/dict) 적재 + 검증·압축·업로드 오류 포획
+    loaded_results = (
+        loader.load(asia_dto),
+        loader.load(global_dto),
+        loader.load(compat_dto),
+        legacy_loader.load(
+            ExtractedDTO(
+                data={"rt_cd": "0"},
+                meta={"source": "KIS", "job_id": "kis_kospi_daily", "partition_date": "20260514"},
+            )
+        ),
+        legacy_loader.load(
+            ExtractedDTO(
+                data=b'{"raw":true}',
+                meta={"source": "KIS", "job_id": "kis_bytes_daily", "partition_date": "20260514"},
+            )
+        ),
+        legacy_loader.load(
+            ExtractedDTO(
+                data='{"text":true}',
+                meta={"source": "KIS", "job_id": "kis_str_daily", "partition_date": "20260514"},
+            )
+        ),
+    )
+
+    bad_group_fields: list[Any] = []
+    for bad_group in bad_schedule_groups:
+        with pytest.raises(LoaderValidationError) as exc_group:
+            loader.resolve_target_uri(
+                ExtractedDTO(
+                    data=[{"ok": True}],
+                    meta={
+                        "source": "KIS",
+                        "source_id": "kis_overseas_index",
+                        "schedule_group": bad_group,
+                        "partition_date": "20260514",
+                    },
+                )
+            )
+        bad_group_fields.append(exc_group.value.details.get("invalid_fields"))
+
+    with pytest.raises(ConfigurationError):
+        S3ZstdLoader(bucket_name="b", region="ap-northeast-2", prefix="///", s3_settings=_dummy_s3_settings())
+
+    bad_dtos: tuple[Any, ...] = (
+        TransformedDTO(data=pd.DataFrame({"a": [1]}), meta={}),
+        ExtractedDTO(data=None, meta={"source": "KIS", "source_id": "s", "partition_date": "20260514"}),
+        ExtractedDTO(data=[{}], meta="not-dict"),  # type: ignore[arg-type]
+        ExtractedDTO(data=[{}], meta={"source": "   ", "source_id": "s", "partition_date": "20260514"}),
+        ExtractedDTO(data=[{}], meta={"source": "KIS", "source_id": "   ", "partition_date": "20260514"}),
+        ExtractedDTO(data=[{}], meta={"source": "bad/src", "source_id": "s", "partition_date": "20260514"}),
+        ExtractedDTO(data=[{}], meta={"source": "KIS", "source_id": 123, "job_id": 456, "partition_date": "20260514"}),
+        ExtractedDTO(data=[{}], meta={"source": "KIS", "partition_date": "20260514"}),
+        ExtractedDTO(data=[{}], meta={"source": "KIS", "job_id": "bad/job", "partition_date": "20260514"}),
+    )
+    exec_date_fallback_uri = loader.resolve_target_uri(
+        ExtractedDTO(
+            data=[{"job_id": "kis_exec_fallback", "payload": {}}],
+            meta={
+                "source": "KIS",
+                "source_id": "kis_overseas_index",
+                "execution_date": "20260514",
+                "bundle_format": "jsonl",
+            },
+        )
+    )
+    dto_error_count = 0
+    for bad_dto in bad_dtos:
+        with pytest.raises(LoaderValidationError):
+            loader.resolve_target_uri(bad_dto)
+        dto_error_count += 1
+
+    with pytest.raises(ZstdCompressionError):
+        legacy_loader.load(
+            ExtractedDTO(
+                data={object()},
+                meta={"source": "KIS", "job_id": "kis_bad_json", "partition_date": "20260514"},
+            )
+        )
+
+    client_err_loader = S3ZstdLoader(
+        bucket_name="aria-dev-bronze",
+        region="ap-northeast-2",
+        prefix="bronze/api_raw",
+        s3_settings=_dummy_s3_settings(),
+        partition_cols=["provider", "source", "year", "month", "day"],
+    )
+    monkeypatch.setattr(
+        "src.loader.providers.s3_zstd_loader.create_boto3_s3_client",
+        lambda *_args, **_kwargs: _InMemoryS3Store(
+            upload_error=ClientError({"Error": {"Code": "AccessDenied", "Message": "denied"}}, "PutObject")
+        ),
+    )
+    with pytest.raises(S3UploadError, match="AccessDenied"):
+        client_err_loader.load(asia_dto)
+
+    native_err_loader = S3ZstdLoader(
+        bucket_name="aria-dev-bronze",
+        region="ap-northeast-2",
+        prefix="bronze/api_raw",
+        s3_settings=_dummy_s3_settings(),
+        partition_cols=["provider", "source", "year", "month", "day"],
+    )
+    monkeypatch.setattr(
+        "src.loader.providers.s3_zstd_loader.create_boto3_s3_client",
+        lambda *_args, **_kwargs: _InMemoryS3Store(upload_error=RuntimeError("socket reset")),
+    )
+    with pytest.raises(S3UploadError, match="네이티브 오류"):
+        native_err_loader.load(asia_dto)
+
+    # 검증 (Assert) — asia/global 물리 격리 · 하위 호환 · 레거시/bytes/str 원문 보존 · 전체 오류 차단 확인
+    base_dir = "bronze/api_raw/provider=kis/source=kis_overseas_index/year=2026/month=05/day=14"
+    asia_key = f"{base_dir}/kis_overseas_index_asia_20260514.jsonl.zst"
+    global_key = f"{base_dir}/kis_overseas_index_global_20260514.jsonl.zst"
+    compat_key = f"{base_dir}/kis_overseas_index_20260514.jsonl.zst"
+    legacy_key = (
+        "bronze/api_raw/provider=kis/job=kis_kospi_daily/year=2026/month=05/day=14/"
+        "kis_kospi_daily_20260514.json.zst"
+    )
+    bytes_key = (
+        "bronze/api_raw/provider=kis/job=kis_bytes_daily/year=2026/month=05/day=14/"
+        "kis_bytes_daily_20260514.json.zst"
+    )
+    str_key = (
+        "bronze/api_raw/provider=kis/job=kis_str_daily/year=2026/month=05/day=14/"
+        "kis_str_daily_20260514.json.zst"
+    )
+    decompressor = zstd.ZstdDecompressor()
+    assert loaded_results == (True,) * 6
+    assert asia_key in s3_store.objects
+    assert global_key in s3_store.objects
+    assert compat_key in s3_store.objects
+    assert legacy_key in s3_store.objects
+    assert json.loads(decompressor.decompress(s3_store.objects[asia_key]))["payload"] == {
+        "market": "asia"
+    }
+    assert json.loads(decompressor.decompress(s3_store.objects[global_key]))["payload"] == {
+        "market": "global"
+    }
+    assert decompressor.decompress(s3_store.objects[bytes_key]) == b'{"raw":true}'
+    assert decompressor.decompress(s3_store.objects[str_key]) == b'{"text":true}'
+    assert exec_date_fallback_uri == f"s3://aria-dev-bronze/{compat_key}"
+    assert bad_group_fields == [["meta.schedule_group"]] * len(bad_schedule_groups)
+    assert dto_error_count == len(bad_dtos)
+
+
 # ==============================================================================
 # 3. LoaderService 포맷 검증 · resolve_target_key · table_path 우선순위
 # ==============================================================================
@@ -757,4 +1090,5 @@ def test_loader_service_validates_format_resolves_target_key_and_rejects_bad_dto
         "bronze/api_raw/provider=kis/source=kis_fx/year=2026/month=05/day=14/kis_fx_20260514.jsonl.zst"
     )
     assert exc_fmt.value.error_code == ConfigErrorCode.SCHEMA_VALIDATION
-    assert exc_bad_dto.value is not None
+    assert "잘못된 DTO 타입" in str(exc_bad_dto.value)
+    assert exc_bad_dto.value.should_retry is False

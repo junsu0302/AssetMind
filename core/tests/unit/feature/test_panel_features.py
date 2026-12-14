@@ -157,11 +157,14 @@ def test_ohlcv_panel_features_hand_calculated_oracle_and_schema_contract() -> No
         warnings.simplefilter("error")
         out = compute_ohlcv_panel_features(df)
 
-    # 검증 (Assert) — 입력 원본 비변경, 22컬럼 스키마·dtype 계약, 워밍업 경계 및 19피처 손계산 일치
+    # 검증 (Assert) — 입력 원본 비변경, 23컬럼(available_at 포함) 스키마·dtype 계약, 워밍업 경계 및 19피처 손계산 일치
     pd.testing.assert_frame_equal(df, backup)
-    assert len(out.columns) == 22
+    assert len(out.columns) == 23
     assert tuple(out.columns) == OHLCV_PANEL_OUTPUT_COLS
     assert out["trade_date"].dtype == np.dtype("datetime64[ns]")
+    assert out["available_at"].dtype == np.dtype("datetime64[ns]")
+    assert out["available_at"].dt.tz is None
+    pd.testing.assert_series_equal(out["available_at"], out["trade_date"], check_names=False)
     assert all(out[col].dtype == np.dtype("float64") for col in OHLCV_PANEL_FEATURE_COLS)
     assert isinstance(out.index, pd.RangeIndex)
 
@@ -491,10 +494,12 @@ def test_macro_panel_features_hand_calculated_oracle_negatives_and_isolation() -
         out = compute_macro_panel_features(combined)
         solo_neg = compute_macro_panel_features(macro_neg)
 
-    # 검증 (Assert) — 입력 원본 비변경, 8컬럼 스키마, 음수·0 보존, 5피처 손계산, 상수 Z-Score NaN, 그룹 격리
+    # 검증 (Assert) — 입력 원본 비변경, 9컬럼(available_at 포함) 스키마, 음수·0 보존, 5피처 손계산, 상수 Z-Score NaN, 그룹 격리
     pd.testing.assert_frame_equal(combined, backup)
-    assert len(out.columns) == 8
+    assert len(out.columns) == 9
     assert tuple(out.columns) == MACRO_PANEL_OUTPUT_COLS
+    assert out["available_at"].dtype == np.dtype("datetime64[ns]")
+    assert out["available_at"].dt.tz is None
     assert all(out[col].dtype == np.dtype("float64") for col in MACRO_PANEL_FEATURE_COLS)
     assert not np.isinf(out.loc[:, list(MACRO_PANEL_FEATURE_COLS)].to_numpy(dtype=np.float64)).any()
 
@@ -514,12 +519,189 @@ def test_macro_panel_features_hand_calculated_oracle_negatives_and_isolation() -
     assert const_last["value_change_60d"] == pytest.approx(0.0)
     assert pd.isna(const_last["value_zscore_60d"])  # 표준편차 0(또는 부동소수 오차 <=1e-8) 격리
 
-    inf_rows = out.loc[out["job_id"] == "macro_inf"]
+    # ±inf 행은 value.notna() 선별로 제외되어 유한 1행만 잔존하고 피처 5컬럼은 NaN
+    inf_rows = out.loc[out["job_id"] == "macro_inf"].reset_index(drop=True)
+    assert len(inf_rows) == 1
+    assert inf_rows.loc[0, "trade_date"] == dates[0]
     assert inf_rows[list(MACRO_PANEL_FEATURE_COLS)].isna().all().all()
 
 
 # ==============================================================================
-# 6. 빈 입력 · 전량 무효 행 · 필수 컬럼 누락 Fail-Fast
+# 6. FRED 공휴일 NaN 롤링 리셋 차단 · 비일간 마스킹 · 혼합 TZ available_at 정밀도 보존
+# ==============================================================================
+def test_macro_panel_features_prevents_rolling_reset_on_fred_holiday_nans() -> None:
+    # 준비 (Arrange) — 65개 유효 거시 관측치 사이에 FRED 공휴일 NaN/"." 10건 혼입
+    all_dates = pd.date_range("2025-01-02", periods=75, freq="B")
+    holiday_positions = {6, 14, 21, 28, 35, 42, 49, 55, 62, 68}
+    valid_dates = [d for i, d in enumerate(all_dates) if i not in holiday_positions]
+    idx = np.arange(len(valid_dates), dtype=np.float64)
+    valid_vals = 4.0 + 0.02 * idx + 0.15 * np.sin(0.25 * idx)
+
+    mixed_values: list[object] = []
+    v_ptr = 0
+    for i in range(len(all_dates)):
+        if i in holiday_positions:
+            mixed_values.append("." if i % 2 == 0 else np.nan)
+        else:
+            mixed_values.append(float(valid_vals[v_ptr]))
+            v_ptr += 1
+
+    df_with_holidays = pd.DataFrame(
+        {
+            "trade_date": all_dates,
+            "job_id": ["fred_dgs10"] * len(all_dates),
+            "canonical_key": ["DGS10"] * len(all_dates),
+            "frequency": ["D"] * len(all_dates),
+            "value": mixed_values,
+        }
+    )
+    df_valid_only = pd.DataFrame(
+        {
+            "trade_date": valid_dates,
+            "job_id": ["fred_dgs10"] * len(valid_dates),
+            "canonical_key": ["DGS10"] * len(valid_dates),
+            "frequency": ["D"] * len(valid_dates),
+            "value": valid_vals,
+        }
+    )
+
+    # 독립 수리 오라클(유효 관측 65개 중 마지막 행 t=64 기준)
+    t = len(valid_vals) - 1
+    win60 = valid_vals[t - 59 : t + 1]
+    exp_z60 = (valid_vals[t] - float(np.mean(win60))) / float(np.std(win60, ddof=1))
+
+    # 실행 (Act)
+    out_holidays = compute_macro_panel_features(df_with_holidays)
+    out_valid_only = compute_macro_panel_features(df_valid_only)
+
+    # 검증 (Assert) — 공휴일 결측 행 혼입 여부와 무관하게 60일 롤링 리셋 0건 · 손계산 오라클 일치
+    pd.testing.assert_frame_equal(out_holidays, out_valid_only)
+    assert len(out_holidays) == 65
+    assert out_holidays.iloc[59:]["value_zscore_60d"].notna().all()
+
+    last_row = out_holidays.iloc[t]
+    assert last_row["value_change_1d"] == pytest.approx(valid_vals[t] - valid_vals[t - 1])
+    assert last_row["value_change_5d"] == pytest.approx(valid_vals[t] - valid_vals[t - 5])
+    assert last_row["value_change_20d"] == pytest.approx(valid_vals[t] - valid_vals[t - 20])
+    assert last_row["value_change_60d"] == pytest.approx(valid_vals[t] - valid_vals[t - 60])
+    assert last_row["value_zscore_60d"] == pytest.approx(exp_z60, rel=1e-11, abs=1e-12)
+
+
+def test_macro_panel_features_masks_daily_only_columns_for_non_daily_frequencies() -> None:
+    # 준비 (Arrange) — 동일 65기 시계열에 일간(" d " 소문자·공백 정규화)·공백("   "/""/None) 폴백·월간(" m ")·분기(Q) 혼합 구성
+    dates = pd.date_range("2020-01-31", periods=65, freq="ME")
+    idx = np.arange(65, dtype=np.float64)
+    vals = 100.0 + 0.5 * idx + 1.2 * np.sin(0.3 * idx)
+    daily_only_df = pd.DataFrame(
+        {
+            "trade_date": dates,
+            "job_id": ["daily_d"] * 65,
+            "frequency": [" d " if i % 2 == 0 else "D" for i in range(65)],  # 마지막 행(i=64)은 " d "
+            "value": vals,
+        }
+    )
+    blank_pattern = ("   ", "", None)
+    mixed_freq_df = pd.concat(
+        [
+            daily_only_df,
+            pd.DataFrame(
+                {
+                    "trade_date": dates,
+                    "job_id": ["daily_blank_fallback"] * 65,
+                    "frequency": [blank_pattern[i % 3] for i in range(65)],  # 끝 3행에 None/"   "/"" 모두 배치
+                    "value": vals,
+                }
+            ),
+            pd.DataFrame(
+                {
+                    "trade_date": dates,
+                    "job_id": ["monthly_cpi"] * 65,
+                    "frequency": [" m "] * 65,  # 소문자·공백 정규화 동시 검증
+                    "value": vals,
+                }
+            ),
+            pd.DataFrame(
+                {
+                    "trade_date": dates,
+                    "job_id": ["quarterly_gdp"] * 65,
+                    "frequency": ["Q"] * 65,
+                    "value": vals,
+                }
+            ),
+        ],
+        ignore_index=True,
+    )
+
+    # 실행 (Act)
+    daily_out = compute_macro_panel_features(daily_only_df)
+    mixed_out = compute_macro_panel_features(mixed_freq_df)
+
+    # 검증 (Assert) — 일간(" d "/"D")·공백("   "/""/None) 폴백은 5컬럼 모두 산출, 비일간(M/Q)은 4컬럼 전 행 NaN 마스킹
+    daily_only_cols = ["value_change_5d", "value_change_20d", "value_change_60d", "value_zscore_60d"]
+    assert daily_out.iloc[-3:][list(MACRO_PANEL_FEATURE_COLS)].notna().all().all()
+
+    for daily_id in ("daily_d", "daily_blank_fallback"):
+        grp = mixed_out.loc[mixed_out["job_id"] == daily_id].reset_index(drop=True)
+        assert grp.iloc[-3:][list(MACRO_PANEL_FEATURE_COLS)].notna().all().all()
+        assert grp.iloc[-1]["value_change_60d"] == pytest.approx(vals[-1] - vals[-61])
+
+    for non_daily_id in ("monthly_cpi", "quarterly_gdp"):
+        grp = mixed_out.loc[mixed_out["job_id"] == non_daily_id].reset_index(drop=True)
+        assert pd.isna(grp.loc[0, "value_change_1d"])
+        assert grp.loc[1, "value_change_1d"] == pytest.approx(vals[1] - vals[0])
+        assert grp.iloc[-1]["value_change_1d"] == pytest.approx(vals[-1] - vals[-2])
+        assert grp[daily_only_cols].isna().all().all()
+
+
+def test_panel_features_preserves_mixed_tz_available_at_precision() -> None:
+    # 준비 (Arrange) — 혼합 TZ(KST/UTC)·naive 초 단위·NaT 폴백이 혼재한 available_at 입력(OHLCV/Macro 공용)
+    trade_dates = pd.to_datetime(["2025-01-02", "2025-01-03", "2025-01-06", "2025-01-07"])
+    mixed_avail = [
+        "2025-01-02T16:00:00+09:00",  # KST 2025-01-02 16:00:00
+        "2025-01-02T21:00:00+00:00",  # UTC 21:00 -> KST 2025-01-03 06:00:00
+        "2025-01-06 09:30:45",  # naive KST 초 단위 정밀도 보존
+        pd.NaT,  # 결측 셀 -> 해당 행 trade_date 자정(2025-01-07 00:00:00) 폴백
+    ]
+    expected_avail = list(
+        pd.to_datetime(
+            [
+                "2025-01-02 16:00:00",
+                "2025-01-03 06:00:00",
+                "2025-01-06 09:30:45",
+                "2025-01-07 00:00:00",
+            ]
+        )
+    )
+    ohlcv_df = pd.DataFrame(
+        {
+            "trade_date": trade_dates,
+            "job_id": ["asset_tz"] * 4,
+            "available_at": pd.Series(mixed_avail, dtype="object"),
+            "close": [100.0, 102.0, 104.0, 106.0],
+        }
+    )
+    macro_df = pd.DataFrame(
+        {
+            "trade_date": trade_dates,
+            "job_id": ["macro_tz"] * 4,
+            "available_at": pd.Series(mixed_avail, dtype="object"),
+            "value": [3.1, 3.2, 3.3, 3.4],
+        }
+    )
+
+    # 실행 (Act) — OHLCV·Macro 혼합 TZ available_at 변환
+    ohlcv_out = compute_ohlcv_panel_features(ohlcv_df)
+    macro_out = compute_macro_panel_features(macro_df)
+
+    # 검증 (Assert) — 혼합 TZ 일중 시각 정밀도 보존 및 NaT 셀의 trade_date 자정 폴백
+    for out_df in (ohlcv_out, macro_out):
+        assert out_df["available_at"].dtype == np.dtype("datetime64[ns]")
+        assert out_df["available_at"].dt.tz is None
+        assert list(out_df["available_at"]) == expected_avail
+
+
+# ==============================================================================
+# 7. 빈 입력 · 전량 무효 행 · 필수 컬럼 누락 Fail-Fast
 # ==============================================================================
 def test_panel_features_empty_all_invalid_and_missing_required_columns() -> None:
     # 준비 (Arrange) — 완전 빈 프레임, 필수 컬럼 보유 빈 프레임, 전량 무효 행, 필수 컬럼 누락 프레임
@@ -532,31 +714,46 @@ def test_panel_features_empty_all_invalid_and_missing_required_columns() -> None
     all_invalid_macro = pd.DataFrame(
         {"trade_date": ["bad-date", "2025-01-02"], "job_id": ["m", None], "value": [3.5, 4.0]}
     )
+    all_nan_value_macro = pd.DataFrame(
+        {
+            "trade_date": ["2025-01-02", "2025-01-03", "2025-01-06"],
+            "job_id": ["m", "m", "m"],
+            "value": [np.nan, np.inf, "."],
+        }
+    )
     missing_close_df = pd.DataFrame(columns=["trade_date", "job_id"])  # 빈 프레임이어도 컬럼 보유 시 필수 스키마 검증
     missing_value_df = pd.DataFrame(columns=["trade_date", "job_id"])  # 빈 프레임이어도 컬럼 보유 시 필수 스키마 검증
 
-    # 실행 (Act) & 검증 (Assert) — 빈/전량무효 입력은 표준 스키마 빈 프레임 반환
-    for ohlcv_empty_in in (empty_zero_col, empty_ohlcv_schema, all_invalid_ohlcv):
-        res = compute_ohlcv_panel_features(ohlcv_empty_in)
+    # 실행 (Act) — 빈/전량무효 입력 산출 및 필수 컬럼 누락 예외 수집
+    ohlcv_empty_outs = [
+        compute_ohlcv_panel_features(frame)
+        for frame in (empty_zero_col, empty_ohlcv_schema, all_invalid_ohlcv)
+    ]
+    macro_empty_outs = [
+        compute_macro_panel_features(frame)
+        for frame in (empty_zero_col, empty_macro_schema, all_invalid_macro, all_nan_value_macro)
+    ]
+    with pytest.raises(RequiredColumnNotFoundError) as ohlcv_exc:
+        compute_ohlcv_panel_features(missing_close_df)
+    with pytest.raises(RequiredColumnNotFoundError) as macro_exc:
+        compute_macro_panel_features(missing_value_df)
+
+    # 검증 (Assert) — 빈/전량무효 입력은 표준 스키마 빈 프레임 반환, 누락 컬럼은 Fail-Fast
+    for res in ohlcv_empty_outs:
         assert res.empty
         assert tuple(res.columns) == OHLCV_PANEL_OUTPUT_COLS
         assert res["trade_date"].dtype == np.dtype("datetime64[ns]")
+        assert res["available_at"].dtype == np.dtype("datetime64[ns]")
         assert all(res[col].dtype == np.dtype("float64") for col in OHLCV_PANEL_FEATURE_COLS)
 
-    for macro_empty_in in (empty_zero_col, empty_macro_schema, all_invalid_macro):
-        res = compute_macro_panel_features(macro_empty_in)
+    for res in macro_empty_outs:
         assert res.empty
         assert tuple(res.columns) == MACRO_PANEL_OUTPUT_COLS
         assert res["trade_date"].dtype == np.dtype("datetime64[ns]")
+        assert res["available_at"].dtype == np.dtype("datetime64[ns]")
         assert all(res[col].dtype == np.dtype("float64") for col in MACRO_PANEL_FEATURE_COLS)
 
-    # 필수 컬럼 누락 시 도메인 커스텀 예외 Fail-Fast
-    with pytest.raises(RequiredColumnNotFoundError) as ohlcv_exc:
-        compute_ohlcv_panel_features(missing_close_df)
     assert ohlcv_exc.value.details["missing_columns"] == ["close"]
     assert ohlcv_exc.value.details["task_name"] == "compute_ohlcv_panel_features"
-
-    with pytest.raises(RequiredColumnNotFoundError) as macro_exc:
-        compute_macro_panel_features(missing_value_df)
     assert macro_exc.value.details["missing_columns"] == ["value"]
     assert macro_exc.value.details["task_name"] == "compute_macro_panel_features"

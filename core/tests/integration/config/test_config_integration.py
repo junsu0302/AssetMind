@@ -109,7 +109,7 @@ def test_load_configs_propagates_runtime_overrides_and_supports_selective_domain
 def test_load_configs_satisfies_pipeline_domain_contracts() -> None:
     # 준비 (Arrange) — 전체 자산군·5대 Silver 도메인·3시장 그룹·Gold Feature Store·지표 7종 계약 정의
     expected_all_asset_classes = {"macro", "market", "commodity", "crypto", "equity", "derivatives"}
-    expected_enabled_domains = {"macro", "market", "commodity", "crypto"}
+    expected_enabled_domains = {"macro", "market", "crypto"}
     expected_markets = ("asia", "global", "crypto")
     expected_indicator_ids = {
         "us_yield_spread_10y_2y",
@@ -133,10 +133,19 @@ def test_load_configs_satisfies_pipeline_domain_contracts() -> None:
     assert set(SILVER_DOMAINS) == {"macro", "market", "commodity", "crypto", "equity"}
 
     assert cfg.pipeline.sources["kis_domestic_index"].instrument_type == "index"
+    assert cfg.pipeline.sources["kis_domestic_index"].chunk_size == 60
     assert cfg.pipeline.sources["kis_overseas_index"].instrument_type == "index"
+    assert cfg.pipeline.sources["kis_overseas_index"].chunk_size == 80
     assert cfg.pipeline.sources["kis_fx"].instrument_type == "fx"
+    assert cfg.pipeline.sources["kis_fx"].chunk_size == 80
+    assert cfg.pipeline.sources["kis_commodity"].enabled is False
     assert cfg.pipeline.sources["fred_daily"].instrument_type is None
     assert cfg.pipeline.sources["upbit_daily"].instrument_type is None
+
+    assert cfg.pipeline.sources["fred_daily"].release_lag_days == 1
+    assert cfg.pipeline.sources["ecos_daily"].release_lag_days == 0
+    assert cfg.pipeline.sources["ecos_monthly"].release_lag_days == 45
+    assert cfg.pipeline.sources["ecos_quarterly"].release_lag_days == 60
 
     for group in expected_markets:
         bronze = cfg.pipeline.workflows[f"bronze_daily_{group}"]
@@ -144,6 +153,7 @@ def test_load_configs_satisfies_pipeline_domain_contracts() -> None:
         assert isinstance(bronze, BronzeWorkflowConfig)
         assert isinstance(silver, SilverWorkflowConfig)
         assert bronze.selector.schedule_group == group
+        assert bronze.min_success_rate == 1.0
         assert silver.upstream == f"bronze_daily_{group}"
 
     assert "gold_daily_market" not in cfg.pipeline.workflows
@@ -156,8 +166,11 @@ def test_load_configs_satisfies_pipeline_domain_contracts() -> None:
     )
     assert gold.target_subpath == "feature_store"
     assert gold.lookback_trading_days == 70
-    assert gold.max_search_days == 120
-    assert gold.domains == ["macro", "market", "commodity", "crypto"]
+    assert gold.max_search_days == 150
+    assert gold.domain_search_days == {"macro": 540}
+    assert gold.resolve_search_days("macro") == 540
+    assert gold.resolve_search_days("market") == 150
+    assert gold.domains == ["macro", "market", "crypto"]
     assert not hasattr(gold, "persist_masks")
 
     assert set(cfg.pipeline.indicators) == expected_indicator_ids
@@ -181,7 +194,7 @@ def test_load_configs_satisfies_pipeline_domain_contracts() -> None:
 def test_runtime_override_violating_real_cross_domain_invariants_propagates_configuration_error() -> None:
     # 준비 (Arrange) — 현행 GoldWorkflowConfig·ConfigManager 교차 불변식을 위반하는 런타임 오버라이드
     invalid_overrides = (
-        {"pipeline.workflows.gold_daily_feature_store.lookback_trading_days": 150},  # max_search_days(120) 초과
+        {"pipeline.workflows.gold_daily_feature_store.lookback_trading_days": 151},  # max_search_days(150) 초과
         {"pipeline.workflows.gold_daily_feature_store.target_dataset": "unregistered_layer"},  # 미등록 데이터셋
         {"pipeline.workflows.gold_daily_feature_store.persist_masks": True},  # 제거된 필드(extra=forbid)
         {"pipeline.workflows.gold_daily_feature_store.domains": ["derivatives"]},  # 미허용 SilverDomain

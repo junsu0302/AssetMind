@@ -19,7 +19,9 @@ def _make_spec(
     asset_class: str = "market",
     frequency: str = "D",
     canonical_key: str = "",
+    schedule_group: str = "asia",
     instrument_type: str | None = None,
+    release_lag_days: int = 0,
 ) -> ResolvedJobSpec:
     """테스트용 최소 불변 ResolvedJobSpec을 생성한다."""
     return ResolvedJobSpec(
@@ -35,13 +37,14 @@ def _make_spec(
         frequency=frequency,
         canonical_key=canonical_key,
         asset_class=asset_class,
-        schedule_group="asia",
+        schedule_group=schedule_group,
         instrument_type=instrument_type,
+        release_lag_days=release_lag_days,
     )
 
 
 def test_normalize_trade_date_series_handles_mixed_formats_tz_fastpath_and_empty() -> None:
-    # 준비 (Arrange) — 혼합 포맷·혼합 TZ 오프셋·datetime64 빠른 경로(tz-aware/저해상도)·빈 시리즈
+    # 준비 (Arrange) — 혼합 포맷·혼합 TZ 오프셋(KST 변환 기준)·datetime64 빠른 경로·빈 시리즈
     mixed_series = pd.Series(
         [
             "2026-05-12",
@@ -55,8 +58,8 @@ def test_normalize_trade_date_series_handles_mixed_formats_tz_fastpath_and_empty
     )
     mixed_tz_series = pd.Series(
         [
-            "2026-05-12T00:30:00+09:00",  # UTC 2026-05-11 15:30
-            "2026-05-12T10:00:00-05:00",  # UTC 2026-05-12 15:00
+            "2026-05-12T00:30:00+09:00",  # KST 2026-05-12 00:30 -> 2026-05-12
+            "2026-05-12T10:00:00-05:00",  # UTC 2026-05-12 15:00 -> KST 2026-05-13 00:00 -> 2026-05-13
             "corrupted",
         ],
         dtype="object",
@@ -65,7 +68,7 @@ def test_normalize_trade_date_series_handles_mixed_formats_tz_fastpath_and_empty
         pd.to_datetime(
             [
                 "2026-05-12T23:59:59+09:00",
-                "2026-05-13T00:30:00+09:00",  # UTC 2026-05-12 15:30이지만 tz_localize(None)로 로컬 날짜(05-13) 유지
+                "2026-05-13T00:30:00+09:00",  # KST 변환 기준 2026-05-13 유지
             ]
         )
     )
@@ -83,7 +86,7 @@ def test_normalize_trade_date_series_handles_mixed_formats_tz_fastpath_and_empty
     norm_empty_obj = normalize_trade_date_series(empty_obj)
     norm_empty_dt64 = normalize_trade_date_series(empty_dt64)
 
-    # 검증 (Assert) — tz-naive 자정 기준 datetime64[ns] 통일 및 손상 값 NaT 정합성
+    # 검증 (Assert) — KST 기준 tz-naive 자정 datetime64[ns] 통일 및 손상 값 NaT 정합성
     pd.testing.assert_series_equal(
         norm_mixed,
         pd.Series(
@@ -94,7 +97,7 @@ def test_normalize_trade_date_series_handles_mixed_formats_tz_fastpath_and_empty
     )
     pd.testing.assert_series_equal(
         norm_mixed_tz,
-        pd.Series(pd.to_datetime(["2026-05-11", "2026-05-12", pd.NaT])).dt.as_unit("ns"),
+        pd.Series(pd.to_datetime(["2026-05-12", "2026-05-13", pd.NaT])).dt.as_unit("ns"),
     )
     pd.testing.assert_series_equal(
         norm_aware,
@@ -114,7 +117,7 @@ def test_build_silver_domain_tables_routes_five_domains_with_fixed_schemas_and_p
     # 준비 (Arrange) — 5대 도메인(macro · market[index/fx] · commodity · crypto · equity) 초소형 Toy 프레임
     macro_raw = pd.DataFrame(
         {
-            "trade_date": ["2026-05-12", "2026-05-13"],
+            "trade_date": ["2026-04-12", "2026-05-13"],  # 월간(M) 말일 보정 대상(서로 다른 2개 월)
             "value": [-0.25, 0.0],  # 거시 지표의 음수·0은 정상 관측치
         }
     )
@@ -136,6 +139,7 @@ def test_build_silver_domain_tables_routes_five_domains_with_fixed_schemas_and_p
             "price_change_sign": ["2"],
         }
     )
+    # output2 전용 호환 검증: futures_prev_* 미보유 market 프레임도 NaN 안전 슬롯으로 조립되어야 함
     market_fx_raw = pd.DataFrame(
         {
             "trade_date": ["2026-05-12"],
@@ -191,7 +195,11 @@ def test_build_silver_domain_tables_routes_five_domains_with_fixed_schemas_and_p
     backups = {job_id: df.copy(deep=True) for job_id, df in job_frames.items()}
     job_specs = {
         "ecos_cpi_monthly": _make_spec(
-            "ecos_cpi_monthly", asset_class="macro", frequency="m", canonical_key="KR_CPI"
+            "ecos_cpi_monthly",
+            asset_class="macro",
+            frequency="m",
+            canonical_key="KR_CPI",
+            release_lag_days=15,
         ),
         "kis_kospi_daily": _make_spec(
             "kis_kospi_daily", asset_class="market", canonical_key="KOSPI", instrument_type=" index "
@@ -210,7 +218,7 @@ def test_build_silver_domain_tables_routes_five_domains_with_fixed_schemas_and_p
         ),
     }
 
-    # 실행 (Act) — 공백·대문자 schedule_group과 tz-aware as_of_date 정규화 동시 검증
+    # 실행 (Act) — 공백·대문자 schedule_group과 tz-aware as_of_date 경계 검증 동시 수행
     tables = build_silver_domain_tables(
         job_frames,
         job_specs,
@@ -218,10 +226,10 @@ def test_build_silver_domain_tables_routes_five_domains_with_fixed_schemas_and_p
         as_of_date=pd.Timestamp("2026-05-15T18:30:00+09:00"),
     )
 
-    # 검증 (Assert) — 5대 도메인 라우팅, 고정 스키마 컬럼 계약, 메타 정규화, 원본 DataFrame 무변경
+    # 검증 (Assert) — 5대 도메인 라우팅, 고정 스키마(available_at 포함) 컬럼 계약, 메타 정규화, 원본 불변성
     assert set(tables.keys()) == {"macro", "market", "commodity", "crypto", "equity"}
 
-    # 1. macro 8컬럼 계약 및 음수·0 유효성 보존
+    # 1. macro 9컬럼 계약(available_at 포함), 말일 보정, 결정론적 as_of_date 및 음수·0 유효성 보존
     macro_df = tables["macro"]
     assert list(macro_df.columns) == [
         "trade_date",
@@ -231,18 +239,26 @@ def test_build_silver_domain_tables_routes_five_domains_with_fixed_schemas_and_p
         "frequency",
         "value",
         "as_of_date",
+        "available_at",
         "is_quality_valid",
     ]
+    assert len(macro_df.columns) == 9
     assert macro_df["value"].dtype == np.dtype("float32")
+    assert macro_df["available_at"].dtype == np.dtype("datetime64[ns]")
+    assert macro_df["available_at"].dt.tz is None
+    assert list(macro_df["trade_date"]) == list(pd.to_datetime(["2026-04-30", "2026-05-31"]))
+    assert list(macro_df["available_at"]) == list(
+        pd.to_datetime(["2026-05-15 09:00:00", "2026-06-15 09:00:00"])
+    )
+    assert list(macro_df["as_of_date"]) == list(pd.to_datetime(["2026-05-15", "2026-06-15"]))
+    assert macro_df["as_of_date"].dt.tz is None
     assert list(macro_df["canonical_key"]) == ["KR_CPI", "KR_CPI"]
     assert list(macro_df["frequency"]) == ["M", "M"]
     assert list(macro_df["schedule_group"]) == ["asia", "asia"]
-    assert (macro_df["as_of_date"] == pd.Timestamp("2026-05-15")).all()
-    assert macro_df["as_of_date"].dt.tz is None
     np.testing.assert_allclose(macro_df["value"].to_numpy(), [-0.25, 0.0], atol=1e-6)
     assert macro_df["is_quality_valid"].all()
 
-    # 2. market 20컬럼 계약(instrument_type index/fx, futures_prev_*, trading_value, price_change_sign)
+    # 2. market 21컬럼 계약(available_at 및 futures_prev_* NaN 안전 호환 슬롯 포함)
     market_df = tables["market"]
     assert list(market_df.columns) == [
         "trade_date",
@@ -263,9 +279,11 @@ def test_build_silver_domain_tables_routes_five_domains_with_fixed_schemas_and_p
         "futures_prev_high",
         "futures_prev_low",
         "price_change_sign",
+        "available_at",
         "is_zero_price_fixed",
         "is_quality_valid",
     ]
+    assert len(market_df.columns) == 21
     assert list(market_df["job_id"]) == ["kis_kospi_daily", "kis_usdkrw_daily"]
     assert list(market_df["canonical_key"]) == ["KOSPI", "USDKRW"]
     assert list(market_df["instrument_type"]) == ["index", "fx"]
@@ -273,6 +291,9 @@ def test_build_silver_domain_tables_routes_five_domains_with_fixed_schemas_and_p
     assert market_df["close"].dtype == np.dtype("float32")
     assert market_df["volume"].dtype == np.dtype("float64")
     assert market_df["trading_value"].dtype == np.dtype("float64")
+    assert market_df["available_at"].dtype == np.dtype("datetime64[ns]")
+    assert (market_df["trade_date"] == pd.Timestamp("2026-05-12")).all()
+    assert (market_df["available_at"] == pd.Timestamp("2026-05-12 16:00:00")).all()
     np.testing.assert_allclose(market_df["open"].to_numpy(), [2500.0, 1380.0], atol=1e-5)
     assert market_df.loc[0, "prev_close"] == pytest.approx(2495.0)
     assert pd.isna(market_df.loc[1, "prev_close"])
@@ -281,11 +302,14 @@ def test_build_silver_domain_tables_routes_five_domains_with_fixed_schemas_and_p
     assert market_df.loc[0, "futures_prev_open"] == pytest.approx(2505.0)
     assert market_df.loc[0, "futures_prev_high"] == pytest.approx(2525.0)
     assert market_df.loc[0, "futures_prev_low"] == pytest.approx(2495.0)
-    assert pd.isna(market_df.loc[1, "futures_prev_open"])
+    for fut_col in ("futures_prev_open", "futures_prev_high", "futures_prev_low"):
+        assert market_df[fut_col].dtype == np.dtype("float32")
+        assert pd.isna(market_df.loc[1, fut_col])
     assert list(market_df["price_change_sign"]) == ["2", "3"]
+    assert not market_df["is_zero_price_fixed"].any()
     assert market_df["is_quality_valid"].all()
 
-    # 3. commodity / crypto / equity 도메인별 고유 확장 컬럼 분기 계약 및 값 보존
+    # 3. commodity / crypto / equity 16컬럼 고정 스키마(available_at 포함) 및 값 보존
     base_ohlcv_cols = [
         "trade_date",
         "job_id",
@@ -304,29 +328,189 @@ def test_build_silver_domain_tables_routes_five_domains_with_fixed_schemas_and_p
     assert list(commodity_df.columns) == [
         *base_ohlcv_cols,
         "price_change_sign",
+        "available_at",
         "is_zero_price_fixed",
         "is_quality_valid",
     ]
+    assert len(commodity_df.columns) == 16
+    assert commodity_df["available_at"].dtype == np.dtype("datetime64[ns]")
     assert commodity_df.loc[0, "open"] == pytest.approx(75.0)
     assert commodity_df.loc[0, "close"] == pytest.approx(76.0)
     assert commodity_df.loc[0, "price_change_sign"] == "2"
-    assert list(tables["crypto"].columns) == [
+
+    crypto_df = tables["crypto"]
+    assert list(crypto_df.columns) == [
         *base_ohlcv_cols,
         "trading_value",
+        "available_at",
         "is_zero_price_fixed",
         "is_quality_valid",
     ]
-    assert list(tables["equity"].columns) == [
+    assert len(crypto_df.columns) == 16
+    assert crypto_df["available_at"].dtype == np.dtype("datetime64[ns]")
+
+    equity_df = tables["equity"]
+    assert list(equity_df.columns) == [
         *base_ohlcv_cols,
         "trading_value",
+        "available_at",
         "is_zero_price_fixed",
         "is_quality_valid",
     ]
-    assert tables["equity"].loc[0, "canonical_key"] == "kis_005930_daily"
+    assert len(equity_df.columns) == 16
+    assert equity_df["available_at"].dtype == np.dtype("datetime64[ns]")
+    assert equity_df.loc[0, "canonical_key"] == "kis_005930_daily"
 
     # 4. 입력 원본 DataFrame 불변성 검증(0-copy 경로 포함)
     for job_id, backup_df in backups.items():
         pd.testing.assert_frame_equal(job_frames[job_id], backup_df)
+
+
+def test_build_silver_domain_tables_available_at_kst_period_end_and_deterministic_as_of_date() -> (
+    None
+):
+    # 준비 (Arrange) — 시장별(asia/global/crypto) 시세·일간 거시(lag 포함) 및 비일간 거시(M/Q/S/A) Toy 프레임
+    ohlcv_one = pd.DataFrame({"trade_date": ["2026-05-12"], "close": [100.0]})
+    daily_macro = pd.DataFrame({"trade_date": ["2026-05-12"], "value": [3.5]})
+    non_daily_frames = {
+        "ecos_m": pd.DataFrame({"trade_date": ["2024-02-01"], "value": [110.0]}),  # 윤년 2월 말일(02-29)
+        "ecos_q": pd.DataFrame({"trade_date": ["2026-01-15"], "value": [2.1]}),  # 1분기 말일(03-31)
+        "ecos_s": pd.DataFrame({"trade_date": ["2026-04-10"], "value": [1.8]}),  # 상반기 말일(06-30)
+        "ecos_a": pd.DataFrame({"trade_date": ["2025-05-01"], "value": [4.2]}),  # 연간 말일(12-31)
+    }
+    non_daily_specs = {
+        "ecos_m": _make_spec("ecos_m", asset_class="macro", frequency="M", release_lag_days=10),
+        "ecos_q": _make_spec("ecos_q", asset_class="macro", frequency="Q", release_lag_days=30),
+        "ecos_s": _make_spec("ecos_s", asset_class="macro", frequency="S", release_lag_days=20),
+        "ecos_a": _make_spec("ecos_a", asset_class="macro", frequency="A", release_lag_days=45),
+    }
+
+    asia_specs = {
+        "kis_kospi_daily": _make_spec("kis_kospi_daily", asset_class="market", schedule_group="asia"),
+        "ecos_bok_daily": _make_spec(
+            "ecos_bok_daily", asset_class="macro", schedule_group="asia", release_lag_days=0
+        ),
+        "ecos_lag2_daily": _make_spec(
+            "ecos_lag2_daily", asset_class="macro", schedule_group="asia", release_lag_days=2
+        ),
+    }
+    global_specs = {
+        "kis_nasdaq_composite_daily": _make_spec(
+            "kis_nasdaq_composite_daily", asset_class="market", schedule_group="global"
+        ),
+        "kis_wti_daily": _make_spec("kis_wti_daily", asset_class="commodity", schedule_group="global"),
+        "fred_dgs10": _make_spec(
+            "fred_dgs10", asset_class="macro", schedule_group="global", release_lag_days=0
+        ),
+        "fred_lag3_daily": _make_spec(
+            "fred_lag3_daily", asset_class="macro", schedule_group="global", release_lag_days=3
+        ),
+    }
+    crypto_specs = {
+        "upbit_krw_btc_daily": _make_spec(
+            "upbit_krw_btc_daily", asset_class="crypto", schedule_group="crypto"
+        ),
+    }
+
+    # 실행 (Act) — 3개 시장별 빌더 실행 + 서로 다른 배치 실행일(as_of_date) 2회 호출 비교
+    asia_tables = build_silver_domain_tables(
+        {
+            "kis_kospi_daily": ohlcv_one,
+            "ecos_bok_daily": daily_macro,
+            "ecos_lag2_daily": daily_macro,
+        },
+        asia_specs,
+        schedule_group="asia",
+        as_of_date=datetime.date(2026, 5, 12),
+    )
+    global_tables = build_silver_domain_tables(
+        {
+            "kis_nasdaq_composite_daily": ohlcv_one,
+            "kis_wti_daily": ohlcv_one,
+            "fred_dgs10": daily_macro,
+            "fred_lag3_daily": daily_macro,
+        },
+        global_specs,
+        schedule_group="global",
+        as_of_date=datetime.date(2026, 5, 13),
+    )
+    crypto_tables = build_silver_domain_tables(
+        {"upbit_krw_btc_daily": ohlcv_one},
+        crypto_specs,
+        schedule_group="crypto",
+        as_of_date=datetime.date(2026, 5, 13),
+    )
+    non_daily_run1 = build_silver_domain_tables(
+        non_daily_frames,
+        non_daily_specs,
+        schedule_group="asia",
+        as_of_date=datetime.date(2026, 5, 15),
+    )
+    non_daily_run2 = build_silver_domain_tables(
+        non_daily_frames,
+        non_daily_specs,
+        schedule_group="asia",
+        as_of_date=datetime.date(2026, 12, 31),
+    )
+
+    # 검증 (Assert) — 1) 시장별 KST 확정 시각(asia T 16:00, global T+1 06:00, crypto T+1 09:00) 및 원본 trade_date 무변형
+    base_trade_date = pd.Timestamp("2026-05-12")
+    assert asia_tables["market"].loc[0, "trade_date"] == base_trade_date
+    assert asia_tables["market"].loc[0, "available_at"] == pd.Timestamp("2026-05-12 16:00:00")
+
+    asia_macro = asia_tables["macro"].set_index("job_id")
+    assert asia_macro.loc["ecos_bok_daily", "trade_date"] == base_trade_date
+    assert asia_macro.loc["ecos_bok_daily", "available_at"] == pd.Timestamp("2026-05-12 16:00:00")
+    assert asia_macro.loc["ecos_bok_daily", "as_of_date"] == pd.Timestamp("2026-05-12")
+    assert asia_macro.loc["ecos_lag2_daily", "trade_date"] == base_trade_date
+    assert asia_macro.loc["ecos_lag2_daily", "available_at"] == pd.Timestamp("2026-05-14 16:00:00")
+    assert asia_macro.loc["ecos_lag2_daily", "as_of_date"] == pd.Timestamp("2026-05-14")
+
+    assert global_tables["market"].loc[0, "trade_date"] == base_trade_date
+    assert global_tables["market"].loc[0, "available_at"] == pd.Timestamp("2026-05-13 06:00:00")
+    assert global_tables["commodity"].loc[0, "trade_date"] == base_trade_date
+    assert global_tables["commodity"].loc[0, "available_at"] == pd.Timestamp("2026-05-13 06:00:00")
+
+    global_macro = global_tables["macro"].set_index("job_id")
+    assert global_macro.loc["fred_dgs10", "trade_date"] == base_trade_date
+    assert global_macro.loc["fred_dgs10", "available_at"] == pd.Timestamp("2026-05-13 06:00:00")
+    assert global_macro.loc["fred_dgs10", "as_of_date"] == pd.Timestamp("2026-05-13")
+    assert global_macro.loc["fred_lag3_daily", "trade_date"] == base_trade_date
+    assert global_macro.loc["fred_lag3_daily", "available_at"] == pd.Timestamp("2026-05-16 06:00:00")
+    assert global_macro.loc["fred_lag3_daily", "as_of_date"] == pd.Timestamp("2026-05-16")
+
+    assert crypto_tables["crypto"].loc[0, "trade_date"] == base_trade_date
+    assert crypto_tables["crypto"].loc[0, "available_at"] == pd.Timestamp("2026-05-13 09:00:00")
+
+    # 2) 비일간 macro 기간 말일 보정(M/Q/S/A) + 결정론적 as_of_date = available_at.dt.normalize()(배치일 덮어쓰기 배제)
+    pd.testing.assert_frame_equal(non_daily_run1["macro"], non_daily_run2["macro"])
+    nd_macro = non_daily_run1["macro"].set_index("job_id")
+    expected_non_daily = {
+        "ecos_m": (
+            pd.Timestamp("2024-02-29"),
+            pd.Timestamp("2024-03-10 09:00:00"),
+            pd.Timestamp("2024-03-10"),
+        ),
+        "ecos_q": (
+            pd.Timestamp("2026-03-31"),
+            pd.Timestamp("2026-04-30 09:00:00"),
+            pd.Timestamp("2026-04-30"),
+        ),
+        "ecos_s": (
+            pd.Timestamp("2026-06-30"),
+            pd.Timestamp("2026-07-20 09:00:00"),
+            pd.Timestamp("2026-07-20"),
+        ),
+        "ecos_a": (
+            pd.Timestamp("2025-12-31"),
+            pd.Timestamp("2026-02-14 09:00:00"),
+            pd.Timestamp("2026-02-14"),
+        ),
+    }
+    for job_id, (exp_td, exp_avail, exp_asof) in expected_non_daily.items():
+        assert nd_macro.loc[job_id, "trade_date"] == exp_td
+        assert nd_macro.loc[job_id, "available_at"] == exp_avail
+        assert nd_macro.loc[job_id, "as_of_date"] == exp_asof
 
 
 def test_build_silver_domain_tables_ohlcv_quality_flags_hidden_zero_overflow_and_domain_zeros() -> (
@@ -574,7 +758,7 @@ def test_build_silver_domain_tables_macro_flags_non_finite_overflow_and_missing_
         as_of_date=datetime.date(2026, 5, 15),
     )
 
-    # 검증 (Assert) — 유한값만 유효, 비유한·오버플로우·컬럼 누락은 NaN + is_quality_valid=False
+    # 검증 (Assert) — 순수 결측(NaN/FRED ".")·컬럼 누락은 is_quality_valid=True 유지, ±inf·float32 오버플로우만 False
     macro_df = tables["macro"]
     dgs10 = macro_df.loc[macro_df["job_id"] == "fred_dgs10"].reset_index(drop=True)
     missing = macro_df.loc[macro_df["job_id"] == "fred_missing_col"].reset_index(drop=True)
@@ -585,16 +769,18 @@ def test_build_silver_domain_tables_macro_flags_non_finite_overflow_and_missing_
         True,
         True,
         True,
-        False,
-        False,
-        False,
-        False,
-        False,
+        True,  # FRED "." 순수 공휴일 결측 -> 구조 손상 아님
+        False,  # +inf -> 구조 손상
+        False,  # -inf -> 구조 손상
+        False,  # 1e40 float32 오버플로우 -> 구조 손상
+        True,  # 순수 NaN 결측 -> 구조 손상 아님
     ]
     assert pd.isna(missing.loc[0, "value"])
-    assert bool(missing.loc[0, "is_quality_valid"]) is False
+    assert bool(missing.loc[0, "is_quality_valid"]) is True
     assert missing.loc[0, "frequency"] == "D"
     assert missing.loc[0, "canonical_key"] == "fred_missing_col"
+    assert missing.loc[0, "available_at"] == pd.Timestamp("2026-05-02 06:00:00")
+    assert missing.loc[0, "as_of_date"] == pd.Timestamp("2026-05-02")
 
 
 def test_build_silver_domain_tables_deduplicates_pk_sorts_and_drops_corrupted_dates() -> None:

@@ -2,6 +2,7 @@
 
 import asyncio
 import datetime
+import logging
 import math
 from collections.abc import Iterator
 from types import TracebackType
@@ -11,6 +12,7 @@ import pandas as pd
 import pytest
 
 from src.common.dtos import ExtractedDTO, ResolvedJobSpec
+from src.common.log import LogManager
 from src.config.schemas.pipeline import (
     BronzeWorkflowConfig,
     DomainIndicatorConfig,
@@ -42,15 +44,19 @@ from src.pipeline.abstract_pipeline import (
     parse_execution_date,
 )
 from src.pipeline.bronze_pipeline import STATUS_FAIL_EXTRACT, BronzePipeline
-from src.pipeline.gold_pipeline import GoldPipeline
-from src.pipeline.manifest import (
+from src.pipeline.controls.manifest import (
     MANIFEST_JOB_EMPTY,
     MANIFEST_JOB_FAILED,
     MANIFEST_JOB_SUCCESS,
+    MANIFEST_SILVER_EMPTY,
+    MANIFEST_SILVER_FAILED,
+    MANIFEST_SILVER_SUCCESS,
     BronzeRunManifest,
     JobRunRecord,
+    SilverRunManifest,
     SourceBundleRecord,
 )
+from src.pipeline.gold_pipeline import GoldPipeline
 from src.pipeline.silver_pipeline import (
     STATUS_FAIL_READ,
     STATUS_FAIL_TRANSFORM,
@@ -133,6 +139,7 @@ class _InMemoryManifestStore:
 
     def __init__(self, preset: BronzeRunManifest | None = None) -> None:
         self.saved: list[BronzeRunManifest] = []
+        self.load_calls: list[dict[str, Any]] = []
         self._preset = preset
 
     def save_manifest(self, manifest: BronzeRunManifest) -> str:
@@ -148,7 +155,59 @@ class _InMemoryManifestStore:
         start_date: str | None = None,
         end_date: str | None = None,
     ) -> BronzeRunManifest | None:
+        self.load_calls.append(
+            {
+                "workflow_id": workflow_id,
+                "execution_date": execution_date,
+                "start_date": start_date,
+                "end_date": end_date,
+            }
+        )
         return self._preset
+
+
+class _InMemorySilverManifestStore:
+    """Silver ↔ Gold 매니페스트 영속화·조회 검증용 인메모리 저장소 더블."""
+
+    def __init__(
+        self,
+        manifests: dict[str, SilverRunManifest | None] | None = None,
+        *,
+        fail_on_save: bool = False,
+        fail_on_load: bool = False,
+    ) -> None:
+        self._manifests: dict[str, SilverRunManifest | None] = dict(manifests or {})
+        self._fail_on_save = fail_on_save
+        self._fail_on_load = fail_on_load
+        self.saved: list[SilverRunManifest] = []
+        self.load_calls: list[dict[str, Any]] = []
+
+    def save_silver_manifest(self, manifest: SilverRunManifest) -> str:
+        if self._fail_on_save:
+            raise LoaderError("silver manifest save failed")
+        self.saved.append(manifest)
+        self._manifests[manifest.workflow_id] = manifest
+        return f"silver/_manifests/workflow={manifest.workflow_id}/date={manifest.execution_date}/manifest.json"
+
+    def load_silver_manifest(
+        self,
+        workflow_id: str,
+        execution_date: str,
+        *,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> SilverRunManifest | None:
+        self.load_calls.append(
+            {
+                "workflow_id": workflow_id,
+                "execution_date": execution_date,
+                "start_date": start_date,
+                "end_date": end_date,
+            }
+        )
+        if self._fail_on_load:
+            raise ReaderError(f"silver manifest read boom ({workflow_id})")
+        return self._manifests.get(workflow_id)
 
 
 # ==============================================================================
@@ -200,6 +259,9 @@ def test_abstract_pipeline_date_parsers_and_attach_date_partitions() -> None:
 def test_bronze_pipeline_bundles_by_source_persists_manifest_and_enforces_sla_and_range_guards() -> None:
     # 준비 (Arrange) — 데이터 성공 · 휴장(0건) · 수집 실패 · 번들 적재 실패 혼합 시나리오
     class _DummyExtractorSvc:
+        def __init__(self) -> None:
+            self.recorded_params: list[tuple[str, dict[str, Any]]] = []
+
         async def __aenter__(self) -> Self:
             return self
 
@@ -212,6 +274,7 @@ def test_bronze_pipeline_bundles_by_source_persists_manifest_and_enforces_sla_an
             return None
 
         async def extract_job(self, job_id: str, override_params: dict[str, Any] | None = None) -> ExtractedDTO:
+            self.recorded_params.append((job_id, dict(override_params or {})))
             if job_id == "fail_extract":
                 raise ExtractorError("extract boom")
             if job_id == "config_boom":
@@ -231,7 +294,8 @@ def test_bronze_pipeline_bundles_by_source_persists_manifest_and_enforces_sla_an
         *,
         min_success_rate: float,
         extract_mode: str = "TODAY",
-    ) -> tuple[BronzePipeline, _SpyLoaderSvc, _InMemoryManifestStore]:
+    ) -> tuple[BronzePipeline, _SpyLoaderSvc, _InMemoryManifestStore, _DummyExtractorSvc]:
+        extractor = _DummyExtractorSvc()
         loader = _SpyLoaderSvc(fail_source_id="src_fail_load")
         manifest_store = _InMemoryManifestStore()
         pipe = BronzePipeline(
@@ -244,13 +308,13 @@ def test_bronze_pipeline_bundles_by_source_persists_manifest_and_enforces_sla_an
                 concurrency=2,
                 min_success_rate=min_success_rate,
             ),
-            extractor_service=_DummyExtractorSvc(),
+            extractor_service=extractor,
             loader_service=loader,
             job_specs=specs,
             manifest_store=manifest_store,
             extract_mode=extract_mode,
         )
-        return pipe, loader, manifest_store
+        return pipe, loader, manifest_store, extractor
 
     mixed_specs = {
         "ok_job": _make_spec("ok_job", source_id="src_ok"),
@@ -259,13 +323,21 @@ def test_bronze_pipeline_bundles_by_source_persists_manifest_and_enforces_sla_an
         "fail_load": _make_spec("fail_load", source_id="src_fail_load"),
     }
 
-    # 실행 (Act) — 1) 성공 2건(데이터1+휴장1)/총 4건 = 50% >= 40% 통과  2) 90% SLA 실패(매니페스트 선행 저장)
-    ok_pipe, ok_loader, ok_mstore = _make_bronze(mixed_specs, min_success_rate=0.4)
-    sla_pipe, _, sla_mstore = _make_bronze(mixed_specs, min_success_rate=0.9)
-    cfg_pipe, _, _ = _make_bronze({"config_boom": _make_spec("config_boom")}, min_success_rate=0.3)
-    empty_pipe, _, _ = _make_bronze({}, min_success_rate=0.3)
+    # 실행 (Act) — 1) 성공 2건(데이터1+휴장1)/총 4건 = 50% >= 40% 통과  2) 90% SLA 실패  3) run_batch extract_mode 런타임 오버라이드
+    ok_pipe, ok_loader, ok_mstore, _ = _make_bronze(mixed_specs, min_success_rate=0.4)
+    sla_pipe, _, sla_mstore, _ = _make_bronze(mixed_specs, min_success_rate=0.9)
+    cfg_pipe, _, _, _ = _make_bronze({"config_boom": _make_spec("config_boom")}, min_success_rate=0.3)
+    empty_pipe, _, _, _ = _make_bronze({}, min_success_rate=0.3)
+    override_pipe, override_loader, override_mstore, override_ext = _make_bronze(
+        {"ok_job": _make_spec("ok_job", source_id="src_ok")},
+        min_success_rate=1.0,
+        extract_mode="TODAY",
+    )
 
     ok_summary = asyncio.run(ok_pipe.run_batch(execution_date="20260515"))
+    override_summary = asyncio.run(
+        override_pipe.run_batch(start_date="20260501", end_date="20260515", extract_mode="range")
+    )
     empty_summary = asyncio.run(empty_pipe.run_batch(execution_date="20260515"))
     with pytest.raises(AriaError):
         asyncio.run(sla_pipe.run_batch(execution_date="20260515"))
@@ -274,11 +346,15 @@ def test_bronze_pipeline_bundles_by_source_persists_manifest_and_enforces_sla_an
     with pytest.raises(ConfigurationError) as exc_mode_conflict:
         asyncio.run(ok_pipe.run_batch(start_date="20260501", end_date="20260515"))
 
-    # 검증 (Assert) — D-1 미차감("20260515"), source_id JSONL 번들링, 매니페스트 3상태 기록
+    # 검증 (Assert) — D-1 미차감("20260515"), source_id JSONL 번들링·실패 소스 미등록, 매니페스트 3상태·런타임 모드 오버라이드
     assert ok_summary["status"] == STATUS_SUCCESS
     assert (ok_summary["success"], ok_summary["data_jobs"], ok_summary["empty_jobs"], ok_summary["fail"]) == (2, 1, 1, 2)
+    assert ok_summary["source_bundles"] == 1
     assert all(dto.meta["partition_date"] == "20260515" for dto in ok_loader.loaded_dtos)
     assert all(dto.meta["bundle_format"] == "jsonl" for dto in ok_loader.loaded_dtos)
+    assert all(dto.meta["schedule_group"] == "asia" for dto in ok_loader.loaded_dtos)
+    src_ok_dto = next(dto for dto in ok_loader.loaded_dtos if dto.meta["source_id"] == "src_ok")
+    assert {env["job_id"] for env in src_ok_dto.data} == {"ok_job", "empty_holiday"}
     assert {d["job_id"]: d["status"] for d in ok_summary["details"]} == {
         "ok_job": STATUS_SUCCESS,
         "empty_holiday": STATUS_SUCCESS,
@@ -286,11 +362,166 @@ def test_bronze_pipeline_bundles_by_source_persists_manifest_and_enforces_sla_an
         "fail_load": STATUS_FAIL_LOAD,
     }
     assert len(ok_mstore.saved) == 1
+    assert list(ok_mstore.saved[0].sources) == ["src_ok"]
+    assert "src_fail_load" not in ok_mstore.saved[0].sources
+    assert ok_mstore.saved[0].sources["src_ok"].s3_key == "bronze/api_raw/source=src_ok/src_ok_20260515.jsonl.zst"
+    assert set(ok_mstore.saved[0].sources["src_ok"].job_ids) == {"ok_job", "empty_holiday"}
     assert ok_mstore.saved[0].empty_job_ids == ["empty_holiday"]
     assert ok_mstore.saved[0].failed_job_ids == ["fail_extract", "fail_load"]
+    assert override_summary["status"] == STATUS_SUCCESS
+    assert override_summary["extract_mode"] == "RANGE"
+    assert override_summary["execution_date"] == "20260515"
+    assert override_mstore.saved[0].extract_mode == "RANGE"
+    assert override_mstore.saved[0].execution_date == "20260515"
+    assert (override_mstore.saved[0].start_date, override_mstore.saved[0].end_date) == ("20260501", "20260515")
+    assert override_ext.recorded_params[0][1]["EXTRACT_MODE"] == "RANGE"
+    assert override_ext.recorded_params[0][1]["EXECUTION_DATE"] == "20260515"
+    assert override_loader.loaded_dtos[0].meta["partition_date"] == "20260515"
     assert len(sla_mstore.saved) == 1  # SLA 예외 전 매니페스트 선행 영속화 확인
     assert empty_summary["status"] == STATUS_EMPTY_JOBS
     assert exc_mode_conflict.value.error_code == ConfigErrorCode.INVALID_ENV
+
+
+def test_bronze_pipeline_range_mode_context_lifecycle_and_error_isolation() -> None:
+    # 준비 (Arrange) — 컨텍스트 매니저 수명주기, RANGE 정상/누락 가드, 비-AriaError 수집·적재 장애 격리
+    lifecycle_events: list[str] = []
+    received_params: list[dict[str, Any]] = []
+
+    class _LifecycleExtractorSvc:
+        async def __aenter__(self) -> Self:
+            lifecycle_events.append("enter")
+            return self
+
+        async def __aexit__(
+            self,
+            exc_type: type[BaseException] | None,
+            exc_val: BaseException | None,
+            exc_tb: TracebackType | None,
+        ) -> None:
+            lifecycle_events.append("exit")
+
+        async def extract_job(self, job_id: str, override_params: dict[str, Any] | None = None) -> ExtractedDTO:
+            received_params.append(dict(override_params or {}))
+            if job_id == "crash_extract":
+                raise RuntimeError("unexpected network crash")
+            return ExtractedDTO(
+                data={"output2": [{"stck_bsop_date": "20260515"}]},
+                meta={"source": "KIS", "job_id": job_id},
+            )
+
+        def log_batch_summary(self) -> None:
+            return None
+
+    class _OutcomeLoaderSvc(_SpyLoaderSvc):
+        def __init__(self, source_outcomes: dict[str, bool | Exception] | None = None) -> None:
+            super().__init__()
+            self._source_outcomes = source_outcomes or {}
+
+        def execute_load(self, dto: Any) -> bool:
+            self.loaded_dtos.append(dto)
+            sid = dto.meta.get("source_id")
+            if sid in self._source_outcomes:
+                outcome = self._source_outcomes[sid]
+                if isinstance(outcome, Exception):
+                    raise outcome
+                return outcome
+            return True
+
+    wf_global = BronzeWorkflowConfig(
+        description="test bronze global",
+        layer="bronze",
+        target_dataset="bronze",
+        selector=WorkflowSelectorConfig(schedule_group="global"),
+        concurrency=2,
+        min_success_rate=0.25,
+    )
+    range_loader = _OutcomeLoaderSvc()
+    range_mstore = _InMemoryManifestStore()
+    range_pipe = BronzePipeline(
+        task_name="bronze_daily_global",
+        workflow_config=wf_global,
+        extractor_service=_LifecycleExtractorSvc(),
+        loader_service=range_loader,
+        job_specs={"j_ok": _make_spec("j_ok", source_id="src_ok", schedule_group="global")},
+        manifest_store=range_mstore,
+        extract_mode="RANGE",
+    )
+
+    err_loader = _OutcomeLoaderSvc(
+        source_outcomes={
+            "src_false": False,
+            "src_crash": RuntimeError("s3 crash"),
+        }
+    )
+    err_pipe = BronzePipeline(
+        task_name="bronze_daily_global",
+        workflow_config=wf_global,
+        extractor_service=_LifecycleExtractorSvc(),
+        loader_service=err_loader,
+        job_specs={
+            "j_ok": _make_spec("j_ok", source_id="src_ok", schedule_group="global"),
+            "crash_extract": _make_spec("crash_extract", source_id="src_ok", schedule_group="global"),
+            "j_false": _make_spec("j_false", source_id="src_false", schedule_group="global"),
+            "j_crash": _make_spec("j_crash", source_id="src_crash", schedule_group="global"),
+        },
+    )
+    cfg_load_pipe = BronzePipeline(
+        task_name="bronze_daily_global",
+        workflow_config=wf_global,
+        extractor_service=_LifecycleExtractorSvc(),
+        loader_service=_OutcomeLoaderSvc(
+            source_outcomes={
+                "src_cfg": ConfigurationError("bad bucket", error_code=ConfigErrorCode.SCHEMA_VALIDATION)
+            }
+        ),
+        job_specs={"j_cfg": _make_spec("j_cfg", source_id="src_cfg", schedule_group="global")},
+    )
+
+    # 실행 (Act) — 1) async with + RANGE 백필 정상  2) 무효 모드·RANGE 날짜 누락 차단  3) 일반 예외·False 적재 격리·설정 오류 전파
+    async def _run_range_in_context() -> dict[str, Any]:
+        async with range_pipe:
+            return await range_pipe.run_batch(start_date="20260501", end_date="20260515")
+
+    range_summary = asyncio.run(_run_range_in_context())
+    with pytest.raises(ConfigurationError) as exc_bad_mode:
+        BronzePipeline("b_bad", wf_global, _LifecycleExtractorSvc(), _SpyLoaderSvc(), {}, extract_mode="BAD")
+    with pytest.raises(ConfigurationError) as exc_range_missing:
+        asyncio.run(range_pipe.run_batch(execution_date="20260515"))
+
+    err_summary = asyncio.run(err_pipe.run_batch(execution_date="20260515"))
+    with pytest.raises(ConfigurationError):
+        asyncio.run(cfg_load_pipe.run_batch(execution_date="20260515"))
+
+    # 검증 (Assert)
+    assert lifecycle_events == ["enter", "exit"]
+    assert range_summary["status"] == STATUS_SUCCESS
+    assert range_summary["execution_date"] == "20260515"
+    assert (range_summary["start_date"], range_summary["end_date"]) == ("20260501", "20260515")
+    assert received_params[0]["EXECUTION_DATE"] == "20260515"
+    assert received_params[0]["START_DATE"] == "20260501"
+    assert received_params[0]["END_DATE"] == "20260515"
+    assert range_loader.loaded_dtos[0].meta["partition_date"] == "20260515"
+    assert range_loader.loaded_dtos[0].meta["schedule_group"] == "global"
+    assert range_loader.loaded_dtos[0].meta["start_date"] == "20260501"
+    assert range_loader.loaded_dtos[0].meta["end_date"] == "20260515"
+    assert range_mstore.saved[0].execution_date == "20260515"
+    assert range_mstore.saved[0].start_date == "20260501"
+    assert range_mstore.saved[0].end_date == "20260515"
+    assert exc_bad_mode.value.error_code == ConfigErrorCode.INVALID_ENV
+    assert exc_range_missing.value.error_code == ConfigErrorCode.INVALID_ENV
+    assert err_summary["manifest_key"] is None
+    assert (err_summary["success"], err_summary["data_jobs"], err_summary["empty_jobs"], err_summary["fail"]) == (
+        1,
+        1,
+        0,
+        3,
+    )
+    assert {d["job_id"]: d["status"] for d in err_summary["details"]} == {
+        "j_ok": STATUS_SUCCESS,
+        "crash_extract": STATUS_FAIL_EXTRACT,
+        "j_false": STATUS_FAIL_LOAD,
+        "j_crash": STATUS_SYSTEM_ERROR,
+    }
 
 
 # ==============================================================================
@@ -476,6 +707,8 @@ def test_silver_pipeline_builds_five_pure_domain_ledgers_upserts_by_market_filen
         market="asia",
         manifest_store=_InMemoryManifestStore(preset=manifest),
     )
+    range_bronze_mstore = _InMemoryManifestStore(preset=manifest)
+    range_silver_mstore = _InMemorySilverManifestStore()
     silver_range = SilverPipeline(
         task_name="silver_daily_asia",
         workflow_config=silver_wf,
@@ -484,7 +717,8 @@ def test_silver_pipeline_builds_five_pure_domain_ledgers_upserts_by_market_filen
         loader_service=loader_range,
         job_specs=job_specs,
         market="asia",
-        manifest_store=_InMemoryManifestStore(preset=manifest),
+        manifest_store=range_bronze_mstore,
+        silver_manifest_store=range_silver_mstore,
     )
 
     # 실행 (Act) — 1) 단일 기준일(20260515) 5대 도메인 적재  2) 구간 백필(20260514~20260515) 하한·상한 경계 필터링
@@ -505,6 +739,9 @@ def test_silver_pipeline_builds_five_pure_domain_ledgers_upserts_by_market_filen
         assert dto.meta["write_mode"] == WRITE_MODE_UPSERT_MONTHLY
         assert dto.meta["upsert_keys"] == ("job_id", "trade_date")
         assert dto.meta["sort_by"] == ("trade_date", "job_id")
+        assert {"year", "month"} <= set(dto.data.columns)
+        assert "day" not in dto.data.columns
+        assert set(zip(dto.data["year"], dto.data["month"], strict=True)) == {("2026", "05")}
 
     market_df = by_table["market"].data
     assert list(market_df["trade_date"]) == [pd.Timestamp("2026-05-15"), pd.Timestamp("2026-05-15")]
@@ -516,8 +753,21 @@ def test_silver_pipeline_builds_five_pure_domain_ledgers_upserts_by_market_filen
     for non_market in ("macro", "commodity", "crypto", "equity"):
         assert "instrument_type" not in by_table[non_market].data.columns
 
-    # 구간 백필 하한 경계 검증: 2026-05-13(< start_date) 및 2026-05-16(> end_date) 제외, 2026-05-14~15 유지
+    # 구간 백필 하한 경계 + 상류 Bronze 매니페스트 구간 조회 인자 및 하류 Silver 매니페스트 구간 영속화 검증
     assert range_summary["status"] == STATUS_SUCCESS
+    assert range_bronze_mstore.load_calls == [
+        {
+            "workflow_id": "bronze_daily_asia",
+            "execution_date": "20260515",
+            "start_date": "20260514",
+            "end_date": "20260515",
+        }
+    ]
+    assert len(range_silver_mstore.saved) == 1
+    assert (range_silver_mstore.saved[0].start_date, range_silver_mstore.saved[0].end_date) == (
+        "20260514",
+        "20260515",
+    )
     range_macro_df = next(dto.data for dto in loader_range.loaded_dtos if dto.meta["table_path"] == "macro")
     assert list(range_macro_df["trade_date"]) == list(pd.to_datetime(["2026-05-14", "2026-05-15"]))
     assert list(range_macro_df["value"]) == pytest.approx([3.55, 3.60])
@@ -679,10 +929,17 @@ def test_silver_pipeline_guards_manifest_failures_missing_bundles_all_holiday_an
             job_specs=specs_single, market="asia",
         ).run_batch(execution_date="20260515")
     )
+    silver_mf_tr_err = _InMemorySilverManifestStore()
     res_tr_err = asyncio.run(
         SilverPipeline(
-            "s_tr", wf, _ConfigurableReader("dual_valid"), _FaultyTransformer("transform_err"), _SpyLoaderSvc(),
-            job_specs=specs_single, market="asia",
+            "s_tr",
+            wf,
+            _ConfigurableReader("dual_valid"),
+            _FaultyTransformer("transform_err"),
+            _SpyLoaderSvc(),
+            job_specs=specs_single,
+            market="asia",
+            silver_manifest_store=silver_mf_tr_err,
         ).run_batch(execution_date="20260515")
     )
     res_tr_unknown = asyncio.run(
@@ -697,11 +954,19 @@ def test_silver_pipeline_guards_manifest_failures_missing_bundles_all_holiday_an
             job_specs=specs_single, market="asia",
         ).run_batch(execution_date="20260515")
     )
-    # 부분 적재 실패(macro 성공 후 market False 반환 -> LoaderError -> STATUS_FAIL_PROCESS)
+    # 부분 적재 실패(macro 성공 후 market False 반환 -> LoaderError -> STATUS_FAIL_PROCESS + FAILED 매니페스트)
     loader_partial = _SpyLoaderSvc(table_outcomes={"market": False})
+    silver_mf_partial = _InMemorySilverManifestStore()
     res_partial_load = asyncio.run(
         SilverPipeline(
-            "s_pload", wf, _ConfigurableReader("dual_valid"), ts_dual, loader_partial, job_specs=specs_dual, market="asia"
+            "s_pload",
+            wf,
+            _ConfigurableReader("dual_valid"),
+            ts_dual,
+            loader_partial,
+            job_specs=specs_dual,
+            market="asia",
+            silver_manifest_store=silver_mf_partial,
         ).run_batch(execution_date="20260515")
     )
     res_sys_crash = asyncio.run(
@@ -721,12 +986,268 @@ def test_silver_pipeline_guards_manifest_failures_missing_bundles_all_holiday_an
     assert res_reader_err["status"] == STATUS_FAIL_PROCESS and res_reader_err["details"][0]["status"] == STATUS_FAIL_READ
     assert res_runtime_rd_err["status"] == STATUS_FAIL_PROCESS and res_runtime_rd_err["details"][0]["status"] == STATUS_FAIL_READ
     assert res_cfg_rd_err["status"] == STATUS_FAIL_PROCESS
+    assert res_cfg_rd_err["error_info"]["error_type"] == "ConfigurationError"
+    assert res_cfg_rd_err["details"] == [] and res_cfg_rd_err["fail_jobs"] == 0
     assert res_missing_date["status"] == STATUS_FAIL_PROCESS and res_missing_date["details"][0]["status"] == STATUS_FAIL_TRANSFORM
     assert res_tr_err["status"] == STATUS_FAIL_PROCESS and res_tr_err["details"][0]["status"] == STATUS_FAIL_TRANSFORM
+    assert res_tr_err["manifest_key"] is not None
+    assert len(silver_mf_tr_err.saved) == 1
+    assert silver_mf_tr_err.saved[0].status == MANIFEST_SILVER_FAILED
+    assert silver_mf_tr_err.saved[0].loaded_tables == {}
+    assert silver_mf_tr_err.saved[0].error and "판독·변환 실패" in silver_mf_tr_err.saved[0].error
     assert res_tr_unknown["status"] == STATUS_FAIL_PROCESS and res_tr_unknown["details"][0]["status"] == STATUS_FAIL_UNKNOWN
     assert res_tr_cfg["status"] == STATUS_FAIL_PROCESS
+    assert res_tr_cfg["error_info"]["error_type"] == "ConfigurationError"
+    assert res_tr_cfg["details"] == [] and res_tr_cfg["fail_jobs"] == 0
     assert res_partial_load["status"] == STATUS_FAIL_PROCESS and loader_partial.summary_calls == 1
+    assert res_partial_load["manifest_key"] is not None
+    assert len(silver_mf_partial.saved) == 1
+    assert silver_mf_partial.saved[0].status == MANIFEST_SILVER_FAILED
+    assert silver_mf_partial.saved[0].loaded_tables == {}
+    assert silver_mf_partial.saved[0].error and "market" in silver_mf_partial.saved[0].error
     assert res_sys_crash["status"] == STATUS_SYSTEM_ERROR
+
+
+def test_silver_pipeline_enforces_manifest_gate_and_persists_silver_run_manifests() -> None:
+    # 준비 (Arrange) — 상류 Bronze 매니페스트 필수 게이트(require_manifest=True) 및 다중 도메인 SilverRunManifest 3상태 기록 검증
+    kis_policy = SchemaPolicyConfig(
+        provider="KIS",
+        payload_type="dict",
+        explode_targets=["output2"],
+        columns={
+            "stck_bsop_date": {"name": "trade_date", "type": "date"},
+            "stck_oprc": {"name": "open", "type": "float32"},
+            "stck_hgpr": {"name": "high", "type": "float32"},
+            "stck_lwpr": {"name": "low", "type": "float32"},
+            "bstp_nmix_prpr": {"name": "close", "type": "float32"},
+            "acml_vol": {"name": "volume", "type": "float64"},
+        },
+    )
+    ecos_policy = SchemaPolicyConfig(
+        provider="ECOS",
+        payload_type="dict",
+        explode_targets=["StatisticSearch.row"],
+        columns={
+            "TIME": {"name": "trade_date", "type": "date"},
+            "DATA_VALUE": {"name": "value", "type": "float64"},
+        },
+    )
+    job_specs = {
+        "ecos_10y": _make_spec(
+            "ecos_10y",
+            source_id="ecos_daily",
+            provider="ECOS",
+            schema_id="ecos",
+            asset_class="macro",
+        ),
+        "kis_kospi": _make_spec(
+            "kis_kospi",
+            source_id="kis_mkt",
+            provider="KIS",
+            schema_id="kis",
+            asset_class="market",
+            instrument_type="index",
+        ),
+    }
+    transformer_svc = TransformerService(
+        schemas={"ecos": ecos_policy, "kis": kis_policy},
+        job_schema_map={"ecos_10y": "ecos", "kis_kospi": "kis"},
+    )
+    wf = SilverWorkflowConfig(
+        description="silver asia",
+        layer="silver",
+        upstream="bronze_daily_asia",
+        source_dataset="bronze",
+        target_dataset="silver",
+    )
+
+    class _MultiDomainBundleReader:
+        def __init__(
+            self,
+            market_rows: list[dict[str, str]],
+            macro_rows: list[dict[str, str]],
+        ) -> None:
+            self._market_rows = market_rows
+            self._macro_rows = macro_rows
+
+        def read_object_stream(self, s3_key: str, *args: Any, **kwargs: Any) -> Iterator[Any]:
+            if "ecos" in s3_key:
+                yield [{"job_id": "ecos_10y", "payload": {"StatisticSearch": {"row": self._macro_rows}}}]
+            else:
+                yield [{"job_id": "kis_kospi", "payload": {"rt_cd": "0", "output2": self._market_rows}}]
+
+        def read_stream(self, *, job_id: str, **kwargs: Any) -> Iterator[Any]:
+            if job_id == "ecos_daily":
+                if not self._macro_rows:
+                    return iter([])
+                yield [{"job_id": "ecos_10y", "payload": {"StatisticSearch": {"row": self._macro_rows}}}]
+            else:
+                if not self._market_rows:
+                    return iter([])
+                yield [{"job_id": "kis_kospi", "payload": {"rt_cd": "0", "output2": self._market_rows}}]
+
+        def log_batch_summary(self) -> None:
+            return None
+
+    # macro(20260514, float32 오버플로우 1행) + market(20260514 high<low 1행 + 20260515 정상 1행)
+    # → 다중 도메인 합산 invalid_quality_rows == 2, max_trade_date == "20260515"
+    mixed_macro_rows = [{"TIME": "20260514", "DATA_VALUE": "1e40"}]
+    mixed_quality_rows = [
+        {
+            "stck_bsop_date": "20260514",
+            "stck_oprc": "2550",
+            "stck_hgpr": "2500",
+            "stck_lwpr": "2600",
+            "bstp_nmix_prpr": "2550",
+            "acml_vol": "1000",
+        },
+        {
+            "stck_bsop_date": "20260515",
+            "stck_oprc": "2590",
+            "stck_hgpr": "2620",
+            "stck_lwpr": "2580",
+            "bstp_nmix_prpr": "2600",
+            "acml_vol": "1200",
+        },
+    ]
+    valid_bronze_manifest = BronzeRunManifest(
+        workflow_id="bronze_daily_asia",
+        execution_date="20260515",
+        extract_mode="TODAY",
+        created_at="2026-05-15T16:00:00+09:00",
+        sources={
+            "ecos_daily": SourceBundleRecord("ecos_daily", "ECOS", "bronze/ecos_daily.jsonl.zst", ("ecos_10y",)),
+            "kis_mkt": SourceBundleRecord("kis_mkt", "KIS", "bronze/kis_mkt.jsonl.zst", ("kis_kospi",)),
+        },
+        jobs={
+            "ecos_10y": JobRunRecord("ecos_10y", "ecos_daily", "ECOS", MANIFEST_JOB_SUCCESS, 1),
+            "kis_kospi": JobRunRecord("kis_kospi", "kis_mkt", "KIS", MANIFEST_JOB_SUCCESS, 2),
+        },
+    )
+    all_empty_bronze_manifest = BronzeRunManifest(
+        workflow_id="bronze_daily_asia",
+        execution_date="20260515",
+        extract_mode="TODAY",
+        created_at="2026-05-15T16:00:00+09:00",
+        sources={},
+        jobs={
+            "ecos_10y": JobRunRecord("ecos_10y", "ecos_daily", "ECOS", MANIFEST_JOB_EMPTY, 0),
+            "kis_kospi": JobRunRecord("kis_kospi", "kis_mkt", "KIS", MANIFEST_JOB_EMPTY, 0),
+        },
+    )
+
+    # 실행 (Act) — 1) manifest_store 주입 + 상류 누락(기본 require_manifest=True) → Fail-Fast + FAILED 매니페스트 기록
+    silver_mf_missing = _InMemorySilverManifestStore()
+    loader_missing = _SpyLoaderSvc()
+    res_missing = asyncio.run(
+        SilverPipeline(
+            task_name="silver_daily_asia",
+            workflow_config=wf,
+            reader_service=_MultiDomainBundleReader(mixed_quality_rows, mixed_macro_rows),
+            transformer_service=transformer_svc,
+            loader_service=loader_missing,
+            job_specs=job_specs,
+            market="asia",
+            manifest_store=_InMemoryManifestStore(preset=None),
+            silver_manifest_store=silver_mf_missing,
+        ).run_batch(execution_date="20260515")
+    )
+
+    # 2) 다중 도메인 정상 실행 → SUCCESS 매니페스트(loaded_tables, invalid_quality_rows=2, max_trade_date="20260515") 기록
+    silver_mf_ok = _InMemorySilverManifestStore()
+    res_ok = asyncio.run(
+        SilverPipeline(
+            task_name="silver_daily_asia",
+            workflow_config=wf,
+            reader_service=_MultiDomainBundleReader(mixed_quality_rows, mixed_macro_rows),
+            transformer_service=transformer_svc,
+            loader_service=_SpyLoaderSvc(),
+            job_specs=job_specs,
+            market="asia",
+            manifest_store=_InMemoryManifestStore(preset=valid_bronze_manifest),
+            silver_manifest_store=silver_mf_ok,
+        ).run_batch(execution_date="20260515")
+    )
+
+    # 3) 휴장 종료(전원 EMPTY_MARKET) → STATUS_SUCCESS + EMPTY_MARKET 매니페스트 기록 + 데이터 S3 적재 생략
+    silver_mf_empty = _InMemorySilverManifestStore()
+    loader_empty = _SpyLoaderSvc()
+    res_empty = asyncio.run(
+        SilverPipeline(
+            task_name="silver_daily_asia",
+            workflow_config=wf,
+            reader_service=_MultiDomainBundleReader([], []),
+            transformer_service=transformer_svc,
+            loader_service=loader_empty,
+            job_specs=job_specs,
+            market="asia",
+            manifest_store=_InMemoryManifestStore(preset=all_empty_bronze_manifest),
+            silver_manifest_store=silver_mf_empty,
+        ).run_batch(execution_date="20260515")
+    )
+
+    # 4) require_manifest=False 폴백 허용 + 실패 매니페스트 best-effort 저장 실패 시 원인 오류 보존
+    silver_mf_opt = _InMemorySilverManifestStore()
+    res_opt = asyncio.run(
+        SilverPipeline(
+            task_name="silver_daily_asia",
+            workflow_config=wf,
+            reader_service=_MultiDomainBundleReader(mixed_quality_rows, mixed_macro_rows),
+            transformer_service=transformer_svc,
+            loader_service=_SpyLoaderSvc(),
+            job_specs=job_specs,
+            market="asia",
+            manifest_store=_InMemoryManifestStore(preset=None),
+            silver_manifest_store=silver_mf_opt,
+            require_manifest=False,
+        ).run_batch(execution_date="20260515")
+    )
+    res_save_fail = asyncio.run(
+        SilverPipeline(
+            task_name="silver_daily_asia",
+            workflow_config=wf,
+            reader_service=_MultiDomainBundleReader(mixed_quality_rows, mixed_macro_rows),
+            transformer_service=transformer_svc,
+            loader_service=_SpyLoaderSvc(),
+            job_specs=job_specs,
+            market="asia",
+            manifest_store=_InMemoryManifestStore(preset=None),
+            silver_manifest_store=_InMemorySilverManifestStore(fail_on_save=True),
+        ).run_batch(execution_date="20260515")
+    )
+
+    # 검증 (Assert)
+    assert res_missing["status"] == STATUS_FAIL_PROCESS
+    assert res_missing["error_info"]["missing_manifest"] is True
+    assert loader_missing.loaded_dtos == []
+    assert len(silver_mf_missing.saved) == 1
+    assert silver_mf_missing.saved[0].status == MANIFEST_SILVER_FAILED
+    assert silver_mf_missing.saved[0].loaded_tables == {}
+    assert silver_mf_missing.saved[0].error is not None
+    assert res_missing["manifest_key"] is not None
+
+    assert res_ok["status"] == STATUS_SUCCESS
+    assert res_ok["invalid_quality_rows"] == 2
+    assert res_ok["manifest_key"] is not None
+    assert len(silver_mf_ok.saved) == 1
+    assert silver_mf_ok.saved[0].status == MANIFEST_SILVER_SUCCESS
+    assert silver_mf_ok.saved[0].loaded_tables == {"macro": 1, "market": 2}
+    assert silver_mf_ok.saved[0].invalid_quality_rows == 2
+    assert silver_mf_ok.saved[0].max_trade_date == "20260515"
+
+    assert res_empty["status"] == STATUS_SUCCESS
+    assert loader_empty.loaded_dtos == []
+    assert len(silver_mf_empty.saved) == 1
+    assert silver_mf_empty.saved[0].status == MANIFEST_SILVER_EMPTY
+    assert silver_mf_empty.saved[0].loaded_tables == {}
+    assert silver_mf_empty.saved[0].max_trade_date is None
+
+    assert res_opt["status"] == STATUS_SUCCESS
+    assert silver_mf_opt.saved[0].status == MANIFEST_SILVER_SUCCESS
+
+    assert res_save_fail["status"] == STATUS_FAIL_PROCESS
+    assert res_save_fail["manifest_key"] is None
+    assert res_save_fail["error_info"]["missing_manifest"] is True
 
 
 # ==============================================================================
@@ -884,6 +1405,7 @@ def test_gold_pipeline_reads_five_domains_with_market_filenames_builds_feature_s
 
     # 2) Feature Store 6테이블(5도메인 + cross_domain) 월별 Upsert(기본 data.parquet) 및 선행 편향 차단
     assert res_range["status"] == STATUS_SUCCESS
+    assert res_range["execution_date"] == "20260515"
     assert (res_range["evaluated_days"], res_range["total_tables"]) == (2, 6)
     by_path = {dto.meta["table_path"]: dto for dto in loader_range.loaded_dtos}
     assert set(by_path) == {
@@ -900,6 +1422,9 @@ def test_gold_pipeline_reads_five_domains_with_market_filenames_builds_feature_s
         assert "filename" not in dto.meta  # 기본 파일명(data.parquet) 계약
         assert pd.Timestamp("2026-05-16") not in set(dto.data["trade_date"])
         assert set(dto.data["trade_date"]) == expected_dates
+        assert {"year", "month"} <= set(dto.data.columns)
+        assert "day" not in dto.data.columns
+        assert set(zip(dto.data["year"], dto.data["month"], strict=True)) == {("2026", "05")}
         if table_path.endswith("/cross_domain"):
             assert dto.meta["upsert_keys"] == ("feature_id", "trade_date")
             assert dto.meta["sort_by"] == ("trade_date", "feature_id")
@@ -1056,7 +1581,12 @@ def test_gold_pipeline_guards_upstream_markets_empty_domains_holiday_and_stage_e
             "g_ld_err",
             wf_single_domain,
             _FixedReader(valid_market),
-            _SpyLoaderSvc(table_outcomes={"feature_store/market": LoaderError("put failed")}),
+            _SpyLoaderSvc(
+                table_outcomes={
+                    "feature_store/market": LoaderError("put failed"),
+                    "feature_store/cross_domain": LoaderError("cross put failed"),
+                }
+            ),
             upstream_markets=("asia",),
         ).run_batch(execution_date="20260515")
     )
@@ -1098,8 +1628,281 @@ def test_gold_pipeline_guards_upstream_markets_empty_domains_holiday_and_stage_e
         "market": STATUS_FAIL_LOAD,
         "cross_domain": STATUS_SUCCESS,
     }
-    assert res_load_err["status"] == STATUS_FAIL_PROCESS
-    assert {d["table_name"]: d["status"] for d in res_load_err["details"]}["market"] == STATUS_FAIL_LOAD
+    assert res_load_err["status"] == STATUS_FAIL_PROCESS and (res_load_err["success"], res_load_err["fail"]) == (0, 2)
+    assert {d["table_name"]: d["status"] for d in res_load_err["details"]} == {
+        "market": STATUS_FAIL_LOAD,
+        "cross_domain": STATUS_FAIL_LOAD,
+    }
     assert res_load_unknown["status"] == STATUS_FAIL_PROCESS
     assert {d["table_name"]: d["status"] for d in res_load_unknown["details"]}["market"] == STATUS_FAIL_UNKNOWN
     assert res_load_cfg["status"] == STATUS_FAIL_PROCESS
+    assert res_load_cfg["error_info"]["error_type"] == "ConfigurationError"
+    assert "details" not in res_load_cfg
+
+
+def test_gold_pipeline_enforces_completeness_gates_domain_search_days_and_lookback_warning() -> None:
+    # 준비 (Arrange) — 3시장 Silver 매니페스트 · 도메인별 확장 판독 창(macro 540d / 기본 150d) · 룩백 미달 경고 캡처
+    upstreams = ["silver_daily_asia", "silver_daily_global", "silver_daily_crypto"]
+
+    def _silver_mf(
+        wf_id: str,
+        market: str,
+        status: str,
+        loaded_tables: dict[str, int] | None = None,
+        error: str | None = None,
+    ) -> SilverRunManifest:
+        return SilverRunManifest(
+            workflow_id=wf_id,
+            market=market,
+            execution_date="20260515",
+            status=status,
+            created_at="2026-05-15T16:10:00+09:00",
+            loaded_tables=loaded_tables if loaded_tables is not None else {},
+            error=error,
+        )
+
+    gold_wf = GoldWorkflowConfig(
+        description="gold with gates and domain search days",
+        layer="gold",
+        upstream=upstreams,
+        source_dataset="silver",
+        target_dataset="gold",
+        domains=["macro", "market"],
+        lookback_trading_days=5,
+        max_search_days=150,
+        domain_search_days={"macro": 540},
+    )
+
+    macro_df = pd.DataFrame(
+        {
+            "trade_date": pd.to_datetime(["2026-05-13", "2026-05-14", "2026-05-15"]),
+            "job_id": ["kr_10y"] * 3,
+            "canonical_key": ["KR10Y"] * 3,
+            "value": [3.50, 3.55, 3.60],
+        }
+    )
+    market_df = pd.DataFrame(
+        {
+            "trade_date": pd.to_datetime(["2026-05-13", "2026-05-14", "2026-05-15"]),
+            "job_id": ["kis_kospi_daily"] * 3,
+            "canonical_key": ["KOSPI"] * 3,
+            "open": [2500.0, 2550.0, 2600.0],
+            "high": [2520.0, 2570.0, 2620.0],
+            "low": [2490.0, 2540.0, 2590.0],
+            "close": [2510.0, 2560.0, 2610.0],
+            "volume": [1000.0, 1100.0, 1200.0],
+        }
+    )
+
+    class _SpyDomainReader:
+        def __init__(self, frames: dict[str, pd.DataFrame]) -> None:
+            self._frames = frames
+            self.calls: list[dict[str, Any]] = []
+
+        def read_date_range(
+            self,
+            subpath: str,
+            start_date: datetime.date,
+            end_date: datetime.date,
+            *,
+            source_layer: str,
+            date_col: str = "trade_date",
+            filenames: tuple[str, ...] | None = None,
+        ) -> pd.DataFrame:
+            self.calls.append(
+                {
+                    "subpath": subpath,
+                    "start_date": start_date,
+                    "end_date": end_date,
+                    "filenames": filenames,
+                }
+            )
+            return self._frames.get(subpath, pd.DataFrame()).copy()
+
+        def log_batch_summary(self) -> None:
+            return None
+
+    class _ListWarningHandler(logging.Handler):
+        def __init__(self) -> None:
+            super().__init__(level=logging.WARNING)
+            self.messages: list[str] = []
+
+        def emit(self, record: logging.LogRecord) -> None:
+            self.messages.append(record.getMessage())
+
+    # 실행 (Act) — 1) Gate 1: 상류 매니페스트 누락 차단  2) Gate 1: 상류 FAILED 차단  3) Gate 1: 전원 EMPTY_MARKET 조기 종료
+    reader_g1_missing = _SpyDomainReader({"macro": macro_df, "market": market_df})
+    loader_g1_missing = _SpyLoaderSvc()
+    res_g1_missing = asyncio.run(
+        GoldPipeline(
+            "gold_g1_miss",
+            gold_wf,
+            reader_g1_missing,
+            loader_g1_missing,
+            upstream_markets=("asia", "global", "crypto"),
+            silver_manifest_store=_InMemorySilverManifestStore(
+                {
+                    "silver_daily_asia": _silver_mf("silver_daily_asia", "asia", MANIFEST_SILVER_SUCCESS, {"macro": 3}),
+                    "silver_daily_global": None,
+                    "silver_daily_crypto": _silver_mf("silver_daily_crypto", "crypto", MANIFEST_SILVER_EMPTY),
+                }
+            ),
+        ).run_batch(execution_date="20260515")
+    )
+
+    reader_g1_failed = _SpyDomainReader({"macro": macro_df, "market": market_df})
+    res_g1_failed = asyncio.run(
+        GoldPipeline(
+            "gold_g1_fail",
+            gold_wf,
+            reader_g1_failed,
+            _SpyLoaderSvc(),
+            upstream_markets=("asia", "global", "crypto"),
+            silver_manifest_store=_InMemorySilverManifestStore(
+                {
+                    "silver_daily_asia": _silver_mf("silver_daily_asia", "asia", MANIFEST_SILVER_SUCCESS, {"macro": 3}),
+                    "silver_daily_global": _silver_mf(
+                        "silver_daily_global", "global", MANIFEST_SILVER_FAILED, error="silver read err"
+                    ),
+                    "silver_daily_crypto": _silver_mf("silver_daily_crypto", "crypto", MANIFEST_SILVER_EMPTY),
+                }
+            ),
+        ).run_batch(execution_date="20260515")
+    )
+
+    reader_g1_empty = _SpyDomainReader({"macro": macro_df, "market": market_df})
+    loader_g1_empty = _SpyLoaderSvc()
+    res_g1_empty = asyncio.run(
+        GoldPipeline(
+            "gold_g1_empty",
+            gold_wf,
+            reader_g1_empty,
+            loader_g1_empty,
+            upstream_markets=("asia", "global", "crypto"),
+            silver_manifest_store=_InMemorySilverManifestStore(
+                {
+                    "silver_daily_asia": _silver_mf("silver_daily_asia", "asia", MANIFEST_SILVER_EMPTY),
+                    "silver_daily_global": _silver_mf("silver_daily_global", "global", MANIFEST_SILVER_EMPTY),
+                    "silver_daily_crypto": _silver_mf("silver_daily_crypto", "crypto", MANIFEST_SILVER_EMPTY),
+                }
+            ),
+        ).run_batch(execution_date="20260515")
+    )
+
+    # 4) Gate 1: 상류 매니페스트 S3 조회 장애(ReaderError) 차단 및 Gate 2: 기대 도메인 판독 누락 차단
+    reader_g1_read_err = _SpyDomainReader({"macro": macro_df, "market": market_df})
+    res_g1_read_err = asyncio.run(
+        GoldPipeline(
+            "gold_g1_rd_err",
+            gold_wf,
+            reader_g1_read_err,
+            _SpyLoaderSvc(),
+            upstream_markets=("asia", "global", "crypto"),
+            silver_manifest_store=_InMemorySilverManifestStore(fail_on_load=True),
+        ).run_batch(execution_date="20260515")
+    )
+
+    valid_upstream_manifests = {
+        "silver_daily_asia": _silver_mf(
+            "silver_daily_asia", "asia", MANIFEST_SILVER_SUCCESS, {"macro": 3, "market": 3}
+        ),
+        "silver_daily_global": _silver_mf("silver_daily_global", "global", MANIFEST_SILVER_EMPTY),
+        "silver_daily_crypto": _silver_mf("silver_daily_crypto", "crypto", MANIFEST_SILVER_EMPTY),
+    }
+    loader_g2_partial = _SpyLoaderSvc()
+    res_g2_partial = asyncio.run(
+        GoldPipeline(
+            "gold_g2_partial",
+            gold_wf,
+            _SpyDomainReader({"macro": macro_df, "market": pd.DataFrame()}),
+            loader_g2_partial,
+            upstream_markets=("asia", "global", "crypto"),
+            silver_manifest_store=_InMemorySilverManifestStore(valid_upstream_manifests),
+        ).run_batch(execution_date="20260515")
+    )
+
+    # 5) 정상 2단계 게이트 통과 + 도메인별 확장 판독 창(macro 540d vs market 150d) + lookback_trading_days 미달 WARNING 로깅
+    reader_ok = _SpyDomainReader({"macro": macro_df, "market": market_df})
+    loader_ok = _SpyLoaderSvc()
+    mf_store_ok = _InMemorySilverManifestStore(valid_upstream_manifests)
+    gold_logger = LogManager.get_logger("GoldPipeline")
+    warn_handler = _ListWarningHandler()
+    gold_logger.addHandler(warn_handler)
+    try:
+        res_ok = asyncio.run(
+            GoldPipeline(
+                "gold_ok_gates",
+                gold_wf,
+                reader_ok,
+                loader_ok,
+                upstream_markets=("asia", "global", "crypto"),
+                silver_manifest_store=mf_store_ok,
+            ).run_batch(start_date="20260514", end_date="20260515")
+        )
+    finally:
+        gold_logger.removeHandler(warn_handler)
+
+    # 6) require_upstream_manifests=False + 상류 1건 누락 + 1건 SUCCESS → Gate 1 통과 및 존재하는 매니페스트 기대 도메인 정상 적재
+    loader_opt_manifest = _SpyLoaderSvc()
+    res_opt_manifest = asyncio.run(
+        GoldPipeline(
+            "gold_opt_manifests",
+            gold_wf,
+            _SpyDomainReader({"macro": macro_df, "market": market_df}),
+            loader_opt_manifest,
+            upstream_markets=("asia", "global", "crypto"),
+            silver_manifest_store=_InMemorySilverManifestStore(
+                {
+                    "silver_daily_asia": _silver_mf(
+                        "silver_daily_asia", "asia", MANIFEST_SILVER_SUCCESS, {"macro": 3, "market": 3}
+                    ),
+                    "silver_daily_global": None,
+                    "silver_daily_crypto": _silver_mf("silver_daily_crypto", "crypto", MANIFEST_SILVER_EMPTY),
+                }
+            ),
+            require_upstream_manifests=False,
+        ).run_batch(execution_date="20260515")
+    )
+
+    # 검증 (Assert)
+    assert res_g1_missing["status"] == STATUS_FAIL_PROCESS
+    assert res_g1_missing["error_info"]["missing_workflows"] == ["silver_daily_global"]
+    assert reader_g1_missing.calls == [] and loader_g1_missing.loaded_dtos == []
+
+    assert res_g1_failed["status"] == STATUS_FAIL_PROCESS
+    assert "silver_daily_global" in res_g1_failed["error_info"]["failed_workflows"]
+    assert reader_g1_failed.calls == []
+
+    assert res_g1_empty["status"] == STATUS_EMPTY
+    assert reader_g1_empty.calls == [] and loader_g1_empty.loaded_dtos == []
+
+    assert res_g1_read_err["status"] == STATUS_FAIL_PROCESS
+    assert reader_g1_read_err.calls == []
+
+    assert res_g2_partial["status"] == STATUS_FAIL_PROCESS
+    assert res_g2_partial["error_info"]["missing_domains"] == ["market"]
+    assert loader_g2_partial.loaded_dtos == []
+
+    assert res_ok["status"] == STATUS_SUCCESS
+    assert res_ok["execution_date"] == "20260515"
+    assert len(mf_store_ok.load_calls) == 3
+    assert all(
+        call["execution_date"] == "20260515"
+        and call["start_date"] == "20260514"
+        and call["end_date"] == "20260515"
+        for call in mf_store_ok.load_calls
+    )
+    calls_by_domain = {call["subpath"]: call for call in reader_ok.calls}
+    assert calls_by_domain["macro"]["start_date"] == datetime.date(2026, 5, 14) - datetime.timedelta(days=540)
+    assert calls_by_domain["market"]["start_date"] == datetime.date(2026, 5, 14) - datetime.timedelta(days=150)
+    assert any(
+        "최소 룩백 거래일(5일)에 미달" in msg and "'macro': 2" in msg and "'market': 2" in msg
+        for msg in warn_handler.messages
+    )
+
+    assert res_opt_manifest["status"] == STATUS_SUCCESS
+    assert res_opt_manifest["execution_date"] == "20260515"
+    assert {"macro", "market"} <= set(res_opt_manifest["loaded_tables"])
+    assert {"feature_store/macro", "feature_store/market"} <= {
+        dto.meta["table_path"] for dto in loader_opt_manifest.loaded_dtos
+    }

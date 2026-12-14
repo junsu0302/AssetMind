@@ -13,6 +13,7 @@ from src.config import (
 )
 from src.loader.loader_service import LoaderService
 from src.pipeline.bronze_pipeline import BronzePipeline
+from src.pipeline.controls.manifest import S3ManifestStore
 from src.pipeline.gold_pipeline import GoldPipeline
 from src.pipeline.pipeline_factory import create_pipeline, resolve_workflow_jobs
 from src.pipeline.silver_pipeline import SilverPipeline
@@ -41,11 +42,11 @@ def test_resolve_workflow_jobs_expands_real_three_market_universes() -> None:
     crypto_silver = resolve_workflow_jobs(cfg.pipeline, "silver_daily_crypto")
     feature_store_gold = resolve_workflow_jobs(cfg.pipeline, "gold_daily_feature_store")
 
-    # 검증 (Assert) — 112 asia + 73 global + 5 crypto = 190건 상호 배타, 선행 0·슬래시 키·instrument_type 매핑
+    # 검증 (Assert) — 112 asia + 48 global + 5 crypto = 165건 상호 배타, 선행 0·슬래시 키·instrument_type 매핑
     assert len(asia_bronze) == 112
-    assert len(global_bronze) == 73
+    assert len(global_bronze) == 48
     assert len(crypto_bronze) == 5
-    assert len(asia_bronze) + len(global_bronze) + len(crypto_bronze) == 190
+    assert len(asia_bronze) + len(global_bronze) + len(crypto_bronze) == 165
     assert set(asia_bronze).isdisjoint(global_bronze)
     assert set(asia_bronze).isdisjoint(crypto_bronze)
     assert set(global_bronze).isdisjoint(crypto_bronze)
@@ -56,12 +57,18 @@ def test_resolve_workflow_jobs_expands_real_three_market_universes() -> None:
 
     assert asia_bronze["kis_kospi_daily"].params["FID_INPUT_ISCD"] == "00001"
     assert asia_bronze["kis_kospi_daily"].instrument_type == "index"
+    assert asia_bronze["kis_kospi_daily"].release_lag_days == 0
     assert asia_bronze["kis_fx_krw_usd_daily"].instrument_type == "fx"
     assert asia_bronze["ecos_bok_base_rate_daily"].params["series_id"] == "722Y001/0101000"
     assert asia_bronze["ecos_bok_base_rate_daily"].instrument_type is None
-    assert global_bronze["kis_nasdaq_daily"].instrument_type == "index"
-    assert global_bronze["kis_commodity_wti_daily"].params["FID_INPUT_ISCD"] == "M0402"
-    assert global_bronze["kis_commodity_wti_daily"].instrument_type is None
+    assert asia_bronze["ecos_bok_base_rate_daily"].release_lag_days == 0
+    assert global_bronze["kis_nasdaq_composite_daily"].params["FID_INPUT_ISCD"] == "COMP"
+    assert global_bronze["kis_nasdaq_composite_daily"].instrument_type == "index"
+    assert global_bronze["fred_us_treasury_10y_daily"].release_lag_days == 1
+    assert global_silver["fred_us_treasury_10y_daily"].release_lag_days == 1
+    assert "kis_dow_jones_commodity_daily" not in global_bronze
+    assert "kis_dow_jones_tires_daily" not in global_bronze
+    assert "kis_commodity_wti_daily" not in global_bronze
     assert crypto_bronze["upbit_krw_btc_daily"].schedule_group == "crypto"
     assert crypto_bronze["upbit_krw_btc_daily"].instrument_type is None
 
@@ -89,35 +96,51 @@ def test_pipeline_factory_wires_real_medallion_layers() -> None:
         ),
     }
 
-    # 실행 (Act) — Bronze / Silver(순수 원장) / Gold(Feature Store) 3계층 파이프라인 실배선 조립
+    # 실행 (Act) — 7개 전체 메달리온 워크플로우(Bronze 3 · Silver 3 · Gold 1) 실배선 조립
     bronze_asia = create_pipeline("bronze_daily_asia", cfg, s3_settings, provider_settings)
+    bronze_global = create_pipeline("bronze_daily_global", cfg, s3_settings, provider_settings)
     bronze_crypto = create_pipeline("bronze_daily_crypto", cfg, s3_settings, provider_settings)
     silver_asia = create_pipeline("silver_daily_asia", cfg, s3_settings)
     silver_global = create_pipeline("silver_daily_global", cfg, s3_settings)
     silver_crypto = create_pipeline("silver_daily_crypto", cfg, s3_settings)
     gold_fs = create_pipeline("gold_daily_feature_store", cfg, s3_settings)
 
-    # 검증 (Assert) — Silver 순수 원장 배선 및 Gold Feature Store 배선(PreprocessorService 미주입)
+    # 검증 (Assert) — 7개 워크플로우 실배선, S3ManifestStore 체인, 도메인별 탐색 창 검증
     assert isinstance(bronze_asia, BronzePipeline)
+    assert isinstance(bronze_global, BronzePipeline)
     assert isinstance(bronze_crypto, BronzePipeline)
     assert isinstance(silver_asia, SilverPipeline)
     assert isinstance(silver_global, SilverPipeline)
     assert isinstance(silver_crypto, SilverPipeline)
     assert isinstance(gold_fs, GoldPipeline)
 
+    for bronze in (bronze_asia, bronze_global, bronze_crypto):
+        assert isinstance(bronze._manifest_store, S3ManifestStore)
+        assert bronze._manifest_store._prefix == "bronze/api_raw"
+
     assert (silver_asia._market, silver_global._market, silver_crypto._market) == (
         "asia",
         "global",
         "crypto",
     )
-    assert silver_asia._manifest_store is not None
-    assert silver_asia._partition_cols == ("year", "month")
-    assert not hasattr(silver_asia, "_indicators")
+    for silver in (silver_asia, silver_global, silver_crypto):
+        assert isinstance(silver._manifest_store, S3ManifestStore)
+        assert silver._manifest_store._prefix == "bronze/api_raw"
+        assert isinstance(silver._silver_manifest_store, S3ManifestStore)
+        assert silver._silver_manifest_store._prefix == "silver"
+        assert silver._require_manifest is True
+        assert silver._partition_cols == ("year", "month")
+        assert not hasattr(silver, "_indicators")
 
     assert gold_fs._upstream_markets == ("asia", "global", "crypto")
     assert gold_fs._market_filenames == ("asia.parquet", "global.parquet", "crypto.parquet")
+    assert isinstance(gold_fs._silver_manifest_store, S3ManifestStore)
+    assert gold_fs._silver_manifest_store._prefix == "silver"
+    assert gold_fs._require_upstream_manifests is True
     assert gold_fs._workflow_config.target_subpath == "feature_store"
-    assert gold_fs._workflow_config.domains == ["macro", "market", "commodity", "crypto"]
+    assert gold_fs._workflow_config.max_search_days == 150
+    assert gold_fs._workflow_config.resolve_search_days("macro") == 540
+    assert gold_fs._workflow_config.domains == ["macro", "market", "crypto"]
     assert gold_fs._partition_cols == ("year", "month")
     assert len(gold_fs._indicators) == 7
     assert set(gold_fs._indicators) == set(cfg.pipeline.indicators)
@@ -143,12 +166,25 @@ def test_storage_services_resolve_prod_catalog_layer_keys() -> None:
         target_dataset="gold",
         s3_settings=s3_settings,
     )
-    bronze_dto = ExtractedDTO(
-        data=[{"job_id": "kis_kospi_daily", "payload": {"output2": []}}],
+    bronze_asia_dto = ExtractedDTO(
+        data=[{"job_id": "kis_asia_japan_nikkei_daily", "payload": {"output2": []}}],
         meta={
             "source": "KIS",
-            "source_id": "kis_domestic_index",
-            "job_id": "kis_domestic_index",
+            "source_id": "kis_overseas_index",
+            "job_id": "kis_overseas_index",
+            "schedule_group": "asia",
+            "execution_date": "20260514",
+            "partition_date": "20260514",
+            "bundle_format": "jsonl",
+        },
+    )
+    bronze_global_dto = ExtractedDTO(
+        data=[{"job_id": "kis_nasdaq_composite_daily", "payload": {"output2": []}}],
+        meta={
+            "source": "KIS",
+            "source_id": "kis_overseas_index",
+            "job_id": "kis_overseas_index",
+            "schedule_group": "global",
             "execution_date": "20260514",
             "partition_date": "20260514",
             "bundle_format": "jsonl",
@@ -164,14 +200,20 @@ def test_storage_services_resolve_prod_catalog_layer_keys() -> None:
     )
 
     # 실행 (Act) — 공개 API로 메달리온 3계층 S3 경로 키 조립
-    bronze_key = bronze_loader.resolve_target_key(bronze_dto)
+    bronze_asia_key = bronze_loader.resolve_target_key(bronze_asia_dto)
+    bronze_global_key = bronze_loader.resolve_target_key(bronze_global_dto)
     silver_prefix = silver_loader.resolve_target_key(silver_dto)
     gold_prefix = gold_loader.resolve_target_key(gold_dto)
 
-    # 검증 (Assert) — bronze JSONL.zst 규약 및 silver 도메인·gold feature_store 경로 일치
-    assert bronze_key == (
-        "bronze/api_raw/provider=kis/source=kis_domestic_index/"
-        "year=2026/month=05/day=14/kis_domestic_index_20260514.jsonl.zst"
+    # 검증 (Assert) — bronze schedule_group 물리 격리 JSONL.zst 규약 및 silver·gold 경로 일치
+    assert bronze_asia_key == (
+        "bronze/api_raw/provider=kis/source=kis_overseas_index/"
+        "year=2026/month=05/day=14/kis_overseas_index_asia_20260514.jsonl.zst"
     )
+    assert bronze_global_key == (
+        "bronze/api_raw/provider=kis/source=kis_overseas_index/"
+        "year=2026/month=05/day=14/kis_overseas_index_global_20260514.jsonl.zst"
+    )
+    assert bronze_asia_key != bronze_global_key
     assert silver_prefix == "silver/market"
     assert gold_prefix == "gold/feature_store/cross_domain"
