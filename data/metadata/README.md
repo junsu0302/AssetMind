@@ -22,7 +22,7 @@
 | `currency` | `CHAR(3)` | `NOT NULL` | ISO 4217 통화 코드 | `KRW`, `USD` |
 | `timezone` | `VARCHAR(32)` | `NOT NULL` | IANA 타임존 | `Asia/Seoul`, `America/New_York`, `America/Chicago`, `Europe/London` |
 
-### 1.2 `indices.csv` (국내·해외 주가지수 마스터 — 7컬럼, 116건)
+### 1.2 `indices.csv` (국내·해외 주가지수 및 미국 ETF 마스터 — 7컬럼, 140건)
 | 컬럼명 | PostgreSQL 타입 | 필수 | 설명 | 예시 |
 | :--- | :--- | :---: | :--- | :--- |
 | `symbol` | `VARCHAR(64)` | `PK` | 표준 내부 지수 심볼 | `KOSPI`, `SPX`, `DJI`, `JAPAN_NIKKEI225` |
@@ -30,11 +30,11 @@
 | `country` | `CHAR(2)` | `NOT NULL` | ISO 국가/지역 코드 (`EU` 포함) | `KR`, `US`, `JP`, `EU` |
 | `currency` | `CHAR(3)` | `NOT NULL` | ISO 4217 표시 통화 | `KRW`, `USD`, `EUR` |
 | `timezone` | `VARCHAR(32)` | `NOT NULL` | IANA 시장 타임존 | `Asia/Seoul`, `America/New_York` |
-| `region_group` | `VARCHAR(32)` | `NOT NULL` | 지수 권역 그룹 | `kospi`, `kosdaq`, `us_sp500`, `us_nasdaq`, `us_dow`, `asia`, `europe`, `americas` |
+| `region_group` | `VARCHAR(32)` | `NOT NULL` | 지수·ETF 권역 그룹 | `kospi`, `kosdaq`, `us_sp500`, `us_nasdaq`, `us_dow`, `us_sector`, `us_vol`, `us_etf`, `asia`, `europe`, `americas` |
 | `status` | `VARCHAR(16)` | `NOT NULL` | 활성 상태 (`ACTIVE`, `INACTIVE`) | `ACTIVE` |
 
-### 1.3 `fx.csv` (외환 환율 마스터 — 5컬럼, 14건)
-> 주의: `base_currency`/`quote_currency`는 국제 외환시장 표준 호가 관행(`EUR/USD`, `USD/KRW`) 기준입니다. KIS `FX@*` API를 통한 통화 역환산 연산 적용 전 실제 API 응답 단위를 반드시 실측 검증해야 합니다.
+### 1.3 `fx.csv` (외환 환율 마스터 — 5컬럼, 18건)
+> 주의: `base_currency`/`quote_currency`는 국제 외환시장 표준 호가 관행(`EUR/USD`, `USD/KRW`) 기준입니다. KIS 실측(`2026-12-17`) 결과 `FX@INR`이 `"루피아/달러"`(`USDIDR`, `18408.75`), `FX@IDR`이 `"루피/달러"`(`USDINR`, `92.136`)로 서버 응답이 뒤바뀌어 있어 `vendor_symbols.csv`에서 `vendor_symbol`을 교차 매핑해 교정했습니다.
 
 | 컬럼명 | PostgreSQL 타입 | 필수 | 설명 | 예시 |
 | :--- | :--- | :---: | :--- | :--- |
@@ -44,17 +44,17 @@
 | `name` | `VARCHAR(128)` | `NOT NULL` | 환율명 | `원/달러 환율` |
 | `status` | `VARCHAR(16)` | `NOT NULL` | 활성 상태 | `ACTIVE` |
 
-### 1.4 `crypto.csv` (가상자산 마스터 — 6컬럼, 5건)
+### 1.4 `crypto.csv` (가상자산 마스터 — 6컬럼, 7건)
 | 컬럼명 | PostgreSQL 타입 | 필수 | 설명 | 예시 |
 | :--- | :--- | :---: | :--- | :--- |
 | `symbol` | `VARCHAR(32)` | `PK` | 표준 마켓 심볼 (`{BASE}-{QUOTE}`) | `BTC-KRW`, `ETH-KRW` |
 | `exchange` | `VARCHAR(16)` | `NOT NULL` | `exchanges.exchange` FK | `UPBIT` |
 | `base_currency` | `VARCHAR(16)` | `NOT NULL` | 기초 가상자산 | `BTC`, `ETH`, `SOL` |
-| `quote_currency` | `CHAR(3)` | `NOT NULL` | 결제 통화 | `KRW` |
+| `quote_currency` | `VARCHAR(16)` | `NOT NULL` | 결제 통화 (`KRW`, `USDT` 등 4자 스테이블코인 포함) | `KRW`, `USDT` |
 | `name` | `VARCHAR(128)` | `NOT NULL` | 자산명 | `비트코인(BTC) 원화 마켓` |
 | `status` | `VARCHAR(16)` | `NOT NULL` | 활성 상태 | `ACTIVE` |
 
-### 1.5 `commodities.csv` (원자재 마스터 — 6컬럼, 23건)
+### 1.5 `commodities.csv` (원자재 마스터 — 6컬럼, 25건)
 | 컬럼명 | PostgreSQL 타입 | 필수 | 설명 | 예시 |
 | :--- | :--- | :---: | :--- | :--- |
 | `symbol` | `VARCHAR(32)` | `PK` | 표준 원자재 심볼 | `WTI`, `BRENT`, `GOLD`, `COPPER` |
@@ -64,15 +64,15 @@
 | `is_continuous` | `BOOLEAN` | `NOT NULL` | 연속 근월물 여부 | `true` |
 | `status` | `VARCHAR(16)` | `NOT NULL` | 활성 상태 | `ACTIVE` |
 
-### 1.6 `macro.csv` (거시경제 시계열 마스터 — 8컬럼, 32건, 3NF 정규화)
-> 주가지수는 시장 가격(OHLCV) 데이터이므로 `indices.csv`에서 관리합니다. ECOS 통계표/항목 코드는 3NF 유지를 위해 `series_id`(`722Y001/0101000`) 단일 컬럼으로 보관하며, `ECOSExtractor`가 API 호출 시 `/` 기준으로 분리합니다.
+### 1.6 `macro.csv` (거시경제 시계열 마스터 — 8컬럼, 181건, 3NF 정규화)
+> 주가지수는 시장 가격(OHLCV) 데이터이므로 `indices.csv`에서 관리합니다. 음수 허용이 필요한 KIS 국내 투자자별 일별 순매수(6건)와 FRED IMF 월간 원자재(16건)도 `macro` 도메인에서 함께 관리합니다. ECOS 통계표/항목 코드는 3NF 유지를 위해 `series_id`(`722Y001/0101000` 또는 다중 세그먼트 `141Y004/1A0000/X00/0950`) 단일 컬럼으로 보관하며, `ECOSExtractor`가 API 호출 시 `/` 기준으로 분리합니다.
 
 | 컬럼명 | PostgreSQL 타입 | 필수 | 설명 | 예시 |
 | :--- | :--- | :---: | :--- | :--- |
 | `series_id` | `VARCHAR(64)` | `PK` | 발표 기관 고유 시계열 ID | `DGS10`, `722Y001/0101000` |
 | `agency` | `VARCHAR(16)` | `NOT NULL` | 통계 발표 기관 | `FRED`, `BOK` |
 | `name` | `VARCHAR(255)` | `NOT NULL` | 지표명 | `미국 국채 금리 10년물`, `한국은행 기준금리` |
-| `country` | `CHAR(2)` | `NOT NULL` | 대상 국가 | `US`, `KR` |
+| `country` | `CHAR(2)` | `NOT NULL` | 대상 국가/권역 (`EU`, 글로벌 IMF 원자재용 `GL` 포함) | `US`, `KR`, `EU`, `GL` |
 | `frequency` | `VARCHAR(8)` | `NOT NULL` | 발표 주기 (`D`, `W`, `M`, `Q`, `A`) | `D`, `M` |
 | `units` | `VARCHAR(64)` | `NOT NULL` | 측정 단위 | `Percent`, `Index` |
 | `seasonal_adjustment` | `VARCHAR(16)` | `NULL` | 계절 조정 (`SA`, `NSA`, `SAAR`) | `NSA`, `SA` |
@@ -97,7 +97,7 @@
 
 ---
 
-## 2. 벤더 심볼로지 및 수집 매핑 (`vendor_symbols.csv` — 8컬럼, 190건)
+## 2. 벤더 심볼로지 및 수집 매핑 (`vendor_symbols.csv` — 10컬럼, 380건 · 활성 354건)
 
 > 주의: KIS 국내 지수 코드(`00001`, `00503` 등)의 선행 `0` 보존을 위해 `vendor_symbol`은 반드시 문자열(`dtype=str`)로 로드해야 합니다.
 
@@ -111,6 +111,8 @@
 | `vendor_symbol` | `VARCHAR(64)` | `NOT NULL` | 공급자 API 실제 요청 심볼/시계열 ID | `M0402`, `00001`, `FX@KRW`, `722Y001/0101000` |
 | `schedule_group` | `VARCHAR(16)` | `NOT NULL` | Airflow 일일 배치 스케줄 그룹 (`asia`, `global`, `crypto`) | `asia`, `global`, `crypto` |
 | `is_active` | `BOOLEAN` | `NOT NULL` | 수집 활성화 여부 | `true` |
+| `release_lag_days` | `INTEGER` | `NULL` | 지표별 공식 발표 지연 일수 오버라이드 (공백 시 소스 기본값 폴백) | `1`, `18`, `60` |
+| `tier` | `VARCHAR(8)` | `NOT NULL` | 핵심/보조 지표 구분 (`core`, `aux`) | `core`, `aux` |
 
 ---
 
@@ -120,7 +122,7 @@
 2. **`instrument`** (`instrument_id` 대리키 PK, `asset_class`, `symbol`, `exchange` FK, `name`, `status`, `UNIQUE(asset_class, symbol)`) — 거래 상품 공통 Supertype
 3. **Subtype 1:1 확장 테이블**: `instrument_index`, `instrument_fx`, `instrument_crypto`, `instrument_commodity`, `instrument_equity` (+ `index_constituents`), `instrument_future`, `instrument_option`
 4. **`macro`** (`series_id` PK) — 비거래 거시경제 통계 마스터
-5. **`instrument_symbology`** (`job_id` PK, `provider`, `vendor_symbol`, `canonical_key`, `source_id`, `schedule_group`, `is_active`) — `vendor_symbols.csv` 1:1 적재 테이블 (ETL 전용)
+5. **`instrument_symbology`** (`job_id` PK, `provider`, `vendor_symbol`, `canonical_key`, `source_id`, `schedule_group`, `is_active`, `release_lag_days`, `tier`) — `vendor_symbols.csv` 1:1 적재 테이블 (ETL 전용)
 6. **`ingestion_watermarks`** (`(target_type, target_id, timeframe)` PK) — Airflow Daily/Backfill 수집 상태 테이블
 
 ---

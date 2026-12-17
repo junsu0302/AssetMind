@@ -14,6 +14,7 @@ from src.extractor.providers.abstract_extractor import AbstractExtractor
 # ==============================================================================
 ECOS_RESULT_KEY: str = "RESULT"  # ECOS API 상태 블록 키
 ECOS_SUCCESS_CODE: str = "INFO-000"  # ECOS API 정상 응답 코드
+ECOS_MAX_ROWS_PER_REQUEST: int = 100_000  # ECOS 단일 요청 최대 조회 행 수
 
 
 # ==============================================================================
@@ -22,7 +23,7 @@ ECOS_SUCCESS_CODE: str = "INFO-000"  # ECOS API 정상 응답 코드
 class ECOSExtractor(AbstractExtractor):
     """주입된 ECOSSettings와 ResolvedJobSpec을 기반으로 동작하는 ECOS API 수집기.
 
-    `series_id`('stat_code/item_code1' 형식)를 파싱해 ECOS Path Variable URL을 조립한다.
+    `series_id`('stat_code/item_code1[/item_code2[/item_code3[/item_code4]]]' 형식)를 파싱해 ECOS Path Variable URL을 조립한다.
 
     Attributes:
         base_url (str): ECOS API 기본 URL.
@@ -69,7 +70,7 @@ class ECOSExtractor(AbstractExtractor):
         base_path = self.job_spec.path.strip("/")
         url = (
             f"{self.base_url}/{base_path}/"
-            f"{self.api_key}/json/kr/1/100000/"
+            f"{self.api_key}/json/kr/1/{ECOS_MAX_ROWS_PER_REQUEST}/"
             f"{stat_code}/{cycle}/{start_date}/{end_date}/{item_code}"
         )
         return await self.http_client.get(url)
@@ -105,13 +106,12 @@ def _format_ecos_date(date_str: str, cycle: str) -> str:
 
 
 def _resolve_ecos_codes(params: dict[str, Any], job_id: str) -> tuple[str, str]:
-    """ECOS series_id('stat_code/item_code1')를 분리해 (stat_code, item_code1)을 반환한다."""
-    # 1. 통합 series_id('stat_code/item_code1') 분리 파싱 및 공백 차단
+    """ECOS series_id('stat_code/item_code1[/...4]')를 분리해 (stat_code, item_codes_path)를 반환한다."""
+    # 1. '/' 분할 후 공백 정리·빈 세그먼트·세그먼트 수(2~5, 항목코드 1~4개) 검증
     series_id = str(params.get("series_id") or "").strip()
-    if "/" in series_id:
-        stat_code, item_code = (part.strip() for part in series_id.split("/", 1))
-        if stat_code and item_code:
-            return stat_code, item_code
+    segments = [part.strip() for part in series_id.split("/")]
+    if 2 <= len(segments) <= 5 and all(segments):
+        return segments[0], "/".join(segments[1:])
 
     raise ExtractorError(
         f"ECOS 통계 식별자가 누락되었거나 형식이 잘못되었습니다 (job_id={job_id}, series_id={series_id!r})."
@@ -140,9 +140,45 @@ def _check_ecos_result(container: dict[str, Any], chunk_index: int, total_chunks
     return False
 
 
+def _validate_ecos_chunk_rows(
+    result_body: dict[str, Any],
+    current_rows: list[Any],
+    chunk_no: int,
+    total_chunks: int,
+) -> None:
+    """단일 ECOS 청크의 침묵 절단(list_total_count 초과) 및 내부 중복 TIME을 차단한다."""
+    # 1. list_total_count가 bool 제외 int일 때 수신 건수 또는 단일 요청 상한 초과 여부 검사
+    list_total_count = result_body.get("list_total_count")
+    if (
+        isinstance(list_total_count, int)
+        and not isinstance(list_total_count, bool)
+        and (list_total_count > len(current_rows) or list_total_count > ECOS_MAX_ROWS_PER_REQUEST)
+    ):
+        raise ExtractorError(
+            f"ECOS API 응답 절단 감지 (Chunk {chunk_no}/{total_chunks}): "
+            f"list_total_count={list_total_count}, 수신 row={len(current_rows)}, "
+            f"최대 허용={ECOS_MAX_ROWS_PER_REQUEST}"
+        )
+
+    # 2. 단일 청크 내부 비공백 TIME 중복 차단 (청크 간 경계 중복은 허용)
+    seen_times: set[str] = set()
+    for row in current_rows:
+        if not isinstance(row, dict):
+            continue
+        time_key = str(row.get("TIME") or "").strip()
+        if not time_key:
+            continue
+        if time_key in seen_times:
+            raise ExtractorError(
+                f"ECOS API 단일 청크 내 중복 TIME 감지 (Chunk {chunk_no}/{total_chunks}): "
+                f"TIME='{time_key}' (하위 항목코드 누락 여부를 확인하세요.)"
+            )
+        seen_times.add(time_key)
+
+
 def _merge_ecos_chunks(raw_data_list: list[Any], root_key: str) -> dict[str, Any]:
     """ECOS 응답 청크에서 INFO-200(데이터 없음)을 안전 처리하고 row 리스트를 결합한다."""
-    # 1. 청크 순회 및 RESULT·중첩 컨테이너 타입 검증 후 row 병합
+    # 1. 청크 순회 및 RESULT·중첩 컨테이너 타입·절단·중복 검증 후 row 병합
     merged_data: dict[str, Any] | None = None
     total_chunks = len(raw_data_list)
 
@@ -178,6 +214,8 @@ def _merge_ecos_chunks(raw_data_list: list[Any], root_key: str) -> dict[str, Any
                 f"ECOS API 비정상 row 형식 (Chunk {chunk_no}/{total_chunks}): "
                 f"list가 필요합니다. (Type: {type(raw_rows).__name__})"
             )
+
+        _validate_ecos_chunk_rows(result_body, current_rows, chunk_no, total_chunks)
 
         if merged_data is None:
             merged_data = dict(raw_data)

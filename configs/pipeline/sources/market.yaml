@@ -16,7 +16,7 @@ pipeline:
       provider: "KIS"
       domain: "domestic-stock"
       schema_id: "kis_domestic_index"
-      description: "KIS 국내 주가지수 일봉 (KOSPI 29개 / KOSDAQ 30개)"
+      description: "KIS 국내 주가지수 일봉 (KOSPI 30개 / KOSDAQ 30개, 총 60개)"
       path: "/uapi/domestic-stock/v1/quotations/inquire-daily-indexchartprice"
       tr_id: "FHKUP03500100"
       chunk_size: 60 # FHKUP03500100 1회 호출 상한(50행) 미만 유지(60달력일 ≈ 최대 43거래일)
@@ -32,6 +32,7 @@ pipeline:
         job_id_column: "job_id"
         schedule_group_column: "schedule_group"
         enabled_column: "is_active"
+        release_lag_days_column: "release_lag_days"
         param_columns:
           FID_INPUT_ISCD: "vendor_symbol"
       params:
@@ -47,10 +48,11 @@ pipeline:
       provider: "KIS"
       domain: "overseas-price"
       schema_id: "kis_overseas_index"
-      description: "KIS 해외 주가지수 일봉 (S&P500 / NASDAQ / Dow Jones / 글로벌 17개국, 활성 55개)"
+      description: "KIS 해외 주가지수 일봉 (S&P500 / NASDAQ / Dow Jones / 글로벌 17개국, 활성 57개)"
       path: "/uapi/overseas-price/v1/quotations/inquire-daily-chartprice"
       tr_id: "FHKST03030100"
-      chunk_size: 80 # FHKST03030100 구간 조회 안전화 (추후 한국 휴장일 보정용 청크 오버랩 검토)
+      chunk_size: 80 # FHKST03030100 구간 조회 안전화
+      chunk_overlap_days: 14 # 한국 추석 등 장기 연휴 시 FHKST03030100 거래일 절단 복원용 실측 좌측 오버랩
       base_date: "20000101"
       lookback_fetch_days: 5
       catalog:
@@ -73,10 +75,11 @@ pipeline:
       provider: "KIS"
       domain: "overseas-price"
       schema_id: "kis_overseas_index" # FHKST03030100 응답 필드(ovrs_nmix_*) 규격에 정확히 바인딩
-      description: "KIS 해외 환율 일봉 (주요 및 신흥국 14개 통화쌍)"
+      description: "KIS 해외 환율 일봉 (주요 및 신흥국 18개 통화쌍)"
       path: "/uapi/overseas-price/v1/quotations/inquire-daily-chartprice"
       tr_id: "FHKST03030100"
-      chunk_size: 80 # FHKST03030100 구간 조회 안전화 (추후 한국 휴장일 보정용 청크 오버랩 검토)
+      chunk_size: 80 # FHKST03030100 구간 조회 안전화
+      chunk_overlap_days: 14 # 한국 추석 등 장기 연휴 시 FHKST03030100 거래일 절단 복원용 실측 좌측 오버랩
       base_date: "20000101"
       lookback_fetch_days: 5
       catalog:
@@ -91,3 +94,57 @@ pipeline:
         FID_INPUT_DATE_1: "$START_DATE"
         FID_INPUT_DATE_2: "$END_DATE"
         FID_PERIOD_DIV_CODE: "D"
+
+    kis_market_etf_ams:
+      enabled: true
+      asset_class: "market"
+      instrument_type: "etf"
+      provider: "KIS"
+      domain: "overseas-price"
+      schema_id: "kis_overseas_equity"
+      description: "KIS 미국 상장 글로벌·채권·섹터 ETF 일봉 (AMEX/NYSE Arca, 16개)"
+      path: "/uapi/overseas-price/v1/quotations/dailyprice"
+      tr_id: "HHDFS76240000"
+      chunk_size: 100
+      base_date: "20050101"
+      lookback_fetch_days: 5
+      catalog:
+        <<: *market_vendor_catalog
+        filter:
+          source_id: "kis_market_etf_ams"
+        master_file: "data/metadata/indices.csv"
+        param_columns:
+          SYMB: "vendor_symbol"
+      params:
+        AUTH: ""
+        EXCD: "AMS"
+        GUBN: "0"
+        BYMD: "$END_DATE"
+        MODP: "1"
+
+    kis_market_etf_nas:
+      enabled: true
+      asset_class: "market"
+      instrument_type: "etf"
+      provider: "KIS"
+      domain: "overseas-price"
+      schema_id: "kis_overseas_equity"
+      description: "KIS 미국 상장 글로벌·채권·섹터 ETF 일봉 (NASDAQ, 4개)"
+      path: "/uapi/overseas-price/v1/quotations/dailyprice"
+      tr_id: "HHDFS76240000"
+      chunk_size: 100
+      base_date: "20050101"
+      lookback_fetch_days: 5
+      catalog:
+        <<: *market_vendor_catalog
+        filter:
+          source_id: "kis_market_etf_nas"
+        master_file: "data/metadata/indices.csv"
+        param_columns:
+          SYMB: "vendor_symbol"
+      params:
+        AUTH: ""
+        EXCD: "NAS"
+        GUBN: "0"
+        BYMD: "$END_DATE"
+        MODP: "1"

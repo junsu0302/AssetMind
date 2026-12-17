@@ -81,3 +81,111 @@ pipeline:
       left_col: "value"
       right_job: "fred_us_treasury_2y_daily"
       right_col: "value"
+
+    kr_us_base_rate_spread:
+      description: "한-미 기준금리차 (한국은행 기준금리 - 미국 실효 연방기금금리)"
+      category: "cross_rate_spread"
+      operation: "spread"
+      left_job: "ecos_bok_base_rate_daily"
+      left_col: "value"
+      right_job: "fred_us_base_rate_daily"
+      right_col: "value"
+
+    # --------------------------------------------------------------------------
+    # 추가 단기 신용·장단기 금리차 및 무역수지 스프레드
+    # --------------------------------------------------------------------------
+    kr_cp_cd_spread:
+      description: "한국 단기 신용 스프레드 (CP 91일 - CD 91일)"
+      category: "credit_spread"
+      operation: "spread"
+      left_job: "ecos_cp_91d_daily"
+      left_col: "value"
+      right_job: "ecos_cd_91d_daily"
+      right_col: "value"
+
+    us_yield_spread_10y_3m:
+      description: "미국 국채 장단기 금리차 (10년물 - 3개월물)"
+      category: "yield_spread"
+      operation: "spread"
+      left_job: "fred_us_treasury_10y_daily"
+      left_col: "value"
+      right_job: "fred_us_treasury_3m_daily"
+      right_col: "value"
+
+    kr_trade_balance_monthly:
+      description: "한국 월간 무역수지 (수출총액 - 수입총액, 통관기준 천불)"
+      category: "trade_balance"
+      operation: "spread"
+      left_job: "ecos_kr_export_total_monthly"
+      left_col: "value"
+      right_job: "ecos_kr_import_total_monthly"
+      right_col: "value"
+
+    # --------------------------------------------------------------------------
+    # 교차 자산 상대 비율 (ratio_minus_one)
+    # --------------------------------------------------------------------------
+    copper_gold_ratio:
+      description: "구리/금 상대 비율 (CPER / GLD - 1)"
+      category: "cross_asset_ratio"
+      operation: "ratio_minus_one"
+      left_job: "kis_etf_copper_cper_daily"
+      left_col: "close"
+      right_job: "kis_etf_gold_gld_daily"
+      right_col: "close"
+
+    ewy_kospi_ratio:
+      description: "USD 기준 EWY / KRW 기준 KOSPI - 1, 환율 미조정 상대 비율"
+      category: "cross_asset_ratio"
+      operation: "ratio_minus_one"
+      left_job: "kis_etf_msci_korea_ewy_daily"
+      left_col: "close"
+      right_job: "kis_kospi_daily"
+      right_col: "close"
+
+    us_growth_defensive_xlk_xlu_ratio:
+      description: "미국 성장주/방어주 상대 비율 (XLK / XLU - 1)"
+      category: "cross_asset_ratio"
+      operation: "ratio_minus_one"
+      left_job: "kis_etf_us_technology_xlk_daily"
+      left_col: "close"
+      right_job: "kis_etf_us_utilities_xlu_daily"
+      right_col: "close"
+
+    us_credit_risk_hyg_tlt_ratio:
+      description: "미국 크레딧 리스크 선호 비율 (HYG / TLT - 1)"
+      category: "cross_asset_ratio"
+      operation: "ratio_minus_one"
+      left_job: "kis_etf_us_high_yield_hyg_daily"
+      left_col: "close"
+      right_job: "kis_etf_us_treasury_20y_tlt_daily"
+      right_col: "close"
+
+    # --------------------------------------------------------------------------
+    # 유동성 및 실물 경기 사이클 비율 (ratio_minus_one)
+    # --------------------------------------------------------------------------
+    us_m1_m2_ratio:
+      description: "미국 협의/광의 통화량 비율 (M1 / M2 - 1)"
+      category: "liquidity_ratio"
+      operation: "ratio_minus_one"
+      left_job: "fred_us_m1_money_supply_monthly"
+      left_col: "value"
+      right_job: "fred_us_m2_money_supply_monthly"
+      right_col: "value"
+
+    kr_m1_m2_ratio:
+      description: "한국 협의/광의 통화량 비율 (M1 평잔 SA / M2 평잔 SA - 1)"
+      category: "liquidity_ratio"
+      operation: "ratio_minus_one"
+      left_job: "ecos_kr_m1_avg_sa_monthly"
+      left_col: "value"
+      right_job: "ecos_kr_m2_avg_sa_monthly"
+      right_col: "value"
+
+    kr_mfg_shipment_inventory_ratio:
+      description: "한국 광공업 출하/재고 비율 (출하지수 SA / 재고지수 SA - 1)"
+      category: "macro_cycle_ratio"
+      operation: "ratio_minus_one"
+      left_job: "ecos_kr_mining_mfg_shipment_sa_monthly"
+      left_col: "value"
+      right_job: "ecos_kr_mining_mfg_inventory_sa_monthly"
+      right_col: "value"

@@ -54,7 +54,7 @@ feature:
 
     # [Task 3] 매크로 및 교차 자산 (MacroCrossAsset)
     - task_name: "MacroCrossAsset"
-      enabled: false # TODO: data/metadata/macro.csv에 미국 기준금리(FRED DFF/FEDFUNDS) 추가 후 활성화
+      enabled: true
       params:
         us_treasury_spread:
           ten_year_yield: "fred_us_treasury_10y_daily_value"
@@ -62,15 +62,15 @@ feature:
           change_lookback_days: 20
         us_kr_rate_difference:
           korea_base_rate: "ecos_bok_base_rate_daily_value"
-          us_base_rate: "fred_us_base_rate" # TODO: 미국 기준금리 수집 job 추가 시 컬럼명 확정 필요
+          us_base_rate: "fred_us_base_rate_daily_value"
           momentum_window_days: 20
         us_kr_market_lag:
-          us_equity: "kis_nasdaq_daily_close"
+          us_equity: "kis_nasdaq_composite_daily_close"
           korea_equity: "kis_kospi_daily_close"
           time_lag_days: 1
         coin_equity_correlation:
           coin_price: "upbit_krw_btc_daily_close"
-          equity_price: "kis_nasdaq_daily_close"
+          equity_price: "kis_nasdaq_composite_daily_close"
           correlation_window_days: 20
 
     # [Task 4] 파생상품 및 거래량 (DerivativesVolume)

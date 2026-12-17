@@ -107,9 +107,9 @@ def test_load_configs_propagates_runtime_overrides_and_supports_selective_domain
 
 
 def test_load_configs_satisfies_pipeline_domain_contracts() -> None:
-    # 준비 (Arrange) — 전체 자산군·5대 Silver 도메인·3시장 그룹·Gold Feature Store·지표 7종 계약 정의
+    # 준비 (Arrange) — 전체 자산군·5대 Silver 도메인·3시장 그룹·Gold Feature Store·지표 18종 계약 정의
     expected_all_asset_classes = {"macro", "market", "commodity", "crypto", "equity", "derivatives"}
-    expected_enabled_domains = {"macro", "market", "crypto"}
+    expected_enabled_domains = {"macro", "market", "commodity", "crypto"}
     expected_markets = ("asia", "global", "crypto")
     expected_indicator_ids = {
         "us_yield_spread_10y_2y",
@@ -119,12 +119,23 @@ def test_load_configs_satisfies_pipeline_domain_contracts() -> None:
         "kr_credit_spread_aa_ktb3y",
         "kr_us_10y_spread",
         "kr_us_2y_spread",
+        "kr_us_base_rate_spread",
+        "kr_cp_cd_spread",
+        "us_yield_spread_10y_3m",
+        "kr_trade_balance_monthly",
+        "copper_gold_ratio",
+        "ewy_kospi_ratio",
+        "us_m1_m2_ratio",
+        "kr_m1_m2_ratio",
+        "us_growth_defensive_xlk_xlu_ratio",
+        "us_credit_risk_hyg_tlt_ratio",
+        "kr_mfg_shipment_inventory_ratio",
     }
 
     # 실행 (Act) — 실제 configs/*.yaml 로드
     cfg = load_config(env="dev", domains=["pipeline"])
 
-    # 검증 (Assert) — 자산군·instrument_type, 3시장 체인, gold_daily_feature_store, 지표 7종(scope 제거), 전처리 정책
+    # 검증 (Assert) — 자산군·instrument_type, 3시장 체인, gold_daily_feature_store, 지표 18종(scope 제거), 전처리 정책
     assert cfg.pipeline is not None
     assert {src.asset_class for src in cfg.pipeline.sources.values()} == expected_all_asset_classes
     assert {
@@ -170,12 +181,15 @@ def test_load_configs_satisfies_pipeline_domain_contracts() -> None:
     assert gold.domain_search_days == {"macro": 540}
     assert gold.resolve_search_days("macro") == 540
     assert gold.resolve_search_days("market") == 150
-    assert gold.domains == ["macro", "market", "crypto"]
+    assert gold.domains == ["macro", "market", "commodity", "crypto"]
     assert not hasattr(gold, "persist_masks")
 
     assert set(cfg.pipeline.indicators) == expected_indicator_ids
     assert all(not hasattr(ind, "scope") for ind in cfg.pipeline.indicators.values())
-    assert all(ind.operation == "spread" for ind in cfg.pipeline.indicators.values())
+    assert {ind.operation for ind in cfg.pipeline.indicators.values()} == {
+        "spread",
+        "ratio_minus_one",
+    }
 
     prep = cfg.pipeline.preprocessing
     assert prep.missing_value_imputation.locf.enabled is True
@@ -279,7 +293,7 @@ def test_tmp_path_synthetic_yaml_override_fails_fast_without_polluting_real_conf
     assert isinstance(real_gold, GoldWorkflowConfig)
     assert real_gold.target_dataset == "gold"
     assert real_gold.target_subpath == "feature_store"
-    assert len(real_cfg.pipeline.indicators) == 7
+    assert len(real_cfg.pipeline.indicators) == 18
 
 
 def test_invalid_runtime_env_and_inactive_domain_override_propagate_structured_errors(

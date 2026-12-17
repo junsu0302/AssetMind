@@ -160,7 +160,7 @@ class AbstractExtractor(ABC):
         job_spec: ResolvedJobSpec,
         runtime_params: dict[str, Any],
     ) -> list[dict[str, Any]]:
-        """실행 모드(TODAY/RANGE/LEGACY)와 chunk_size를 반영해 날짜 분할 파라미터 목록을 생성한다."""
+        """실행 모드(TODAY/RANGE/LEGACY), chunk_size, chunk_overlap_days를 반영해 날짜 분할 파라미터 목록을 생성한다."""
         # 1. 수집 모드 허용값 정규화·검증 및 실행 기준일(YYYYMMDD) 파싱
         raw_mode = runtime_params.get(PARAM_EXTRACT_MODE)
         if raw_mode is None or (isinstance(raw_mode, str) and not raw_mode.strip()):
@@ -203,7 +203,7 @@ class AbstractExtractor(ABC):
             if key not in _RUNTIME_RESERVED_PARAMS:
                 base_params[key] = value
 
-        # 4. chunk_size 유효성 검증 후 날짜 구간 슬라이싱 및 날짜 매크로 치환
+        # 4. chunk_size·chunk_overlap_days 유효성 검증 후 날짜 구간 슬라이싱(첫 청크 포함 좌측 오버랩) 및 매크로 치환
         if (
             isinstance(job_spec.chunk_size, bool)
             or not isinstance(job_spec.chunk_size, int)
@@ -212,11 +212,17 @@ class AbstractExtractor(ABC):
             raise ExtractorError(
                 f"job_spec.chunk_size는 1 이상의 정수여야 합니다: {job_spec.chunk_size!r}"
             )
+        overlap_days = job_spec.chunk_overlap_days
+        if isinstance(overlap_days, bool) or not isinstance(overlap_days, int) or overlap_days < 0:
+            raise ExtractorError(
+                f"job_spec.chunk_overlap_days는 0 이상의 정수여야 합니다: {overlap_days!r}"
+            )
         chunked_list: list[dict[str, Any]] = []
         current_start = start_dt
         while current_start <= end_dt:
             current_end = min(current_start + timedelta(days=job_spec.chunk_size - 1), end_dt)
-            chunked_list.append(self._replace_macros(base_params, current_start, current_end))
+            fetch_start = current_start - timedelta(days=overlap_days)
+            chunked_list.append(self._replace_macros(base_params, fetch_start, current_end))
             current_start = current_end + timedelta(days=1)
 
         return chunked_list

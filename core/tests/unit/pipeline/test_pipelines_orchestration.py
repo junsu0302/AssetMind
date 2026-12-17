@@ -45,6 +45,9 @@ from src.pipeline.abstract_pipeline import (
 )
 from src.pipeline.bronze_pipeline import STATUS_FAIL_EXTRACT, BronzePipeline
 from src.pipeline.controls.manifest import (
+    MANIFEST_GOLD_EMPTY,
+    MANIFEST_GOLD_FAILED,
+    MANIFEST_GOLD_SUCCESS,
     MANIFEST_JOB_EMPTY,
     MANIFEST_JOB_FAILED,
     MANIFEST_JOB_SUCCESS,
@@ -52,9 +55,11 @@ from src.pipeline.controls.manifest import (
     MANIFEST_SILVER_FAILED,
     MANIFEST_SILVER_SUCCESS,
     BronzeRunManifest,
+    GoldRunManifest,
     JobRunRecord,
     SilverRunManifest,
     SourceBundleRecord,
+    build_gold_manifest_key,
 )
 from src.pipeline.gold_pipeline import GoldPipeline
 from src.pipeline.silver_pipeline import (
@@ -173,14 +178,20 @@ class _InMemorySilverManifestStore:
         self,
         manifests: dict[str, SilverRunManifest | None] | None = None,
         *,
+        prefix: str = "silver",
         fail_on_save: bool = False,
         fail_on_load: bool = False,
     ) -> None:
         self._manifests: dict[str, SilverRunManifest | None] = dict(manifests or {})
+        self._prefix = prefix
         self._fail_on_save = fail_on_save
         self._fail_on_load = fail_on_load
         self.saved: list[SilverRunManifest] = []
         self.load_calls: list[dict[str, Any]] = []
+
+    @property
+    def prefix(self) -> str:
+        return self._prefix
 
     def save_silver_manifest(self, manifest: SilverRunManifest) -> str:
         if self._fail_on_save:
@@ -208,6 +219,36 @@ class _InMemorySilverManifestStore:
         if self._fail_on_load:
             raise ReaderError(f"silver manifest read boom ({workflow_id})")
         return self._manifests.get(workflow_id)
+
+
+class _InMemoryGoldManifestStore:
+    """Gold 매니페스트 영속화·저장 실패 검증용 인메모리 저장소 더블."""
+
+    def __init__(
+        self,
+        *,
+        prefix: str = "gold/feature_store",
+        fail_on_save: bool = False,
+    ) -> None:
+        self._prefix = prefix
+        self._fail_on_save = fail_on_save
+        self.saved: list[GoldRunManifest] = []
+
+    @property
+    def prefix(self) -> str:
+        return self._prefix
+
+    def save_gold_manifest(self, manifest: GoldRunManifest) -> str:
+        if self._fail_on_save:
+            raise LoaderError("gold manifest save failed")
+        self.saved.append(manifest)
+        return build_gold_manifest_key(
+            self._prefix,
+            manifest.workflow_id,
+            manifest.execution_date,
+            start_date=manifest.start_date,
+            end_date=manifest.end_date,
+        )
 
 
 # ==============================================================================
@@ -1906,3 +1947,481 @@ def test_gold_pipeline_enforces_completeness_gates_domain_search_days_and_lookba
     assert {"feature_store/macro", "feature_store/market"} <= {
         dto.meta["table_path"] for dto in loader_opt_manifest.loaded_dtos
     }
+
+
+_GOLD_MANIFEST_UPSTREAMS: tuple[str, ...] = (
+    "silver_daily_asia",
+    "silver_daily_global",
+    "silver_daily_crypto",
+)
+
+
+def _make_silver_manifest_fixture(
+    wf_id: str,
+    market: str,
+    status: str,
+    loaded_tables: dict[str, int] | None = None,
+) -> SilverRunManifest:
+    """Gold 매니페스트 영속화 테스트용 최소 SilverRunManifest 픽스처를 생성한다."""
+    return SilverRunManifest(
+        workflow_id=wf_id,
+        market=market,
+        execution_date="20260515",
+        status=status,
+        created_at="2026-05-15T16:10:00+09:00",
+        loaded_tables=loaded_tables if loaded_tables is not None else {},
+    )
+
+
+def _expected_silver_manifest_keys(
+    workflows: tuple[str, ...] = _GOLD_MANIFEST_UPSTREAMS,
+    *,
+    prefix: str = "silver",
+    execution_date: str = "20260515",
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> dict[str, str]:
+    """상류 Silver 매니페스트 기대 S3 키 매핑(독립 문자열 규약 오라클)을 생성한다."""
+    filename = f"manifest_{start_date}_{end_date}.json" if start_date and end_date else "manifest.json"
+    return {
+        wf: f"{prefix}/_manifests/workflow={wf}/date={execution_date}/{filename}"
+        for wf in workflows
+    }
+
+
+def _make_gold_manifest_frames() -> dict[str, pd.DataFrame]:
+    """2거래일(2026-05-14~15) 최소 macro·market Silver 원장을 생성한다."""
+    return {
+        "macro": pd.DataFrame(
+            {
+                "trade_date": pd.to_datetime(["2026-05-14", "2026-05-15"]),
+                "job_id": ["kr_10y", "kr_10y"],
+                "canonical_key": ["KR10Y", "KR10Y"],
+                "value": [3.55, 3.60],
+            }
+        ),
+        "market": pd.DataFrame(
+            {
+                "trade_date": pd.to_datetime(["2026-05-14", "2026-05-15"]),
+                "job_id": ["kis_kospi_daily", "kis_kospi_daily"],
+                "canonical_key": ["KOSPI", "KOSPI"],
+                "close": [2550.0, 2600.0],
+            }
+        ),
+    }
+
+
+def _run_gold_with_manifests(
+    task_name: str,
+    *,
+    frames: dict[str, pd.DataFrame] | None = None,
+    read_error: Exception | None = None,
+    read_subpaths: list[str] | None = None,
+    table_outcomes: dict[str, bool | Exception] | None = None,
+    silver_store: _InMemorySilverManifestStore | None = None,
+    gold_store: _InMemoryGoldManifestStore | None = None,
+    require_upstream_manifests: bool = True,
+    execution_date: str | None = "20260515",
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> dict[str, Any]:
+    """공용 GoldWorkflowConfig와 경량 Protocol 더블로 GoldPipeline.run_batch를 실행한다."""
+    resolved_frames = frames if frames is not None else _make_gold_manifest_frames()
+
+    class _StubDomainReader:
+        def read_date_range(self, subpath: str, *args: Any, **kwargs: Any) -> pd.DataFrame:
+            if read_subpaths is not None:
+                read_subpaths.append(subpath)
+            if read_error is not None:
+                raise read_error
+            return resolved_frames.get(subpath, pd.DataFrame()).copy()
+
+        def log_batch_summary(self) -> None:
+            return None
+
+    gold_wf = GoldWorkflowConfig(
+        description="gold manifest persistence",
+        layer="gold",
+        upstream=list(_GOLD_MANIFEST_UPSTREAMS),
+        source_dataset="silver",
+        target_dataset="gold",
+        domains=["macro", "market"],
+        lookback_trading_days=2,
+        max_search_days=5,
+    )
+    pipeline = GoldPipeline(
+        task_name,
+        gold_wf,
+        _StubDomainReader(),
+        _SpyLoaderSvc(table_outcomes=table_outcomes),
+        upstream_markets=("asia", "global", "crypto"),
+        silver_manifest_store=silver_store,
+        gold_manifest_store=gold_store,
+        require_upstream_manifests=require_upstream_manifests,
+    )
+    return asyncio.run(
+        pipeline.run_batch(execution_date=execution_date, start_date=start_date, end_date=end_date)
+    )
+
+
+def test_gold_pipeline_persists_gold_manifest_on_success_and_empty_outcomes() -> None:
+    # 준비 (Arrange) — 정상·전원 휴장·부분 휴장(누락 1건) 상류 Silver 매니페스트 및 2거래일/직전일 전용 원장
+    base_frames = _make_gold_manifest_frames()
+    prior_only_frames = {domain: df.iloc[[0]].copy() for domain, df in base_frames.items()}
+    valid_upstreams: dict[str, SilverRunManifest | None] = {
+        "silver_daily_asia": _make_silver_manifest_fixture(
+            "silver_daily_asia", "asia", MANIFEST_SILVER_SUCCESS, {"macro": 2, "market": 2}
+        ),
+        "silver_daily_global": _make_silver_manifest_fixture(
+            "silver_daily_global", "global", MANIFEST_SILVER_EMPTY
+        ),
+        "silver_daily_crypto": _make_silver_manifest_fixture(
+            "silver_daily_crypto", "crypto", MANIFEST_SILVER_EMPTY
+        ),
+    }
+    all_empty_upstreams: dict[str, SilverRunManifest | None] = {
+        "silver_daily_asia": _make_silver_manifest_fixture(
+            "silver_daily_asia", "asia", MANIFEST_SILVER_EMPTY
+        ),
+        "silver_daily_global": _make_silver_manifest_fixture(
+            "silver_daily_global", "global", MANIFEST_SILVER_EMPTY
+        ),
+        "silver_daily_crypto": _make_silver_manifest_fixture(
+            "silver_daily_crypto", "crypto", MANIFEST_SILVER_EMPTY
+        ),
+    }
+    partial_empty_upstreams: dict[str, SilverRunManifest | None] = {
+        "silver_daily_asia": _make_silver_manifest_fixture(
+            "silver_daily_asia", "asia", MANIFEST_SILVER_EMPTY
+        ),
+        "silver_daily_global": None,
+        "silver_daily_crypto": _make_silver_manifest_fixture(
+            "silver_daily_crypto", "crypto", MANIFEST_SILVER_EMPTY
+        ),
+    }
+
+    # 실행 (Act) — 단일일(커스텀 prefix)·구간 SUCCESS 및 EMPTY_MARKET 3분기(전원 휴장·빈 domain_frames·빈 평가 구간) + silver_store=None
+    store_ok_daily = _InMemoryGoldManifestStore()
+    res_ok_daily = _run_gold_with_manifests(
+        "gold_ok_daily",
+        frames=base_frames,
+        silver_store=_InMemorySilverManifestStore(valid_upstreams, prefix="custom/silver"),
+        gold_store=store_ok_daily,
+    )
+
+    store_ok_range = _InMemoryGoldManifestStore()
+    res_ok_range = _run_gold_with_manifests(
+        "gold_ok_range",
+        frames=base_frames,
+        silver_store=_InMemorySilverManifestStore(valid_upstreams),
+        gold_store=store_ok_range,
+        execution_date=None,
+        start_date="20260514",
+        end_date="20260515",
+    )
+
+    all_empty_reads: list[str] = []
+    store_empty_all = _InMemoryGoldManifestStore()
+    res_empty_all = _run_gold_with_manifests(
+        "gold_empty_all",
+        frames=base_frames,
+        read_subpaths=all_empty_reads,
+        silver_store=_InMemorySilverManifestStore(all_empty_upstreams),
+        gold_store=store_empty_all,
+        execution_date=None,
+        start_date="20260514",
+        end_date="20260515",
+    )
+
+    empty_domains_reads: list[str] = []
+    store_empty_domains = _InMemoryGoldManifestStore()
+    res_empty_domains = _run_gold_with_manifests(
+        "gold_empty_domains",
+        frames={},
+        read_subpaths=empty_domains_reads,
+        silver_store=_InMemorySilverManifestStore(partial_empty_upstreams),
+        gold_store=store_empty_domains,
+        require_upstream_manifests=False,
+        execution_date=None,
+        start_date="20260514",
+        end_date="20260515",
+    )
+
+    empty_win_reads: list[str] = []
+    store_empty_win = _InMemoryGoldManifestStore()
+    res_empty_win = _run_gold_with_manifests(
+        "gold_empty_win",
+        frames=prior_only_frames,
+        read_subpaths=empty_win_reads,
+        silver_store=_InMemorySilverManifestStore(valid_upstreams),
+        gold_store=store_empty_win,
+        execution_date=None,
+        start_date="20260515",
+        end_date="20260516",
+    )
+
+    store_no_silver = _InMemoryGoldManifestStore()
+    res_no_silver = _run_gold_with_manifests(
+        "gold_no_silver",
+        frames={},
+        silver_store=None,
+        gold_store=store_no_silver,
+    )
+
+    # 검증 (Assert) — 단일일/구간 키·커스텀 prefix·EMPTY 3분기(판독 호출 여부로 분기 구별)·저장 1건·계보 전파
+    assert res_ok_daily["status"] == STATUS_SUCCESS
+    assert (
+        res_ok_daily["manifest_key"]
+        == "gold/feature_store/_manifests/workflow=gold_ok_daily/date=20260515/manifest.json"
+    )
+    assert len(store_ok_daily.saved) == 1
+    saved_daily = store_ok_daily.saved[0]
+    assert saved_daily.status == MANIFEST_GOLD_SUCCESS
+    assert saved_daily.loaded_tables == res_ok_daily["loaded_tables"]
+    assert saved_daily.loaded_tables["macro"] == 1
+    assert saved_daily.loaded_tables["market"] == 1
+    assert saved_daily.loaded_tables["cross_domain"] > 0
+    assert saved_daily.evaluated_days == 1
+    assert saved_daily.start_date is None and saved_daily.end_date is None and saved_daily.error is None
+    assert saved_daily.upstream_manifests == _expected_silver_manifest_keys(prefix="custom/silver")
+
+    assert res_ok_range["status"] == STATUS_SUCCESS
+    assert (
+        res_ok_range["manifest_key"]
+        == "gold/feature_store/_manifests/workflow=gold_ok_range/date=20260515/manifest_20260514_20260515.json"
+    )
+    assert len(store_ok_range.saved) == 1
+    saved_range = store_ok_range.saved[0]
+    assert saved_range.status == MANIFEST_GOLD_SUCCESS
+    assert (saved_range.start_date, saved_range.end_date) == ("20260514", "20260515")
+    assert saved_range.evaluated_days == 2
+    assert saved_range.loaded_tables == res_ok_range["loaded_tables"]
+    assert saved_range.loaded_tables["macro"] == 2 and saved_range.loaded_tables["market"] == 2
+    assert saved_range.upstream_manifests == _expected_silver_manifest_keys(
+        start_date="20260514", end_date="20260515"
+    )
+
+    assert res_empty_all["status"] == STATUS_EMPTY and all_empty_reads == []
+    assert (
+        res_empty_all["manifest_key"]
+        == "gold/feature_store/_manifests/workflow=gold_empty_all/date=20260515/manifest_20260514_20260515.json"
+    )
+    assert len(store_empty_all.saved) == 1
+    saved_empty_all = store_empty_all.saved[0]
+    assert saved_empty_all.status == MANIFEST_GOLD_EMPTY
+    assert (saved_empty_all.start_date, saved_empty_all.end_date) == ("20260514", "20260515")
+    assert saved_empty_all.loaded_tables == {} and saved_empty_all.evaluated_days == 0
+    assert saved_empty_all.upstream_manifests == _expected_silver_manifest_keys(
+        start_date="20260514", end_date="20260515"
+    )
+
+    # Gate 1 통과 후 Silver 원장 판독 결과 공백(if not domain_frames) 분기 도달 확인
+    assert res_empty_domains["status"] == STATUS_EMPTY and set(empty_domains_reads) == {"macro", "market"}
+    assert (
+        res_empty_domains["manifest_key"]
+        == "gold/feature_store/_manifests/workflow=gold_empty_domains/date=20260515/manifest_20260514_20260515.json"
+    )
+    assert len(store_empty_domains.saved) == 1
+    saved_empty_domains = store_empty_domains.saved[0]
+    assert saved_empty_domains.status == MANIFEST_GOLD_EMPTY
+    assert (saved_empty_domains.start_date, saved_empty_domains.end_date) == ("20260514", "20260515")
+    assert saved_empty_domains.loaded_tables == {} and saved_empty_domains.evaluated_days == 0
+    assert saved_empty_domains.upstream_manifests == _expected_silver_manifest_keys(
+        ("silver_daily_asia", "silver_daily_crypto"), start_date="20260514", end_date="20260515"
+    )
+
+    # Gate 2 통과 후 평가 구간 산출 공백(if not feature_tables) 분기 도달 확인
+    assert res_empty_win["status"] == STATUS_EMPTY and set(empty_win_reads) == {"macro", "market"}
+    assert (
+        res_empty_win["manifest_key"]
+        == "gold/feature_store/_manifests/workflow=gold_empty_win/date=20260516/manifest_20260515_20260516.json"
+    )
+    assert len(store_empty_win.saved) == 1
+    saved_empty_win = store_empty_win.saved[0]
+    assert saved_empty_win.status == MANIFEST_GOLD_EMPTY
+    assert (saved_empty_win.start_date, saved_empty_win.end_date) == ("20260515", "20260516")
+    assert saved_empty_win.loaded_tables == {} and saved_empty_win.evaluated_days == 0
+    assert saved_empty_win.upstream_manifests == _expected_silver_manifest_keys(
+        execution_date="20260516", start_date="20260515", end_date="20260516"
+    )
+
+    # 대표 1건: silver_manifest_store=None 시 upstream_manifests는 빈 매핑 유지
+    assert res_no_silver["status"] == STATUS_EMPTY
+    assert len(store_no_silver.saved) == 1
+    assert store_no_silver.saved[0].status == MANIFEST_GOLD_EMPTY
+    assert store_no_silver.saved[0].upstream_manifests == {}
+
+
+def test_gold_pipeline_persists_gold_manifest_on_failures_and_compat_modes() -> None:
+    # 준비 (Arrange) — 정상 및 1건 누락 상류 Silver 매니페스트와 2거래일 원장
+    base_frames = _make_gold_manifest_frames()
+    valid_upstreams: dict[str, SilverRunManifest | None] = {
+        "silver_daily_asia": _make_silver_manifest_fixture(
+            "silver_daily_asia", "asia", MANIFEST_SILVER_SUCCESS, {"macro": 2, "market": 2}
+        ),
+        "silver_daily_global": _make_silver_manifest_fixture(
+            "silver_daily_global", "global", MANIFEST_SILVER_EMPTY
+        ),
+        "silver_daily_crypto": _make_silver_manifest_fixture(
+            "silver_daily_crypto", "crypto", MANIFEST_SILVER_EMPTY
+        ),
+    }
+    missing_global_upstreams: dict[str, SilverRunManifest | None] = {
+        "silver_daily_asia": _make_silver_manifest_fixture(
+            "silver_daily_asia", "asia", MANIFEST_SILVER_SUCCESS, {"macro": 2}
+        ),
+        "silver_daily_global": None,
+        "silver_daily_crypto": _make_silver_manifest_fixture(
+            "silver_daily_crypto", "crypto", MANIFEST_SILVER_EMPTY
+        ),
+    }
+
+    # 실행 (Act) — Gate 1/2 · 부분 적재 · 도메인(구간)/시스템 예외 · 실패 best-effort · SUCCESS 저장 실패 · bad_date · store=None
+    store_g1 = _InMemoryGoldManifestStore()
+    res_g1 = _run_gold_with_manifests(
+        "gold_g1",
+        frames=base_frames,
+        silver_store=_InMemorySilverManifestStore(missing_global_upstreams),
+        gold_store=store_g1,
+    )
+
+    store_g2 = _InMemoryGoldManifestStore()
+    res_g2 = _run_gold_with_manifests(
+        "gold_g2",
+        frames={"macro": base_frames["macro"], "market": pd.DataFrame()},
+        silver_store=_InMemorySilverManifestStore(valid_upstreams),
+        gold_store=store_g2,
+    )
+
+    store_partial = _InMemoryGoldManifestStore()
+    res_partial = _run_gold_with_manifests(
+        "gold_partial",
+        frames=base_frames,
+        table_outcomes={"feature_store/market": False},
+        silver_store=_InMemorySilverManifestStore(valid_upstreams),
+        gold_store=store_partial,
+    )
+
+    store_domain_err = _InMemoryGoldManifestStore()
+    res_domain_err = _run_gold_with_manifests(
+        "gold_domain_err",
+        read_error=ReaderError("s3 read boom"),
+        silver_store=_InMemorySilverManifestStore(valid_upstreams),
+        gold_store=store_domain_err,
+        execution_date=None,
+        start_date="20260514",
+        end_date="20260515",
+    )
+
+    store_sys_err = _InMemoryGoldManifestStore()
+    res_sys_err = _run_gold_with_manifests(
+        "gold_sys_err",
+        read_error=RuntimeError("unexpected crash"),
+        silver_store=_InMemorySilverManifestStore(valid_upstreams),
+        gold_store=store_sys_err,
+    )
+
+    store_fail_save_err = _InMemoryGoldManifestStore(fail_on_save=True)
+    res_fail_save_err = _run_gold_with_manifests(
+        "gold_fail_save_err",
+        frames=base_frames,
+        silver_store=_InMemorySilverManifestStore(missing_global_upstreams),
+        gold_store=store_fail_save_err,
+    )
+
+    store_success_save_err = _InMemoryGoldManifestStore(fail_on_save=True)
+    res_success_save_err = _run_gold_with_manifests(
+        "gold_success_save_err",
+        frames=base_frames,
+        silver_store=_InMemorySilverManifestStore(valid_upstreams),
+        gold_store=store_success_save_err,
+    )
+
+    store_bad_date = _InMemoryGoldManifestStore()
+    res_bad_date = _run_gold_with_manifests(
+        "gold_bad_date",
+        frames=base_frames,
+        gold_store=store_bad_date,
+        execution_date="20260230",
+    )
+
+    res_no_store_ok = _run_gold_with_manifests("gold_no_store_ok", frames=base_frames, gold_store=None)
+    res_no_store_fail = _run_gold_with_manifests(
+        "gold_no_store_fail", read_error=ReaderError("no store err"), gold_store=None
+    )
+
+    # 검증 (Assert) — 전 실패 분기 저장 1건·계보/구간 키 전파, best-effort vs 비-best-effort, 하위 호환
+    assert res_g1["status"] == STATUS_FAIL_PROCESS
+    assert res_g1["manifest_key"] == "gold/feature_store/_manifests/workflow=gold_g1/date=20260515/manifest.json"
+    assert len(store_g1.saved) == 1
+    assert store_g1.saved[0].status == MANIFEST_GOLD_FAILED
+    assert store_g1.saved[0].error is not None
+    # 미존재(None) 상류 silver_daily_global은 계보 매핑에서 제외되어야 함
+    assert store_g1.saved[0].upstream_manifests == _expected_silver_manifest_keys(
+        ("silver_daily_asia", "silver_daily_crypto")
+    )
+
+    assert res_g2["status"] == STATUS_FAIL_PROCESS
+    assert res_g2["manifest_key"] == "gold/feature_store/_manifests/workflow=gold_g2/date=20260515/manifest.json"
+    assert len(store_g2.saved) == 1
+    assert store_g2.saved[0].status == MANIFEST_GOLD_FAILED
+    assert store_g2.saved[0].error and "market" in store_g2.saved[0].error
+    assert store_g2.saved[0].upstream_manifests == _expected_silver_manifest_keys()
+
+    assert res_partial["status"] == STATUS_FAIL_PROCESS
+    assert (
+        res_partial["manifest_key"]
+        == "gold/feature_store/_manifests/workflow=gold_partial/date=20260515/manifest.json"
+    )
+    assert len(store_partial.saved) == 1
+    saved_partial = store_partial.saved[0]
+    assert saved_partial.status == MANIFEST_GOLD_FAILED
+    assert "market" not in saved_partial.loaded_tables
+    assert saved_partial.loaded_tables["macro"] == 1
+    assert saved_partial.evaluated_days == 1
+    assert saved_partial.error and "적재 실패" in saved_partial.error
+    assert saved_partial.upstream_manifests == _expected_silver_manifest_keys()
+
+    assert res_domain_err["status"] == STATUS_FAIL_PROCESS
+    assert (
+        res_domain_err["manifest_key"]
+        == "gold/feature_store/_manifests/workflow=gold_domain_err/date=20260515/manifest_20260514_20260515.json"
+    )
+    assert len(store_domain_err.saved) == 1
+    saved_domain_err = store_domain_err.saved[0]
+    assert saved_domain_err.status == MANIFEST_GOLD_FAILED
+    assert (saved_domain_err.start_date, saved_domain_err.end_date) == ("20260514", "20260515")
+    assert saved_domain_err.error == "s3 read boom"
+    assert saved_domain_err.upstream_manifests == _expected_silver_manifest_keys(
+        start_date="20260514", end_date="20260515"
+    )
+
+    assert res_sys_err["status"] == STATUS_SYSTEM_ERROR
+    assert (
+        res_sys_err["manifest_key"]
+        == "gold/feature_store/_manifests/workflow=gold_sys_err/date=20260515/manifest.json"
+    )
+    assert len(store_sys_err.saved) == 1
+    assert store_sys_err.saved[0].status == MANIFEST_GOLD_FAILED
+    assert store_sys_err.saved[0].error and "unexpected crash" in store_sys_err.saved[0].error
+    assert store_sys_err.saved[0].upstream_manifests == _expected_silver_manifest_keys()
+
+    # 실패 경로 best-effort: 저장 실패 시에도 원래 Gate 1 실패 상태·error_info를 마스킹하지 않음
+    assert res_fail_save_err["status"] == STATUS_FAIL_PROCESS
+    assert res_fail_save_err["manifest_key"] is None
+    assert res_fail_save_err["error_info"]["missing_workflows"] == ["silver_daily_global"]
+    assert store_fail_save_err.saved == []
+
+    # SUCCESS 경로 비-best-effort: 매니페스트 저장 실패 시 LoaderError가 배치 실패로 전파·보존됨
+    assert res_success_save_err["status"] == STATUS_FAIL_PROCESS
+    assert res_success_save_err["manifest_key"] is None
+    assert res_success_save_err["error_info"]["error_type"] == "LoaderError"
+    assert "gold manifest save failed" in res_success_save_err["error_info"]["message"]
+    assert store_success_save_err.saved == []
+
+    assert res_bad_date["status"] == STATUS_FAIL_PROCESS
+    assert res_bad_date["manifest_key"] is None
+    assert store_bad_date.saved == []
+
+    assert res_no_store_ok["status"] == STATUS_SUCCESS and res_no_store_ok["manifest_key"] is None
+    assert res_no_store_fail["status"] == STATUS_FAIL_PROCESS and res_no_store_fail["manifest_key"] is None

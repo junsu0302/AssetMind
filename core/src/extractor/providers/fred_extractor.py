@@ -70,7 +70,7 @@ class FREDExtractor(AbstractExtractor):
 # Internal Helper Functions
 # ==============================================================================
 def _merge_fred_chunks(raw_data_list: list[Any]) -> dict[str, Any]:
-    """FRED 응답 청크에서 error_message를 검증하고 observations 목록을 하나로 합친다."""
+    """FRED 응답 청크에서 error_message·절단 여부를 검증하고 observations 목록을 하나로 합친다."""
     # 1. 빈 청크 목록 조기 방어 후 청크별 오류·observations 스키마 검증 및 병합
     if not raw_data_list:
         return {FRED_OBSERVATIONS_KEY: [], "count": 0}
@@ -106,6 +106,23 @@ def _merge_fred_chunks(raw_data_list: list[Any]) -> dict[str, Any]:
             raise ExtractorError(
                 f"FRED API 비정상 {FRED_OBSERVATIONS_KEY} 형식 (Chunk {chunk_no}/{total_chunks}): "
                 f"list가 필요합니다. (Type: {type(raw_observations).__name__})"
+            )
+
+        raw_count = raw_data.get("count")
+        raw_limit = raw_data.get("limit")
+        raw_offset = raw_data.get("offset", 0)
+        offset = raw_offset if isinstance(raw_offset, int) and not isinstance(raw_offset, bool) else 0
+        if (
+            isinstance(raw_count, int)
+            and not isinstance(raw_count, bool)
+            and isinstance(raw_limit, int)
+            and not isinstance(raw_limit, bool)
+            and raw_limit > 0
+            and offset + len(current_observations) < raw_count
+        ):
+            raise ExtractorError(
+                f"FRED API 응답 절단 감지 (Chunk {chunk_no}/{total_chunks}): "
+                f"offset={offset}, 수신={len(current_observations)}, count={raw_count}, limit={raw_limit}"
             )
 
         if idx == 0:

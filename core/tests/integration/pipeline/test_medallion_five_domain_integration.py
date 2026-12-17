@@ -45,6 +45,9 @@ from src.pipeline.abstract_pipeline import (
 )
 from src.pipeline.bronze_pipeline import BronzePipeline
 from src.pipeline.controls.manifest import (
+    MANIFEST_GOLD_EMPTY,
+    MANIFEST_GOLD_FAILED,
+    MANIFEST_GOLD_SUCCESS,
     MANIFEST_JOB_FAILED,
     MANIFEST_JOB_SUCCESS,
     MANIFEST_SILVER_EMPTY,
@@ -55,6 +58,7 @@ from src.pipeline.controls.manifest import (
     S3ManifestStore,
     SilverRunManifest,
     SourceBundleRecord,
+    build_gold_manifest_key,
 )
 from src.pipeline.pipeline_factory import create_pipeline, resolve_workflow_jobs
 from src.pipeline.silver_pipeline import STATUS_FAIL_READ
@@ -305,7 +309,7 @@ def _build_manifest_store(
     dataset_key: str,
     s3_settings: S3Settings,
 ) -> S3ManifestStore:
-    """지정된 논리 데이터셋(bronze/silver)용 실제 S3ManifestStore를 생성한다."""
+    """지정된 논리 데이터셋(bronze/silver/gold)용 실제 S3ManifestStore를 생성한다."""
     dataset_cfg, backend_cfg = cfg.global_config.storage.resolve_s3_dataset(dataset_key)
     return S3ManifestStore(
         bucket_name=dataset_cfg.bucket_name,
@@ -1142,8 +1146,13 @@ def test_medallion_blocks_lookahead_bias_and_handles_holiday_empty_window(
         async with gold:
             return await gold.run_batch(execution_date="20260327")
 
+    baseline_gold_manifest_store = _build_manifest_store(cfg, "gold", s3_settings)
     baseline_gold_res = asyncio.run(_run_baseline())
-    baseline_gold_keys = baseline_s3.keys_in_bucket(gold_bucket)
+    baseline_gold_all_keys = baseline_s3.keys_in_bucket(gold_bucket)
+    baseline_gold_keys = [k for k in baseline_gold_all_keys if k.endswith(".parquet")]
+    baseline_gold_manifest = baseline_gold_manifest_store.load_gold_manifest(
+        "gold_daily_feature_store", "20260327"
+    )
     baseline_gold_frames = {
         key: baseline_s3.read_parquet(gold_bucket, key) for key in baseline_gold_keys
     }
@@ -1152,6 +1161,7 @@ def test_medallion_blocks_lookahead_bias_and_handles_holiday_empty_window(
     future_s3 = _InMemoryFakeS3Client()
     _bind_fake_s3(monkeypatch, future_s3)
     future_silver_manifest_store = _build_manifest_store(cfg, "silver", s3_settings)
+    future_gold_manifest_store = _build_manifest_store(cfg, "gold", s3_settings)
     future_silver_loader = LoaderService(
         storage_config=cfg.global_config.storage,
         target_dataset="silver",
@@ -1256,7 +1266,13 @@ def test_medallion_blocks_lookahead_bias_and_handles_holiday_empty_window(
         post_close_upserted,
     ) = asyncio.run(_run_counterfactual_and_holiday())
     gold_after_holiday = future_s3.snapshot_bucket(gold_bucket)
-    future_gold_keys = future_s3.keys_in_bucket(gold_bucket)
+    future_gold_keys = [k for k in future_s3.keys_in_bucket(gold_bucket) if k.endswith(".parquet")]
+    future_gold_manifest_0327 = future_gold_manifest_store.load_gold_manifest(
+        "gold_daily_feature_store", "20260327"
+    )
+    holiday_gold_manifest_0328 = future_gold_manifest_store.load_gold_manifest(
+        "gold_daily_feature_store", "20260328"
+    )
     future_gold_frames = {
         key: future_s3.read_parquet(gold_bucket, key) for key in future_gold_keys
     }
@@ -1310,8 +1326,17 @@ def test_medallion_blocks_lookahead_bias_and_handles_holiday_empty_window(
         f"gold/feature_store/{table}/year=2026/month=03/data.parquet"
         for table in (*SILVER_DOMAINS, "cross_domain")
     )
+    expected_gold_manifest_0327 = build_gold_manifest_key(
+        "gold", "gold_daily_feature_store", "20260327"
+    )
+    expected_gold_manifest_0328 = build_gold_manifest_key(
+        "gold", "gold_daily_feature_store", "20260328"
+    )
     assert baseline_gold_res["status"] == STATUS_SUCCESS
     assert baseline_gold_keys == expected_gold_keys
+    assert baseline_gold_all_keys == sorted([*expected_gold_keys, expected_gold_manifest_0327])
+    assert baseline_gold_manifest is not None
+    assert baseline_gold_manifest.status == MANIFEST_GOLD_SUCCESS
     for key, max_dates in silver_max_dates_0327.items():
         assert max_dates[0] <= pd.Timestamp("2026-03-27"), f"미래 거래일 누수: {key}"
 
@@ -1350,6 +1375,8 @@ def test_medallion_blocks_lookahead_bias_and_handles_holiday_empty_window(
     assert post_close_stored["value"].iloc[0] == 999999.0
 
     assert future_gold_keys == expected_gold_keys
+    assert future_gold_manifest_0327 is not None
+    assert future_gold_manifest_0327.status == MANIFEST_GOLD_SUCCESS
     for key in expected_gold_keys:
         pd.testing.assert_frame_equal(future_gold_frames[key], baseline_gold_frames[key], check_exact=True)
 
@@ -1387,7 +1414,12 @@ def test_medallion_blocks_lookahead_bias_and_handles_holiday_empty_window(
 
     assert holiday_gold_res["status"] == STATUS_EMPTY
     assert holiday_gold_res["evaluated_days"] == 0
-    assert gold_after_holiday == gold_before_holiday
+    assert set(gold_after_holiday) == set(gold_before_holiday) | {expected_gold_manifest_0328}
+    assert {
+        k: v for k, v in gold_after_holiday.items() if k != expected_gold_manifest_0328
+    } == gold_before_holiday
+    assert holiday_gold_manifest_0328 is not None
+    assert holiday_gold_manifest_0328.status == MANIFEST_GOLD_EMPTY
 
 
 # ==============================================================================
@@ -1409,6 +1441,7 @@ def test_medallion_blocks_corrupt_manifest_and_propagates_gold_partial_load_fail
     gold_bucket = cfg.global_config.storage.datasets["gold"].bucket_name
     bronze_manifest_store = _build_manifest_store(cfg, "bronze", s3_settings)
     silver_manifest_store = _build_manifest_store(cfg, "silver", s3_settings)
+    gold_manifest_store = _build_manifest_store(cfg, "gold", s3_settings)
 
     ecos_only_specs = {
         "ecos_ktb_10y_daily": market_specs["asia"]["ecos_ktb_10y_daily"],
@@ -1546,7 +1579,11 @@ def test_medallion_blocks_corrupt_manifest_and_propagates_gold_partial_load_fail
 
     # 케이스 4: Gold Gate 1 — silver_daily_asia FAILED + silver_daily_global·crypto 매니페스트 미존재 시 차단
     res_gold_gate1 = asyncio.run(_run_gold("20260331"))
-    gold_keys_after_gate1 = fake_s3.keys_in_bucket(gold_bucket)
+    gold_all_keys_after_gate1 = fake_s3.keys_in_bucket(gold_bucket)
+    gold_keys_after_gate1 = [k for k in gold_all_keys_after_gate1 if k.endswith(".parquet")]
+    gold_failed_manifest_gate1 = gold_manifest_store.load_gold_manifest(
+        "gold_daily_feature_store", "20260331"
+    )
 
     # 케이스 5: Gold Gate 2 — 정상 3시장 Silver 적재 후 commodity S3 Parquet 삭제(Silent Partial Mart) 시 차단
     asyncio.run(
@@ -1561,7 +1598,11 @@ def test_medallion_blocks_corrupt_manifest_and_propagates_gold_partial_load_fail
     commodity_silver_key = "silver/commodity/year=2026/month=03/global.parquet"
     removed_commodity_bytes = fake_s3.delete_object(silver_bucket, commodity_silver_key)
     res_gold_gate2 = asyncio.run(_run_gold("20260331"))
-    gold_keys_after_gate2 = fake_s3.keys_in_bucket(gold_bucket)
+    gold_all_keys_after_gate2 = fake_s3.keys_in_bucket(gold_bucket)
+    gold_keys_after_gate2 = [k for k in gold_all_keys_after_gate2 if k.endswith(".parquet")]
+    gold_failed_manifest_gate2 = gold_manifest_store.load_gold_manifest(
+        "gold_daily_feature_store", "20260331"
+    )
 
     # 케이스 6: 삭제된 commodity 복원 후 Gold crypto 테이블 put_object에만 AccessDenied 주입
     fake_s3.put_object(Bucket=silver_bucket, Key=commodity_silver_key, Body=removed_commodity_bytes)
@@ -1576,6 +1617,9 @@ def test_medallion_blocks_corrupt_manifest_and_propagates_gold_partial_load_fail
 
     fake_s3.put_error_hook = _deny_gold_crypto
     res_gold_partial = asyncio.run(_run_gold("20260331"))
+    gold_failed_manifest_partial = gold_manifest_store.load_gold_manifest(
+        "gold_daily_feature_store", "20260331"
+    )
 
     # 검증 (Assert) — 1) Bronze 매니페스트 미존재·FAILED·누락 번들 시 Silver 무오염 차단 + FAILED 매니페스트 기록
     assert res_missing_bronze_manifest["status"] == STATUS_FAIL_PROCESS
@@ -1613,12 +1657,21 @@ def test_medallion_blocks_corrupt_manifest_and_propagates_gold_partial_load_fail
     assert res_gold_gate1["error_info"]["failed_workflows"]["silver_daily_asia"]["status"] == (
         MANIFEST_SILVER_FAILED
     )
+    expected_gold_manifest_0331 = build_gold_manifest_key(
+        "gold", "gold_daily_feature_store", "20260331"
+    )
     assert gold_keys_after_gate1 == []
+    assert gold_all_keys_after_gate1 == [expected_gold_manifest_0331]
+    assert gold_failed_manifest_gate1 is not None
+    assert gold_failed_manifest_gate1.status == MANIFEST_GOLD_FAILED
 
     assert res_gold_gate2["status"] == STATUS_FAIL_PROCESS
     assert res_gold_gate2["error_info"]["missing_domains"] == ["commodity"]
     assert "commodity" in res_gold_gate2["error_info"]["expected_domains"]
     assert gold_keys_after_gate2 == []
+    assert gold_all_keys_after_gate2 == [expected_gold_manifest_0331]
+    assert gold_failed_manifest_gate2 is not None
+    assert gold_failed_manifest_gate2.status == MANIFEST_GOLD_FAILED
 
     # 3) Gold 부분 적재 실패(crypto AccessDenied) 시 STATUS_FAIL_PROCESS 및 details 내 STATUS_FAIL_LOAD 전파
     assert res_gold_partial["status"] == STATUS_FAIL_PROCESS
@@ -1641,4 +1694,11 @@ def test_medallion_blocks_corrupt_manifest_and_propagates_gold_partial_load_fail
             "gold/feature_store/market/year=2026/month=03/data.parquet",
         ]
     )
-    assert fake_s3.keys_in_bucket(gold_bucket) == expected_remaining_gold
+    assert [
+        k for k in fake_s3.keys_in_bucket(gold_bucket) if k.endswith(".parquet")
+    ] == expected_remaining_gold
+    assert fake_s3.keys_in_bucket(gold_bucket) == sorted(
+        [*expected_remaining_gold, expected_gold_manifest_0331]
+    )
+    assert gold_failed_manifest_partial is not None
+    assert gold_failed_manifest_partial.status == MANIFEST_GOLD_FAILED
