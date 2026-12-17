@@ -191,7 +191,8 @@ def test_zscore_iqr_and_clipping_handle_constants_spikes_and_infinite_values() -
         index=dates,
     )
     iqr_df = pd.DataFrame({"v": [10.0, 11.0, 12.0, 13.0, 14.0, 100.0]}, index=dates[:6])
-    q1, q3 = float(iqr_df["v"].quantile(0.25)), float(iqr_df["v"].quantile(0.75))
+    # 엄격 과거 윈도우(iloc[:5] = [10, 11, 12, 13, 14]) 기준 손계산: Q1=11.0, Q3=13.0, IQR=2.0 -> 상한=16.0
+    q1, q3 = float(iqr_df["v"].iloc[:5].quantile(0.25)), float(iqr_df["v"].iloc[:5].quantile(0.75))
     expected_upper = q3 + 1.5 * (q3 - q1)
 
     # 실행 (Act)
@@ -285,7 +286,7 @@ def test_imputers_handle_positive_vs_negative_columns_hand_calc_ma_kalman_and_te
     assert ma_out.loc[dates[2], "pos_price"] == pytest.approx(expected_ma_t2)
     assert kalman_out.loc[dates[0], "pos_price"] == pytest.approx(100.0)
     assert np.isfinite(kalman_out.loc[dates[2], "pos_price"])
-    assert (kalman_out["all_nan"] == 0.0).all()
+    assert kalman_out["all_nan"].isna().all()
     assert tmpl_out["label"].tolist() == ["UP", "UP", "DOWN", "UP", "UP"]
     with pytest.raises(ImputationExecutionError):
         _ConstImputer().transform("not_df", ["pos_price"])  # type: ignore[arg-type]
