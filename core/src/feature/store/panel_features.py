@@ -25,7 +25,7 @@ PANEL_KEY_COLS: tuple[str, ...] = (  # 패널 피처 공통 식별 키·인과 �
     "canonical_key",
     "available_at",
 )
-OHLCV_PANEL_FEATURE_COLS: tuple[str, ...] = (  # 시세 패널 보편 파생 피처 19컬럼 고정 순서
+_CLOSE_SERIES_FEATURE_COLS: tuple[str, ...] = (  # 유효 종가 시계열 슬라이스 전용 파생 피처 14컬럼
     "log_return_1d",
     "log_return_5d",
     "log_return_20d",
@@ -40,6 +40,8 @@ OHLCV_PANEL_FEATURE_COLS: tuple[str, ...] = (  # 시세 패널 보편 파생 피
     "return_kurtosis_20d",
     "price_position_20d",
     "normalized_atr_20d",
+)
+OHLCV_PANEL_FEATURE_COLS: tuple[str, ...] = _CLOSE_SERIES_FEATURE_COLS + (  # 시세 패널 보편 파생 피처 19컬럼 고정 순서
     "intraday_range_ratio",
     "volume_ratio_20d",
     "trading_value_ratio_20d",
@@ -78,7 +80,10 @@ def compute_ohlcv_panel_features(ohlcv_df: pd.DataFrame) -> pd.DataFrame:
     특정 타겟·호라이즌·벤치마크에 종속되지 않는 추세·변동성·레인지·거래량·선물 피처를
     ``job_id``별 완전 격리 패널 벡터화 연산으로 계산한다. 벤치마크 차감과 극단값 임의 클리핑은
     수행하지 않으며, 양수 필수 컬럼의 ``<= 0``·비유한값 및 역전 시세(``high < low``)는
-    ``NaN``으로 안전하게 격리한다.
+    ``NaN``으로 안전하게 격리한다. FRED 공휴일(``"."``) 등 무효 종가(``NaN``/``<= 0``/``±inf``)
+    행은 출력에서 제거하지 않고 그대로 유지하며, 종가 시계열 의존 14개 피처만 유효 종가 슬라이스에서
+    ``shift``/``rolling``을 계산해 원래 인덱스로 재매핑(무효 행 ``NaN``)하여 롤링 창 리셋을
+    차단한다. 비-종가 단일시점·거래량 피처 5개는 전체 정렬 패널 기준으로 계산한다.
 
     Args:
         ohlcv_df (pd.DataFrame): Silver 시세 Long DataFrame.
@@ -306,17 +311,14 @@ def _compute_intraday_range(
     return _safe_divide(valid_diff, clean_open)
 
 
-def _compute_ohlcv_panel_vectorized(prepared: pd.DataFrame) -> pd.DataFrame:
-    """정렬된 OHLCV 패널 전체에서 19개 보편 파생 피처를 그룹별 일괄 벡터화 산출한다."""
-    # 불변식: prepared는 ["job_id", "trade_date"] 오름차순 + RangeIndex로 정렬 완료되어
-    # groupby(job_ids, sort=False) 기반 shift/rolling().droplevel(0) 인덱스가 prepared.index와 1:1 일치함.
-    # 1. 기준 종가 양수 정제 및 로그 가격·공용 NaN 시리즈 준비
-    job_ids = prepared["job_id"]
-    close = _sanitize_positive_numeric(prepared["close"])
+def _compute_close_series_features(
+    close: pd.Series,
+    job_ids: pd.Series,
+) -> dict[str, pd.Series]:
+    """유효 종가(NaN 제외) 정렬 슬라이스에서 종가 시계열 의존 14개 피처를 벡터화 산출한다."""
+    # 불변식: close·job_ids는 ["job_id", "trade_date"] 오름차순·고유 인덱스를 유지하며 결측치가 없음.
+    # 1. 로그 가격 및 다기간 로그수익률·변동성·이동평균 계산
     log_close = np.log(close)
-    nan_series = pd.Series(np.nan, index=prepared.index, dtype="float64")
-
-    # 2. 추세·수익률 피처(7개): 다기간 로그수익률, 이동평균 이격도, 위험조정 수익률
     log_close_grp = log_close.groupby(job_ids, sort=False)
     log_returns = {
         window: log_close - log_close_grp.shift(window)
@@ -332,10 +334,11 @@ def _compute_ohlcv_panel_vectorized(prepared: pd.DataFrame) -> pd.DataFrame:
     ma_20 = close_grp.rolling(window=_SHORT_ROLLING_WINDOW).mean().droplevel(0)
     ma_60 = close_grp.rolling(window=_LONG_ROLLING_WINDOW).mean().droplevel(0)
 
-    # 3. 변동성·분포·레인지 피처(8개): 유효 관측 >= 20 그룹 선별 고차 모멘트로 All-NaN 경고 차단
+    # 2. 유효 관측 >= 20 그룹 선별 고차 모멘트로 All-NaN 경고 차단 및 20일 레인지·ATR 계산
     eligible_moments = lr1_grp.transform("count") >= _SHORT_ROLLING_WINDOW
-    return_skewness_20d = nan_series.copy()
-    return_kurtosis_20d = nan_series.copy()
+    valid_nan = pd.Series(np.nan, index=close.index, dtype="float64")
+    return_skewness_20d = valid_nan.copy()
+    return_kurtosis_20d = valid_nan.copy()
     if eligible_moments.any():
         eligible_lr1_grp = log_return_1d.loc[eligible_moments].groupby(
             job_ids.loc[eligible_moments], sort=False
@@ -357,13 +360,59 @@ def _compute_ohlcv_panel_vectorized(prepared: pd.DataFrame) -> pd.DataFrame:
         .droplevel(0)
     )
 
+    # 3. _CLOSE_SERIES_FEATURE_COLS 고정 순서로 14개 피처 매핑 반환
+    return {
+        "log_return_1d": log_return_1d,
+        "log_return_5d": log_returns[_FAST_WINDOW],
+        "log_return_20d": log_returns[_SHORT_ROLLING_WINDOW],
+        "log_return_60d": log_returns[_LONG_ROLLING_WINDOW],
+        "risk_adjusted_return_20d": _safe_divide(
+            log_returns[_SHORT_ROLLING_WINDOW], volatility_20d
+        ),
+        "ma_disparity_5d_20d": _safe_divide(ma_5, ma_20) - 1.0,
+        "ma_disparity_20d_60d": _safe_divide(ma_20, ma_60) - 1.0,
+        "volatility_20d": volatility_20d,
+        "volatility_60d": volatility_60d,
+        "volatility_ratio_20d_60d": _safe_divide(volatility_20d, volatility_60d),
+        "return_skewness_20d": return_skewness_20d,
+        "return_kurtosis_20d": return_kurtosis_20d,
+        "price_position_20d": _safe_divide(close - rolling_min_20, price_range_20),
+        "normalized_atr_20d": _safe_divide(rolling_range_mean_20, close),
+    }
+
+
+def _compute_ohlcv_panel_vectorized(prepared: pd.DataFrame) -> pd.DataFrame:
+    """정렬된 OHLCV 패널 전체에서 19개 보편 파생 피처를 그룹별 일괄 벡터화 산출한다."""
+    # 불변식: prepared는 ["job_id", "trade_date"] 오름차순 + RangeIndex로 정렬 완료되어
+    # groupby(job_ids, sort=False) 기반 shift/rolling().droplevel(0) 인덱스가 prepared.index와 1:1 일치함.
+    # 1. 기준 종가 양수 정제 및 유효 종가 마스크·공용 NaN 시리즈 준비
+    job_ids = prepared["job_id"]
+    close = _sanitize_positive_numeric(prepared["close"])
+    valid_close_mask = close.notna()
+    nan_series = pd.Series(np.nan, index=prepared.index, dtype="float64")
+
+    # 2. 종가 시계열 의존 피처(14개): 유효 종가 슬라이스에서만 shift/rolling 계산 후 원래 인덱스 재매핑
+    if not valid_close_mask.any():
+        close_features = {col: nan_series for col in _CLOSE_SERIES_FEATURE_COLS}
+    elif valid_close_mask.all():
+        close_features = _compute_close_series_features(close, job_ids)
+    else:
+        valid_features = _compute_close_series_features(
+            close.loc[valid_close_mask],
+            job_ids.loc[valid_close_mask],
+        )
+        close_features = {
+            col: series.reindex(prepared.index)
+            for col, series in valid_features.items()
+        }
+
+    # 3. 비-종가 단일시점·거래량 피처(5개): 무효 종가 행을 보존한 전체 패널 기준으로 계산
     intraday_range_ratio = (
         _compute_intraday_range(prepared["high"], prepared["low"], prepared["open"])
         if {"open", "high", "low"}.issubset(prepared.columns)
         else nan_series
     )
 
-    # 4. 거래량·선물 피처(4개): 원천 컬럼 미보유 시 NaN으로 채워 고정 23컬럼 스키마 보장
     if "volume" in prepared.columns:
         volume = _sanitize_positive_numeric(prepared["volume"])
         volume_mean_20 = (
@@ -406,29 +455,14 @@ def _compute_ohlcv_panel_vectorized(prepared: pd.DataFrame) -> pd.DataFrame:
         else nan_series
     )
 
-    # 5. 고정 23컬럼(키 4개 + 피처 19개) 단일 프레임 조립 반환
+    # 4. 고정 23컬럼(키 4개 + 피처 19개) 단일 프레임 조립 반환
     return pd.DataFrame(
         {
             "trade_date": prepared["trade_date"],
             "job_id": job_ids,
             "canonical_key": prepared["canonical_key"],
             "available_at": prepared["available_at"],
-            "log_return_1d": log_return_1d,
-            "log_return_5d": log_returns[_FAST_WINDOW],
-            "log_return_20d": log_returns[_SHORT_ROLLING_WINDOW],
-            "log_return_60d": log_returns[_LONG_ROLLING_WINDOW],
-            "risk_adjusted_return_20d": _safe_divide(
-                log_returns[_SHORT_ROLLING_WINDOW], volatility_20d
-            ),
-            "ma_disparity_5d_20d": _safe_divide(ma_5, ma_20) - 1.0,
-            "ma_disparity_20d_60d": _safe_divide(ma_20, ma_60) - 1.0,
-            "volatility_20d": volatility_20d,
-            "volatility_60d": volatility_60d,
-            "volatility_ratio_20d_60d": _safe_divide(volatility_20d, volatility_60d),
-            "return_skewness_20d": return_skewness_20d,
-            "return_kurtosis_20d": return_kurtosis_20d,
-            "price_position_20d": _safe_divide(close - rolling_min_20, price_range_20),
-            "normalized_atr_20d": _safe_divide(rolling_range_mean_20, close),
+            **close_features,
             "intraday_range_ratio": intraday_range_ratio,
             "volume_ratio_20d": volume_ratio_20d,
             "trading_value_ratio_20d": trading_value_ratio_20d,

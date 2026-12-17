@@ -61,8 +61,9 @@ class ResolvedJobSpec:
         asset_class (str): 소속 표준 자산군(macro/market/commodity/crypto/equity/derivatives).
         schedule_group (str): 소속 배치 스케줄 시장 그룹(asia/global/crypto).
         lookback_fetch_days (int): TODAY 증분 수집 시 발표 지연·수정을 포괄하는 룩백 일수.
-        instrument_type (str | None): 동일 자산군 내 세부 상품 구분자(예: "index", "fx").
+        instrument_type (str | None): 동일 자산군 내 세부 상품 구분자(예: "index", "fx", "etf").
         release_lag_days (int): 공식 발표·공표 지연 보정 일수(available_at_kst 산출 기준, 기본값 0).
+        chunk_overlap_days (int): 청크 좌측 오버랩 일수(기본값 0).
     """
 
     job_id: str  # 고유 수집·변환 작업 식별자
@@ -80,8 +81,9 @@ class ResolvedJobSpec:
     asset_class: str = ""  # 소속 표준 자산군
     schedule_group: str = ""  # 소속 배치 스케줄 그룹
     lookback_fetch_days: int = 2  # TODAY 모드 증분 룩백 일수
-    instrument_type: str | None = None  # 동일 자산군 내 세부 상품 구분자(예: index, fx)
+    instrument_type: str | None = None  # 동일 자산군 내 세부 상품 구분자(예: index, fx, etf)
     release_lag_days: int = 0  # 공식 발표·공표 지연 보정 일수(available_at_kst 산출용)
+    chunk_overlap_days: int = 0  # 청크 좌측 오버랩 일수
 
 
 # ==============================================================================
