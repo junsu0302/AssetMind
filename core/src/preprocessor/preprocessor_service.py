@@ -2,8 +2,10 @@
 
 import threading
 from collections import Counter
+from collections.abc import Sequence
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from src.common.decorators.log_decorator import log_decorator
@@ -19,6 +21,7 @@ from src.preprocessor.preprocessor_factory import (
     create_preprocessor_tasks,
 )
 from src.preprocessor.tasks._common import compute_gap_threshold_days
+from src.preprocessor.tasks.missing_value_imputation import build_holiday_row_mask
 
 # ==============================================================================
 # Constants & Configuration
@@ -97,21 +100,24 @@ class PreprocessorService:
                 "imputation_summary_report"
             ]
 
-            outlier_report = self._tasks.outlier_diagnosis.execute(imputation_artifacts)
+            outlier_report, refinement_result = _execute_outlier_stages(
+                imputation_artifacts=imputation_artifacts,
+                full_index=current_df.index,
+                holiday_timestamps=diagnosis_report.get("market_holiday_timestamps", []),
+                outlier_diagnosis=self._tasks.outlier_diagnosis,
+                outlier_refinement=self._tasks.outlier_refinement,
+            )
             run_metrics[METRIC_KEY_OUTLIER_DIAGNOSIS] = outlier_report
-
-            refinement_result = self._tasks.outlier_refinement.execute(imputation_artifacts, outlier_report)
+            run_metrics[METRIC_KEY_OUTLIER_REFINEMENT] = refinement_result
             final_artifacts = {
                 **refinement_result,
                 "missing_indicator_mask": imputation_artifacts["missing_indicator_mask"],
                 "target_sample_weights": imputation_artifacts["target_sample_weights"],
             }
-            run_metrics[METRIC_KEY_OUTLIER_REFINEMENT] = refinement_result
 
-            # 3. 목표 거래일(마지막 인덱스) 기준 1행 슬라이싱 후 메트릭 레지스트리 원자적 교체
-            target_date = market_data.index[-1]
+            # 3. 목표 거래일(마지막 행) 기준 1행 슬라이싱 후 메트릭 레지스트리 원자적 교체
             sliced_artifacts = {
-                artifact_key: df.loc[[target_date]]
+                artifact_key: df.iloc[[-1]]
                 for artifact_key, df in final_artifacts.items()
             }
             with self._metrics_lock:
@@ -159,6 +165,167 @@ class PreprocessorService:
 # ==============================================================================
 # Internal Helper Functions
 # ==============================================================================
+def _execute_outlier_stages(
+    *,
+    imputation_artifacts: dict[str, Any],
+    full_index: pd.Index,
+    holiday_timestamps: Sequence[Any],
+    outlier_diagnosis: Any,
+    outlier_refinement: Any,
+) -> tuple[dict[str, dict[str, pd.DataFrame]], dict[str, pd.DataFrame]]:
+    """휴장일을 제외한 비휴장 영업일 기준으로 3·4단계 이상치 진단·정제를 실행하고 전체 축으로 복원한다."""
+    # 1. 휴장일이 없거나 전 행이 휴장일이면 기존 전체 아티팩트 경로로 그대로 실행
+    holiday_mask = build_holiday_row_mask(full_index, holiday_timestamps)
+    trading_mask = ~holiday_mask
+    if not holiday_mask.any() or not trading_mask.any():
+        outlier_report = outlier_diagnosis.execute(imputation_artifacts)
+        refinement_result = outlier_refinement.execute(imputation_artifacts, outlier_report)
+        return outlier_report, refinement_result
+
+    # 2. 비휴장 영업일 행만 필터링한 보간 버킷으로 3단계 이상치 진단 및 4단계 정제 실행
+    trading_imputation_artifacts = {
+        key: value.loc[trading_mask]
+        for key, value in imputation_artifacts.items()
+        if key.startswith("bucket_") and isinstance(value, pd.DataFrame)
+    }
+    trading_outlier_report = outlier_diagnosis.execute(trading_imputation_artifacts)
+    trading_refinement_result = outlier_refinement.execute(
+        trading_imputation_artifacts,
+        trading_outlier_report,
+    )
+
+    # 3. 이상치 마스크 및 정제 버킷을 전체 시계열 축으로 복원 (휴장일 ffill + 원천 NaN 보존)
+    outlier_report = _restore_outlier_report_with_holidays(
+        trading_outlier_report,
+        full_index=full_index,
+        holiday_mask=holiday_mask,
+    )
+    refinement_result = _restore_refinement_result_with_holidays(
+        trading_refinement_result,
+        trading_outlier_report=trading_outlier_report,
+        imputation_artifacts=imputation_artifacts,
+        full_index=full_index,
+        holiday_mask=holiday_mask,
+    )
+    return outlier_report, refinement_result
+
+
+def _restore_outlier_report_with_holidays(
+    trading_outlier_report: dict[str, dict[str, pd.DataFrame]],
+    *,
+    full_index: pd.Index,
+    holiday_mask: np.ndarray,
+) -> dict[str, dict[str, pd.DataFrame]]:
+    """비휴장 이상치 마스크 리포트를 전체 시계열 인덱스로 복원하고 휴장일 행은 False로 채운다."""
+    # 1. 위치 기반 대입으로 중복 인덱스에서도 안전하게 전체 bool 마스크 프레임 복원
+    trading_positions = np.flatnonzero(~holiday_mask)
+    restored_report: dict[str, dict[str, pd.DataFrame]] = {}
+    for bucket_key, engines in trading_outlier_report.items():
+        restored_engines: dict[str, pd.DataFrame] = {}
+        for engine_key, mask_df in engines.items():
+            full_mask = pd.DataFrame(
+                False,
+                index=full_index,
+                columns=mask_df.columns,
+                dtype=bool,
+            )
+            full_mask.iloc[trading_positions] = mask_df.to_numpy(dtype=bool, copy=False)
+            restored_engines[engine_key] = full_mask
+        restored_report[bucket_key] = restored_engines
+    return restored_report
+
+
+def _build_source_bucket_matchers(
+    trading_outlier_report: dict[str, dict[str, pd.DataFrame]],
+    imputation_artifacts: dict[str, Any],
+) -> list[tuple[str, pd.DataFrame]]:
+    """진단 리포트의 (보간, 탐지) 키 조합으로 최장 접두사 원천 버킷 매칭 목록을 구성한다."""
+    # 1. 유효한 원천 보간 DataFrame이 존재하는 조합의 표준 접두사를 길이 내림차순으로 정렬
+    matchers: list[tuple[str, pd.DataFrame]] = []
+    for impute_key, detector_masks in trading_outlier_report.items():
+        source_df = imputation_artifacts.get(impute_key)
+        if not isinstance(source_df, pd.DataFrame):
+            continue
+        impute_name = impute_key.removeprefix("bucket_")
+        for detect_key in detector_masks:
+            prefix = f"bucket_impute_{impute_name}_detect_{detect_key}_refine_"
+            matchers.append((prefix, source_df))
+    matchers.sort(key=lambda item: len(item[0]), reverse=True)
+    return matchers
+
+
+def _restore_refinement_result_with_holidays(
+    trading_refinement_result: dict[str, pd.DataFrame],
+    *,
+    trading_outlier_report: dict[str, dict[str, pd.DataFrame]],
+    imputation_artifacts: dict[str, Any],
+    full_index: pd.Index,
+    holiday_mask: np.ndarray,
+) -> dict[str, pd.DataFrame]:
+    """비휴장 정제 버킷을 전체 축으로 복원하되 휴장일 전방 대치·원천 유효값·결측·ExtensionDtype을 보존한다."""
+    # 1. 비휴장 행 위치 매핑 및 구조적 원천 버킷 접두사 매처 준비
+    n_rows = len(full_index)
+    trading_positions = np.flatnonzero(~holiday_mask)
+    full_to_refined = np.full(n_rows, -1, dtype=np.intp)
+    full_to_refined[trading_positions] = np.arange(len(trading_positions), dtype=np.intp)
+    source_matchers = _build_source_bucket_matchers(trading_outlier_report, imputation_artifacts)
+
+    # 2. 버킷·컬럼별 위치 기반 복원(직접/최장 접두사 원천 매칭 + 선행 휴장일 유효값·ExtensionDtype 보존)
+    restored_artifacts: dict[str, pd.DataFrame] = {}
+    for artifact_key, refined_df in trading_refinement_result.items():
+        direct_source = imputation_artifacts.get(artifact_key)
+        if isinstance(direct_source, pd.DataFrame):
+            source_imputed_df: pd.DataFrame | None = direct_source
+        else:
+            source_imputed_df = next(
+                (src_df for prefix, src_df in source_matchers if artifact_key.startswith(prefix)),
+                None,
+            )
+
+        restored_columns: dict[Any, Any] = {}
+        for col in refined_df.columns:
+            col_series = refined_df[col]
+            valid_trading = col_series.notna().to_numpy()
+            refined_valid_idx = np.full(n_rows, -1, dtype=np.intp)
+            refined_valid_idx[trading_positions[valid_trading]] = np.flatnonzero(valid_trading)
+            ffill_refined_idx = np.maximum.accumulate(refined_valid_idx)
+            target_idx = np.where(holiday_mask, ffill_refined_idx, full_to_refined)
+
+            source_col = (
+                source_imputed_df[col]
+                if source_imputed_df is not None and col in source_imputed_df.columns
+                else None
+            )
+            use_source_mask = np.zeros(n_rows, dtype=bool)
+            if source_col is not None:
+                source_is_na = source_col.isna().to_numpy()
+                use_source_mask = holiday_mask & (ffill_refined_idx < 0) & (~source_is_na)
+                target_idx = np.where(holiday_mask & source_is_na, -1, target_idx)
+
+            base_series = col_series.iloc[np.maximum(target_idx, 0)].reset_index(drop=True)
+            if use_source_mask.any() and source_col is not None:
+                base_series = base_series.where(~use_source_mask, source_col.reset_index(drop=True))
+
+            missing_mask = (target_idx < 0) & (~use_source_mask)
+            if missing_mask.any():
+                na_value = (
+                    pd.NA
+                    if isinstance(base_series.dtype, pd.api.extensions.ExtensionDtype)
+                    else np.nan
+                )
+                base_series = base_series.mask(missing_mask, na_value)
+
+            restored_columns[col] = base_series.array
+
+        restored_artifacts[artifact_key] = pd.DataFrame(
+            restored_columns,
+            index=full_index,
+            columns=refined_df.columns,
+        )
+
+    return restored_artifacts
+
+
 def _log_diagnosis_summary(
     logger: Any,
     registry: dict[str, Any],
@@ -201,7 +368,7 @@ def _log_imputation_summary(logger: Any, registry: dict[str, Any]) -> None:
 
     logger.info("2. MISSING_VALUE_IMPUTATION (결측치 다형성 라우팅 보간 국면)")
     logger.info(f"  ├── 단기 결측 처리 자산 수 (LOCF/LogReturn/MA 병렬 분기)  : {short_count} 종")
-    logger.info(f"  ├── 중기 결측 처리 자산 수 (단변량 Kalman Filter 평활화)  : {medium_count} 종")
+    logger.info(f"  ├── 중기 결측 처리 자산 수 (단변량 전방 Kalman Filter)    : {medium_count} 종")
     logger.info(f"  └── 장기 결측 격리 무력화 자산 수 (Loss Neutralization 마스크) : {long_count} 종")
     logger.info("  │")
 

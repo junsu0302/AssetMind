@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 from src.config.schemas.base import BaseConfig
 from src.config.schemas.pipeline import PreprocessingConfig
@@ -89,8 +90,17 @@ def create_preprocessor_tasks(preprocessing_config: PreprocessingConfig) -> Prep
 
         short_term_imputers = _build_enabled_strategies(impute_cfg, SHORT_TERM_IMPUTER_REGISTRY)
         medium_term_imputer = KalmanImputer(**impute_cfg.kalman.model_dump())
-        detectors = _build_enabled_strategies(outlier_diag_cfg, OUTLIER_DETECTOR_REGISTRY)
-        refiners = _build_enabled_strategies(outlier_refine_cfg, OUTLIER_REFINER_REGISTRY)
+        iqr_window_params = {"window_size": diag_cfg.lookback_window_size}
+        detectors = _build_enabled_strategies(
+            outlier_diag_cfg,
+            OUTLIER_DETECTOR_REGISTRY,
+            extra_params_by_strategy={"iqr": iqr_window_params},
+        )
+        refiners = _build_enabled_strategies(
+            outlier_refine_cfg,
+            OUTLIER_REFINER_REGISTRY,
+            extra_params_by_strategy={"clipping": iqr_window_params},
+        )
 
         return PreprocessorTasks(
             missing_diagnosis=MissingValueDiagnosis(
@@ -122,14 +132,18 @@ def create_preprocessor_tasks(preprocessing_config: PreprocessingConfig) -> Prep
 def _build_enabled_strategies[T](
     section_cfg: BaseConfig,
     registry: Mapping[str, type[T]],
+    *,
+    extra_params_by_strategy: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, T]:
     """설정 섹션에서 enabled=True인 전략만 선별해 enabled 키를 제외한 파라미터로 인스턴스화한다."""
-    # 1. 레지스트리 순회 후 활성 전략만 파라미터 언패킹으로 생성
+    # 1. 레지스트리 순회 후 활성 전략만 설정 파라미터와 전략별 추가 파라미터를 결합해 생성
     enabled_strategies: dict[str, T] = {}
     for strategy_name, strategy_cls in registry.items():
         strategy_cfg = getattr(section_cfg, strategy_name)
         if not strategy_cfg.enabled:
             continue
         params = strategy_cfg.model_dump(exclude={"enabled"})
+        if extra_params_by_strategy and strategy_name in extra_params_by_strategy:
+            params.update(extra_params_by_strategy[strategy_name])
         enabled_strategies[strategy_name] = strategy_cls(**params)
     return enabled_strategies
