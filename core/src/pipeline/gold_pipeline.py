@@ -17,6 +17,7 @@ from src.builder import (
 )
 from src.common.decorators.log_decorator import log_decorator
 from src.common.dtos import TransformedDTO
+from src.common.log import KST_TIMEZONE
 from src.config.schemas.pipeline import DomainIndicatorConfig, GoldWorkflowConfig
 from src.exceptions import (
     AriaError,
@@ -42,6 +43,13 @@ from src.pipeline.abstract_pipeline import (
     attach_date_partitions,
     parse_date_range,
     parse_execution_date,
+)
+from src.pipeline.controls.manifest import (
+    MANIFEST_GOLD_EMPTY,
+    MANIFEST_GOLD_FAILED,
+    MANIFEST_GOLD_SUCCESS,
+    GoldRunManifest,
+    build_silver_manifest_key,
 )
 from src.pipeline.controls.validators import (
     find_insufficient_lookback_domains,
@@ -69,6 +77,7 @@ class GoldPipeline(AbstractPipeline):
         _market_filenames (tuple[str, ...]): 상류 스케줄 그룹별 월별 Parquet 파일명 목록.
         _indicators (dict[str, DomainIndicatorConfig]): 선언적 교차 도메인 지표 설정 매핑.
         _silver_manifest_store (S3ManifestStore | None): 상류 Silver 실행 매니페스트 조회 저장소.
+        _gold_manifest_store (S3ManifestStore | None): Gold 실행 매니페스트 영속화 저장소.
         _require_upstream_manifests (bool): 상류 Silver 매니페스트 존재 필수 여부.
         _partition_cols (tuple[str, ...]): 타겟 데이터셋 Hive 날짜 파티션 컬럼 목록.
     """
@@ -83,6 +92,7 @@ class GoldPipeline(AbstractPipeline):
         upstream_markets: Sequence[str],
         indicators: Mapping[str, DomainIndicatorConfig] | None = None,
         silver_manifest_store: S3ManifestStore | None = None,
+        gold_manifest_store: S3ManifestStore | None = None,
         require_upstream_manifests: bool = True,
         partition_cols: Sequence[str] = MONTHLY_DATE_PARTITION_COLS,
         max_read_workers: int = 8,
@@ -97,6 +107,7 @@ class GoldPipeline(AbstractPipeline):
             upstream_markets (Sequence[str]): 통합 대상 상류 스케줄 그룹 목록.
             indicators (Mapping[str, DomainIndicatorConfig] | None, optional): 선언적 도메인 지표 설정 매핑.
             silver_manifest_store (S3ManifestStore | None, optional): 상류 Silver 실행 매니페스트 저장소.
+            gold_manifest_store (S3ManifestStore | None, optional): Gold 실행 매니페스트 영속화 저장소.
             require_upstream_manifests (bool, optional): ``silver_manifest_store`` 주입 시 상류 Silver
                 매니페스트 미존재를 차단할지 여부. 기본값 True.
             partition_cols (Sequence[str], optional): 타겟 Parquet 날짜 파티션 컬럼 목록.
@@ -151,6 +162,7 @@ class GoldPipeline(AbstractPipeline):
         )
         self._indicators: dict[str, DomainIndicatorConfig] = dict(indicators or {})
         self._silver_manifest_store = silver_manifest_store
+        self._gold_manifest_store = gold_manifest_store
         self._require_upstream_manifests = require_upstream_manifests
         self._partition_cols: tuple[str, ...] = tuple(partition_cols)
         self._max_read_workers = max(1, max_read_workers)
@@ -173,18 +185,22 @@ class GoldPipeline(AbstractPipeline):
         Returns:
             dict[str, Any]: Gold Feature Store 배치 실행 요약 및 상태 리포트.
         """
+        target_date_str: str | None = None
+        resolved_start: str | None = None
+        resolved_end: str | None = None
+        evaluated_days = 0
+        loaded_tables: dict[str, int] = {}
+        upstream_manifest_keys: dict[str, str] = {}
         try:
             # 1. 평가 구간 [eval_start, eval_end] 및 백필 키 식별 문자열 확정
             date_range = parse_date_range(start_date, end_date)
             if date_range is not None:
                 eval_start, eval_end = date_range
-                resolved_start: str | None = eval_start.strftime("%Y%m%d")
-                resolved_end: str | None = eval_end.strftime("%Y%m%d")
+                resolved_start = eval_start.strftime("%Y%m%d")
+                resolved_end = eval_end.strftime("%Y%m%d")
             else:
                 single_dt = parse_execution_date(execution_date)
                 eval_start, eval_end = single_dt, single_dt
-                resolved_start = None
-                resolved_end = None
             target_date_str = eval_end.strftime("%Y%m%d")
             weekday_str = WEEKDAY_NAMES[eval_end.weekday()]
             self._logger.info(
@@ -204,6 +220,14 @@ class GoldPipeline(AbstractPipeline):
                     start_date=resolved_start,
                     end_date=resolved_end,
                 )
+                if self._gold_manifest_store is not None:
+                    upstream_manifest_keys = _build_upstream_manifest_keys(
+                        self._silver_manifest_store.prefix,
+                        upstream_manifests,
+                        execution_date=target_date_str,
+                        start_date=resolved_start,
+                        end_date=resolved_end,
+                    )
                 upstream_check = validate_upstream_silver_manifests(
                     upstream_manifests,
                     upstream_workflows=upstreams,
@@ -216,16 +240,22 @@ class GoldPipeline(AbstractPipeline):
                         or "상류 Silver 매니페스트 검증 실패"
                     )
                     self._logger.error(f"[{self._task_name}] {err_msg}")
-                    return {
-                        "status": STATUS_FAIL_PROCESS,
-                        "task_name": self._task_name,
-                        "execution_date": target_date_str,
-                        "error_info": upstream_check.error_info,
-                    }
+                    return await self._fail_with_manifest(
+                        STATUS_FAIL_PROCESS,
+                        execution_date=target_date_str,
+                        start_date=resolved_start,
+                        end_date=resolved_end,
+                        upstream_manifests=upstream_manifest_keys,
+                        error_info=upstream_check.error_info,
+                        extra_fields={"execution_date": target_date_str},
+                    )
                 if upstream_check.all_empty:
-                    return self._return_empty(
+                    return await self._return_empty(
                         target_date_str,
                         "모든 상류 Silver 워크플로우가 정상 휴장(EMPTY_MARKET) 상태입니다.",
+                        start_date=resolved_start,
+                        end_date=resolved_end,
+                        upstream_manifests=upstream_manifest_keys,
                     )
                 expected_domains = upstream_check.expected_domains
 
@@ -248,17 +278,23 @@ class GoldPipeline(AbstractPipeline):
                         or "Silver 기대 도메인 판독 누락"
                     )
                     self._logger.error(f"[{self._task_name}] {err_msg}")
-                    return {
-                        "status": STATUS_FAIL_PROCESS,
-                        "task_name": self._task_name,
-                        "execution_date": target_date_str,
-                        "error_info": completeness.error_info,
-                    }
+                    return await self._fail_with_manifest(
+                        STATUS_FAIL_PROCESS,
+                        execution_date=target_date_str,
+                        start_date=resolved_start,
+                        end_date=resolved_end,
+                        upstream_manifests=upstream_manifest_keys,
+                        error_info=completeness.error_info,
+                        extra_fields={"execution_date": target_date_str},
+                    )
 
             if not domain_frames:
-                return self._return_empty(
+                return await self._return_empty(
                     target_date_str,
                     "대상 조회 윈도우 범위 내 Silver 도메인 원장 데이터가 전무합니다.",
+                    start_date=resolved_start,
+                    end_date=resolved_end,
+                    upstream_manifests=upstream_manifest_keys,
                 )
 
             insufficient_lookback = find_insufficient_lookback_domains(
@@ -282,12 +318,15 @@ class GoldPipeline(AbstractPipeline):
                 indicators=self._indicators,
             )
             if not feature_tables:
-                return self._return_empty(
+                return await self._return_empty(
                     target_date_str,
                     f"평가 구간({eval_start:%Y%m%d}~{eval_end:%Y%m%d})에 산출된 Feature Store 행이 없습니다(휴장일).",
+                    start_date=resolved_start,
+                    end_date=resolved_end,
+                    upstream_manifests=upstream_manifest_keys,
                 )
 
-            # 4. 산출된 Feature Store 테이블을 feature_store/{table_name} 경로에 월별 병렬 Upsert 적재
+            # 6. 산출된 Feature Store 테이블을 feature_store/{table_name} 경로에 월별 병렬 Upsert 적재
             evaluated_days = _count_evaluated_days(feature_tables)
             try:
                 loaded_tables, fail_count, table_details = await self._upsert_feature_store_tables(
@@ -307,24 +346,41 @@ class GoldPipeline(AbstractPipeline):
                     fail=fail_count,
                 )
                 failed_tables = [detail for detail in table_details if detail["status"] != STATUS_SUCCESS]
-                return {
-                    "status": STATUS_FAIL_PROCESS,
-                    "task_name": self._task_name,
-                    "execution_date": target_date_str,
-                    "evaluated_days": evaluated_days,
-                    "success": success_count,
-                    "fail": fail_count,
-                    "loaded_tables": loaded_tables,
-                    "details": table_details,
-                    "error_info": {
+                return await self._fail_with_manifest(
+                    STATUS_FAIL_PROCESS,
+                    execution_date=target_date_str,
+                    start_date=resolved_start,
+                    end_date=resolved_end,
+                    loaded_tables=loaded_tables,
+                    evaluated_days=evaluated_days,
+                    upstream_manifests=upstream_manifest_keys,
+                    error_info={
                         "message": (
                             f"Gold Feature Store 적재 실패 "
                             f"(실패 {fail_count}건 / 성공 {success_count}건)"
                         ),
                         "failed_tables": failed_tables,
                     },
-                }
+                    extra_fields={
+                        "execution_date": target_date_str,
+                        "evaluated_days": evaluated_days,
+                        "success": success_count,
+                        "fail": fail_count,
+                        "loaded_tables": loaded_tables,
+                        "details": table_details,
+                    },
+                )
 
+            # 7. Gold SUCCESS 실행 매니페스트 영속화 및 최종 요약 반환
+            manifest_key = await self._save_gold_manifest(
+                execution_date=target_date_str,
+                status=MANIFEST_GOLD_SUCCESS,
+                loaded_tables=loaded_tables,
+                evaluated_days=evaluated_days,
+                upstream_manifests=upstream_manifest_keys,
+                start_date=resolved_start,
+                end_date=resolved_end,
+            )
             self._log_summary(
                 target_date_str,
                 STATUS_SUCCESS,
@@ -340,14 +396,20 @@ class GoldPipeline(AbstractPipeline):
                 "total_tables": success_count,
                 "loaded_tables": loaded_tables,
                 "details": table_details,
+                "manifest_key": manifest_key,
             }
         except (ConfigurationError, ReaderError, BuilderError, FeatureError, LoaderError) as exc:
             self._logger.error(f"[{self._task_name}] Gold 파이프라인 처리 단계 오류 발생: {exc}")
-            return {
-                "status": STATUS_FAIL_PROCESS,
-                "task_name": self._task_name,
-                "error_info": exc.to_dict(),
-            }
+            return await self._fail_with_manifest(
+                STATUS_FAIL_PROCESS,
+                execution_date=target_date_str,
+                start_date=resolved_start,
+                end_date=resolved_end,
+                loaded_tables=loaded_tables,
+                evaluated_days=evaluated_days,
+                upstream_manifests=upstream_manifest_keys,
+                error_info=exc.to_dict(),
+            )
         except Exception as exc:
             self._logger.exception(f"[{self._task_name}] Gold 오케스트레이터 시스템 오류 발생")
             unexpected = AriaError(
@@ -355,11 +417,16 @@ class GoldPipeline(AbstractPipeline):
                 original_exception=exc,
                 should_retry=False,
             )
-            return {
-                "status": STATUS_SYSTEM_ERROR,
-                "task_name": self._task_name,
-                "error_info": unexpected.to_dict(),
-            }
+            return await self._fail_with_manifest(
+                STATUS_SYSTEM_ERROR,
+                execution_date=target_date_str,
+                start_date=resolved_start,
+                end_date=resolved_end,
+                loaded_tables=loaded_tables,
+                evaluated_days=evaluated_days,
+                upstream_manifests=upstream_manifest_keys,
+                error_info=unexpected.to_dict(),
+            )
 
     async def _load_upstream_silver_manifests(
         self,
@@ -555,9 +622,100 @@ class GoldPipeline(AbstractPipeline):
                 "error": str(exc),
             }
 
-    def _return_empty(self, target_date_str: str, reason: str) -> dict[str, Any]:
-        """평가 대상 데이터가 없을 때 요약 로깅과 표준 STATUS_EMPTY 리포트를 반환한다."""
-        # 1. 공백 요약 로깅 및 조기 반환
+    async def _save_gold_manifest(
+        self,
+        *,
+        execution_date: str,
+        status: str,
+        loaded_tables: Mapping[str, int] | None = None,
+        evaluated_days: int = 0,
+        upstream_manifests: Mapping[str, str] | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        error: str | None = None,
+    ) -> str | None:
+        """Gold 실행 매니페스트를 조립해 주입된 저장소에 워커 스레드로 영속화하고 S3 키를 반환한다."""
+        # 1. Gold 매니페스트 저장소 미주입 시 생략(None 반환) 후 단일 PUT 위임
+        if self._gold_manifest_store is None:
+            return None
+        manifest = GoldRunManifest(
+            workflow_id=self._task_name,
+            execution_date=execution_date,
+            status=status,
+            created_at=datetime.datetime.now(KST_TIMEZONE).isoformat(),
+            loaded_tables=dict(loaded_tables or {}),
+            evaluated_days=evaluated_days,
+            upstream_manifests=dict(upstream_manifests or {}),
+            start_date=start_date,
+            end_date=end_date,
+            error=error,
+        )
+        return await asyncio.to_thread(self._gold_manifest_store.save_gold_manifest, manifest)
+
+    async def _fail_with_manifest(
+        self,
+        status: str,
+        *,
+        execution_date: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        loaded_tables: Mapping[str, int] | None = None,
+        evaluated_days: int = 0,
+        upstream_manifests: Mapping[str, str] | None = None,
+        error_info: dict[str, Any] | None = None,
+        extra_fields: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """실패 상태를 best-effort Gold 매니페스트로 영속화하고 실패 배치 리포트를 반환한다."""
+        # 1. 기준일과 Gold 매니페스트 저장소가 유효하면 FAILED 매니페스트 best-effort 기록
+        manifest_key: str | None = None
+        if self._gold_manifest_store is not None and execution_date is not None:
+            error_msg = str((error_info or {}).get("message") or status)
+            try:
+                manifest_key = await self._save_gold_manifest(
+                    execution_date=execution_date,
+                    status=MANIFEST_GOLD_FAILED,
+                    loaded_tables=loaded_tables,
+                    evaluated_days=evaluated_days,
+                    upstream_manifests=upstream_manifests,
+                    start_date=start_date,
+                    end_date=end_date,
+                    error=error_msg,
+                )
+            except Exception as save_exc:
+                self._logger.warning(
+                    f"[{self._task_name}] 실패 Gold 매니페스트 best-effort 저장 실패(원인 오류 유지): "
+                    f"{save_exc}"
+                )
+
+        # 2. 분기별 기존 리포트 스키마를 보존하고 manifest_key를 포함해 반환
+        report: dict[str, Any] = {
+            "status": status,
+            "task_name": self._task_name,
+        }
+        if extra_fields:
+            report.update(extra_fields)
+        report["error_info"] = error_info
+        report["manifest_key"] = manifest_key
+        return report
+
+    async def _return_empty(
+        self,
+        target_date_str: str,
+        reason: str,
+        *,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        upstream_manifests: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """평가 대상 데이터가 없을 때 EMPTY_MARKET 매니페스트 저장과 표준 STATUS_EMPTY 리포트를 반환한다."""
+        # 1. EMPTY_MARKET Gold 매니페스트 영속화 후 공백 요약 로깅 및 조기 반환
+        manifest_key = await self._save_gold_manifest(
+            execution_date=target_date_str,
+            status=MANIFEST_GOLD_EMPTY,
+            upstream_manifests=upstream_manifests,
+            start_date=start_date,
+            end_date=end_date,
+        )
         self._log_summary(
             target_date_str,
             STATUS_EMPTY,
@@ -571,6 +729,7 @@ class GoldPipeline(AbstractPipeline):
             "task_name": self._task_name,
             "execution_date": target_date_str,
             "evaluated_days": 0,
+            "manifest_key": manifest_key,
         }
 
     def _log_summary(
@@ -594,6 +753,29 @@ class GoldPipeline(AbstractPipeline):
 # ==============================================================================
 # Internal Helper Functions
 # ==============================================================================
+def _build_upstream_manifest_keys(
+    silver_prefix: str,
+    upstream_manifests: Mapping[str, SilverRunManifest | None],
+    *,
+    execution_date: str,
+    start_date: str | None,
+    end_date: str | None,
+) -> dict[str, str]:
+    """로드 성공한 상류 Silver 매니페스트의 결정론적 S3 키 매핑을 조립한다."""
+    # 1. 미존재(None) 상류를 제외하고 워크플로우 ID별 Silver 매니페스트 S3 키 생성
+    return {
+        upstream_id: build_silver_manifest_key(
+            silver_prefix,
+            upstream_id,
+            execution_date,
+            start_date=start_date,
+            end_date=end_date,
+        )
+        for upstream_id, manifest in upstream_manifests.items()
+        if manifest is not None
+    }
+
+
 def _resolve_domain_search_days(
     workflow_config: GoldWorkflowConfig,
     domain: str,

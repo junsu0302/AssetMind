@@ -1,11 +1,12 @@
-"""Bronze·Silver 실행 결과 매니페스트(Manifest) 모델 및 S3 단일 PUT/GET 영속화 모듈."""
+"""Bronze·Silver·Gold 실행 결과 매니페스트(Manifest) 모델 및 S3 단일 PUT/GET 영속화 모듈."""
 
 from __future__ import annotations
 
 import datetime
 import json
 import threading
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Any
 
 from botocore.exceptions import ClientError
@@ -37,6 +38,14 @@ MANIFEST_SILVER_EMPTY: str = "EMPTY_MARKET"  # 전 작업 휴장·공백으로 �
 MANIFEST_SILVER_FAILED: str = "FAILED"  # 상류 차단·판독·변환·적재 장애 실패 상태
 VALID_MANIFEST_SILVER_STATUSES: frozenset[str] = frozenset(  # Silver 매니페스트 허용 실행 상태 집합
     {MANIFEST_SILVER_SUCCESS, MANIFEST_SILVER_EMPTY, MANIFEST_SILVER_FAILED}
+)
+
+# Gold 매니페스트 실행 상태 상수
+MANIFEST_GOLD_SUCCESS: str = "SUCCESS"  # Gold Feature Store 테이블 1건 이상 Upsert 완료 상태
+MANIFEST_GOLD_EMPTY: str = "EMPTY_MARKET"  # 상류 전원 휴장·원천/산출 공백으로 적재 대상 0건 정상 종료 상태
+MANIFEST_GOLD_FAILED: str = "FAILED"  # 상류 게이트 차단·판독·피처 조립·적재 장애 실패 상태
+VALID_MANIFEST_GOLD_STATUSES: frozenset[str] = frozenset(  # Gold 매니페스트 허용 실행 상태 집합
+    {MANIFEST_GOLD_SUCCESS, MANIFEST_GOLD_EMPTY, MANIFEST_GOLD_FAILED}
 )
 
 
@@ -283,13 +292,12 @@ class SilverRunManifest:
             ValueError: 허용되지 않은 Silver 매니페스트 상태가 포함된 경우(``__post_init__`` 검증).
         """
         # 1. loaded_tables 매핑 형식 검증 및 필드 정규화 후 불변 인스턴스 생성(__post_init__에서 상태 검증)
-        raw_loaded = raw.get("loaded_tables")
-        if raw_loaded is None:
-            loaded_tables: dict[str, int] = {}
-        elif isinstance(raw_loaded, dict):
-            loaded_tables = {str(domain): int(count) for domain, count in raw_loaded.items()}
-        else:
-            raise TypeError("Silver 매니페스트의 loaded_tables는 JSON 객체여야 합니다.")
+        loaded_tables = _parse_manifest_mapping(
+            raw,
+            "loaded_tables",
+            layer_label="Silver",
+            value_caster=int,
+        )
 
         raw_max_trade_date = raw.get("max_trade_date")
         raw_error = raw.get("error")
@@ -308,8 +316,95 @@ class SilverRunManifest:
         )
 
 
+@dataclass(frozen=True)
+class GoldRunManifest:
+    """단일 Gold Feature Store 배치 실행의 테이블별 적재 건수·상류 계보·실패 상태 매니페스트."""
+
+    workflow_id: str
+    execution_date: str
+    status: str
+    created_at: str
+    loaded_tables: dict[str, int]
+    evaluated_days: int = 0
+    upstream_manifests: dict[str, str] = field(default_factory=dict)
+    start_date: str | None = None
+    end_date: str | None = None
+    error: str | None = None
+
+    def __post_init__(self) -> None:
+        """인스턴스 생성 시 Gold 매니페스트 상태 화이트리스트 불변식을 검증한다.
+
+        Raises:
+            ValueError: ``status``가 ``VALID_MANIFEST_GOLD_STATUSES``에 속하지 않는 경우.
+        """
+        # 1. 직접 생성·역직렬화 경로 모두에서 오염된 상태 코드 저장 차단
+        if self.status not in VALID_MANIFEST_GOLD_STATUSES:
+            raise ValueError(f"유효하지 않은 Gold 매니페스트 상태입니다: {self.status!r}")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Gold 매니페스트 전체를 JSON 직렬화 가능한 딕셔너리로 변환한다.
+
+        Returns:
+            dict[str, Any]: 테이블별 적재 건수·평가 일수·상류 매니페스트 계보가 포함된 딕셔너리.
+        """
+        # 1. 표준 스키마 키로 딕셔너리 조립 및 가변 매핑 필드 방어 복사
+        return {
+            "workflow_id": self.workflow_id,
+            "execution_date": self.execution_date,
+            "status": self.status,
+            "created_at": self.created_at,
+            "loaded_tables": dict(self.loaded_tables),
+            "evaluated_days": self.evaluated_days,
+            "upstream_manifests": dict(self.upstream_manifests),
+            "start_date": self.start_date,
+            "end_date": self.end_date,
+            "error": self.error,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> GoldRunManifest:
+        """JSON 딕셔너리로부터 GoldRunManifest 인스턴스를 역직렬화한다.
+
+        Args:
+            raw (dict[str, Any]): 파싱된 JSON 매니페스트 딕셔너리.
+
+        Returns:
+            GoldRunManifest: 상태 불변식 검증이 완료된 불변 Gold 매니페스트 객체.
+
+        Raises:
+            TypeError: ``loaded_tables`` 또는 ``upstream_manifests``가 딕셔너리 형식이 아닌 경우.
+            ValueError: 허용되지 않은 Gold 매니페스트 상태가 포함된 경우(``__post_init__`` 검증).
+        """
+        # 1. loaded_tables·upstream_manifests 매핑 형식 검증 및 필드 정규화 후 불변 인스턴스 생성
+        loaded_tables = _parse_manifest_mapping(
+            raw,
+            "loaded_tables",
+            layer_label="Gold",
+            value_caster=int,
+        )
+        upstream_manifests = _parse_manifest_mapping(
+            raw,
+            "upstream_manifests",
+            layer_label="Gold",
+            value_caster=str,
+        )
+        raw_error = raw.get("error")
+        return cls(
+            workflow_id=str(raw["workflow_id"]),
+            execution_date=str(raw["execution_date"]),
+            status=str(raw["status"]),
+            created_at=str(raw.get("created_at") or datetime.datetime.now(KST_TIMEZONE).isoformat()),
+            loaded_tables=loaded_tables,
+            evaluated_days=int(raw.get("evaluated_days", 0)),
+            upstream_manifests=upstream_manifests,
+            start_date=str(raw["start_date"]) if raw.get("start_date") else None,
+            end_date=str(raw["end_date"]) if raw.get("end_date") else None,
+            error=str(raw_error) if raw_error is not None else None,
+        )
+
+
 class S3ManifestStore:
-    """S3 Bronze·Silver 버킷에 실행 매니페스트 JSON을 단일 PUT/GET으로 영속화하는 저장소.
+    """S3 Bronze·Silver·Gold 버킷에 실행 매니페스트 JSON을 단일 PUT/GET으로 영속화하는 저장소.
 
     Attributes:
         _bucket_name (str): 매니페스트를 저장할 대상 S3 버킷명.
@@ -343,6 +438,12 @@ class S3ManifestStore:
         self._client_lock = threading.Lock()
         self._boto3_client: Any = None
         self._logger = LogManager.get_logger(self.__class__.__name__)
+
+    @property
+    def prefix(self) -> str:
+        """정규화된 매니페스트 데이터셋 루트 S3 프리픽스를 반환한다."""
+        # 1. 초기화 시 정규화된 불변 프리픽스 반환
+        return self._prefix
 
     def save_manifest(self, manifest: BronzeRunManifest) -> str:
         """Bronze 매니페스트를 결정론적 S3 키에 단일 원자적 PUT으로 저장하고 키를 반환한다.
@@ -390,7 +491,7 @@ class S3ManifestStore:
             ConfigurationError: S3 클라이언트 초기화 설정·자격증명 오류가 발생한 경우.
             ReaderError: S3 접근 장애 또는 매니페스트 JSON 손상 시.
         """
-        # 1. 결정론적 Bronze 키 조회 및 BronzeRunManifest 모델 역직렬화
+        # 1. 결정론적 Bronze 키 조회 및 공용 모델 역직렬화 헬퍼 위임
         manifest_key = build_bronze_manifest_key(
             self._prefix,
             workflow_id,
@@ -398,18 +499,11 @@ class S3ManifestStore:
             start_date=start_date,
             end_date=end_date,
         )
-        parsed = self._get_manifest_json(manifest_key, layer_label="Bronze")
-        if parsed is None:
-            return None
-        try:
-            return BronzeRunManifest.from_dict(parsed)
-        except Exception as exc:
-            raise ReaderError(
-                message=f"Bronze 매니페스트 역직렬화 실패 ({manifest_key}): {exc}",
-                details={"bucket_name": self._bucket_name, "s3_key": manifest_key},
-                original_exception=exc,
-                should_retry=False,
-            ) from exc
+        return self._load_manifest_model(
+            manifest_key,
+            layer_label="Bronze",
+            parser=BronzeRunManifest.from_dict,
+        )
 
     def save_silver_manifest(self, manifest: SilverRunManifest) -> str:
         """Silver 매니페스트를 결정론적 S3 키에 단일 원자적 PUT으로 저장하고 키를 반환한다.
@@ -457,7 +551,7 @@ class S3ManifestStore:
             ConfigurationError: S3 클라이언트 초기화 설정·자격증명 오류가 발생한 경우.
             ReaderError: S3 접근 장애 또는 매니페스트 JSON 손상 시.
         """
-        # 1. 결정론적 Silver 키 조회 및 SilverRunManifest 모델 역직렬화
+        # 1. 결정론적 Silver 키 조회 및 공용 모델 역직렬화 헬퍼 위임
         manifest_key = build_silver_manifest_key(
             self._prefix,
             workflow_id,
@@ -465,14 +559,89 @@ class S3ManifestStore:
             start_date=start_date,
             end_date=end_date,
         )
-        parsed = self._get_manifest_json(manifest_key, layer_label="Silver")
+        return self._load_manifest_model(
+            manifest_key,
+            layer_label="Silver",
+            parser=SilverRunManifest.from_dict,
+        )
+
+    def save_gold_manifest(self, manifest: GoldRunManifest) -> str:
+        """Gold 매니페스트를 결정론적 S3 키에 단일 원자적 PUT으로 저장하고 키를 반환한다.
+
+        Args:
+            manifest (GoldRunManifest): 영속화할 Gold 실행 매니페스트.
+
+        Returns:
+            str: 저장이 완료된 S3 오브젝트 키.
+
+        Raises:
+            ConfigurationError: S3 클라이언트 초기화 설정·자격증명 오류가 발생한 경우.
+            LoaderError: S3 PUT 업로드 또는 JSON 직렬화에 실패한 경우.
+        """
+        # 1. 결정론적 Gold 매니페스트 키 산출 후 공용 JSON PUT 헬퍼 위임
+        manifest_key = build_gold_manifest_key(
+            self._prefix,
+            manifest.workflow_id,
+            manifest.execution_date,
+            start_date=manifest.start_date,
+            end_date=manifest.end_date,
+        )
+        return self._put_manifest_json(manifest_key, manifest.to_dict(), layer_label="Gold")
+
+    def load_gold_manifest(
+        self,
+        workflow_id: str,
+        execution_date: str,
+        *,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> GoldRunManifest | None:
+        """지정된 워크플로우·실행일(또는 백필 구간)의 Gold 매니페스트를 S3에서 로드한다.
+
+        Args:
+            workflow_id (str): Gold 워크플로우 식별자.
+            execution_date (str): 기준 실행일 (YYYYMMDD).
+            start_date (str | None, optional): 구간 백필 시작일 (YYYYMMDD).
+            end_date (str | None, optional): 구간 백필 종료일 (YYYYMMDD).
+
+        Returns:
+            GoldRunManifest | None: 매니페스트가 존재하면 역직렬화된 객체, 미존재(NoSuchKey)면 None.
+
+        Raises:
+            ConfigurationError: S3 클라이언트 초기화 설정·자격증명 오류가 발생한 경우.
+            ReaderError: S3 접근 장애 또는 매니페스트 JSON 손상 시.
+        """
+        # 1. 결정론적 Gold 키 조회 및 공용 모델 역직렬화 헬퍼 위임
+        manifest_key = build_gold_manifest_key(
+            self._prefix,
+            workflow_id,
+            execution_date,
+            start_date=start_date,
+            end_date=end_date,
+        )
+        return self._load_manifest_model(
+            manifest_key,
+            layer_label="Gold",
+            parser=GoldRunManifest.from_dict,
+        )
+
+    def _load_manifest_model[T](
+        self,
+        manifest_key: str,
+        *,
+        layer_label: str,
+        parser: Callable[[dict[str, Any]], T],
+    ) -> T | None:
+        """지정된 S3 키의 매니페스트 JSON을 조회해 대상 모델로 역직렬화한다."""
+        # 1. 공용 JSON GET 조회 후 미존재(None) 조기 반환 및 역직렬화 오류 래핑
+        parsed = self._get_manifest_json(manifest_key, layer_label=layer_label)
         if parsed is None:
             return None
         try:
-            return SilverRunManifest.from_dict(parsed)
+            return parser(parsed)
         except Exception as exc:
             raise ReaderError(
-                message=f"Silver 매니페스트 역직렬화 실패 ({manifest_key}): {exc}",
+                message=f"{layer_label} 매니페스트 역직렬화 실패 ({manifest_key}): {exc}",
                 details={"bucket_name": self._bucket_name, "s3_key": manifest_key},
                 original_exception=exc,
                 should_retry=False,
@@ -638,6 +807,40 @@ def build_silver_manifest_key(
     )
 
 
+def build_gold_manifest_key(
+    prefix: str,
+    workflow_id: str,
+    execution_date: str,
+    *,
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> str:
+    """Gold 워크플로우와 실행일(또는 백필 구간)로부터 결정론적 매니페스트 S3 키를 생성한다.
+
+    Args:
+        prefix (str): Gold 루트 S3 프리픽스.
+        workflow_id (str): 대상 Gold 워크플로우 식별자.
+        execution_date (str): 기준 실행일 (YYYYMMDD).
+        start_date (str | None, optional): 구간 백필 시작일 (YYYYMMDD).
+        end_date (str | None, optional): 구간 백필 종료일 (YYYYMMDD).
+
+    Returns:
+        str: 정규화된 Gold 매니페스트 S3 오브젝트 키.
+
+    Raises:
+        ValueError: workflow_id가 공백이거나 슬래시('/')를 포함했거나, 실행일·구간 날짜 형식이 잘못되었거나,
+            start_date/end_date 중 한쪽만 지정되었거나, start_date가 end_date보다 늦은 경우.
+    """
+    # 1. 공용 매니페스트 키 빌더에 위임
+    return _build_manifest_key(
+        prefix,
+        workflow_id,
+        execution_date,
+        start_date=start_date,
+        end_date=end_date,
+    )
+
+
 def count_extracted_records(payload: Any) -> int:
     """수집된 원천 페이로드(KIS/FRED/ECOS/UPBIT)의 실제 시계열 레코드 건수를 산출한다.
 
@@ -653,8 +856,8 @@ def count_extracted_records(payload: Any) -> int:
     if not isinstance(payload, dict):
         return 0
 
-    # 2. KIS(output2), FRED(observations) 표준 시계열 배열의 비공백 레코드 수 집계
-    for key in ("output2", "observations"):
+    # 2. KIS(output2·output), FRED(observations) 표준 시계열 배열의 비공백 레코드 수 집계
+    for key in ("output2", "output", "observations"):
         series = payload.get(key)
         if isinstance(series, list):
             return _count_non_empty_items(series)
@@ -670,6 +873,23 @@ def count_extracted_records(payload: Any) -> int:
 # ==============================================================================
 # Internal Helper Functions
 # ==============================================================================
+def _parse_manifest_mapping[V](
+    raw: dict[str, Any],
+    field_name: str,
+    *,
+    layer_label: str,
+    value_caster: Callable[[Any], V],
+) -> dict[str, V]:
+    """매니페스트 JSON 딕셔너리에서 매핑 필드의 타입을 검증하고 방어 복사·변환한다."""
+    # 1. 누락·None은 빈 딕셔너리로 정규화하고 비-dict 입력은 TypeError로 차단
+    raw_mapping = raw.get(field_name)
+    if raw_mapping is None:
+        return {}
+    if not isinstance(raw_mapping, dict):
+        raise TypeError(f"{layer_label} 매니페스트의 {field_name}는 JSON 객체여야 합니다.")
+    return {str(key): value_caster(value) for key, value in raw_mapping.items()}
+
+
 def _build_manifest_key(
     prefix: str,
     workflow_id: str,
