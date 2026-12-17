@@ -60,6 +60,8 @@ def _make_equity_pipeline_cfg(
     catalog_overrides: dict[str, Any] | None = None,
     asset_class: str = "equity",
     instrument_type: str | None = None,
+    frequency: str = "D",
+    chunk_overlap_days: int = 0,
     release_lag_days: int = 0,
     schedule_group: str | None = "global",
 ) -> PipelineConfig:
@@ -83,10 +85,12 @@ def _make_equity_pipeline_cfg(
                 provider="KIS",
                 domain="overseas-price",
                 schema_id="kis_equity",
+                frequency=frequency,  # type: ignore[arg-type]
                 description="synthetic equity source",
                 path="/uapi/overseas-price/v1/quotations/dailyprice",
                 tr_id="HHDFS76240000",
                 chunk_size=100,
+                chunk_overlap_days=chunk_overlap_days,
                 base_date="20200101",
                 lookback_fetch_days=5,
                 release_lag_days=release_lag_days,
@@ -687,7 +691,7 @@ def test_create_pipeline_wires_all_three_layers_and_rejects_missing_domain_or_un
     with pytest.raises(ConfigurationError) as exc_unknown_wf:
         create_pipeline("unknown_wf", cfg, s3_settings)
 
-    # 검증 (Assert) — Silver Bronze+Silver ManifestStore 배선 · Gold Silver ManifestStore 배선 · resolved_jobs 재사용·모드 바인딩
+    # 검증 (Assert) — Silver Bronze+Silver ManifestStore 배선 · Gold Silver+Gold ManifestStore 배선 · resolved_jobs 재사용·모드 바인딩
     assert isinstance(bronze, BronzePipeline) and isinstance(bronze._manifest_store, S3ManifestStore)
     assert (bronze._manifest_store._bucket_name, bronze._manifest_store._prefix) == ("b", "bronze")
     assert bronze._job_specs["kis_sp500_daily_aapl"].instrument_type == "index"
@@ -711,6 +715,8 @@ def test_create_pipeline_wires_all_three_layers_and_rejects_missing_domain_or_un
     assert not hasattr(gold, "_preprocessor_service")
     assert isinstance(gold._silver_manifest_store, S3ManifestStore)
     assert (gold._silver_manifest_store._bucket_name, gold._silver_manifest_store._prefix) == ("s", "silver")
+    assert isinstance(gold._gold_manifest_store, S3ManifestStore)
+    assert (gold._gold_manifest_store._bucket_name, gold._gold_manifest_store.prefix) == ("g", "gold")
     assert gold._upstream_markets == ("global", "asia")
     assert gold._market_filenames == ("global.parquet", "asia.parquet")
     assert gold._workflow_config.domains == ["macro", "market", "commodity", "crypto", "equity"]
@@ -720,3 +726,122 @@ def test_create_pipeline_wires_all_three_layers_and_rejects_missing_domain_or_un
 
     assert exc_no_domain.value.error_code == ConfigErrorCode.DOMAIN_NOT_FOUND
     assert exc_unknown_wf.value.error_code == ConfigErrorCode.SCHEMA_VALIDATION
+
+
+def test_resolve_workflow_jobs_validates_release_lag_override_and_propagates_chunk_overlap(
+    tmp_path: Path,
+) -> None:
+    # 준비 (Arrange) — 행별 release_lag_days_column(빈 셀 폴백·0·18 오버라이드·헤더 누락·비허용 값) 및 chunk_overlap_days
+    meta_dir = tmp_path / "data" / "metadata"
+    meta_dir.mkdir(parents=True)
+    (meta_dir / "exchanges.csv").write_text("exchange,kis_excd\nNASDAQ,NAS\n", encoding="utf-8")
+    equities_csv = meta_dir / "equities.csv"
+    cfg_lag = _make_equity_pipeline_cfg(
+        release_lag_days=7,
+        chunk_overlap_days=14,
+        catalog_overrides={"release_lag_days_column": "release_lag_days"},
+    )
+    cfg_default = _make_equity_pipeline_cfg()
+
+    # 실행 (Act) — 1) 헤더 누락 Fail-Fast  2) 빈 문자열 폴백·"0"·"18" 정상 반영  3) 비허용 문자열 4종 차단
+    equities_csv.write_text("ticker,exchange,status\nAAPL,NASDAQ,ACTIVE\n", encoding="utf-8")
+    default_jobs = resolve_workflow_jobs(cfg_default, "bronze_sp500", project_root=tmp_path)
+    with pytest.raises(ConfigurationError) as exc_missing_header:
+        resolve_workflow_jobs(cfg_lag, "bronze_sp500", project_root=tmp_path)
+
+    equities_csv.write_text(
+        "ticker,exchange,status,release_lag_days\n"
+        "FALLBACK,NASDAQ,ACTIVE,\n"
+        "ZERO,NASDAQ,ACTIVE,0\n"
+        "OVERRIDDEN,NASDAQ,ACTIVE,18\n",
+        encoding="utf-8",
+    )
+    lag_jobs = resolve_workflow_jobs(cfg_lag, "bronze_sp500", project_root=tmp_path)
+
+    invalid_str_errors: list[ConfigurationError] = []
+    for bad_lag in ("-1", "1.5", "abc", "²"):
+        equities_csv.write_text(
+            f"ticker,exchange,status,release_lag_days\nAAPL,NASDAQ,ACTIVE,{bad_lag}\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ConfigurationError) as exc_bad_lag:
+            resolve_workflow_jobs(cfg_lag, "bronze_sp500", project_root=tmp_path)
+        invalid_str_errors.append(exc_bad_lag.value)
+
+    # 검증 (Assert)
+    assert default_jobs["kis_sp500_daily_aapl"].chunk_overlap_days == 0
+    assert exc_missing_header.value.error_code == ConfigErrorCode.SCHEMA_VALIDATION
+    assert exc_missing_header.value.details["key_name"] == "release_lag_days"
+    assert exc_missing_header.value.details["file_path"] == str(equities_csv.resolve())
+
+    assert lag_jobs["kis_sp500_daily_fallback"].release_lag_days == 7
+    assert lag_jobs["kis_sp500_daily_zero"].release_lag_days == 0
+    assert lag_jobs["kis_sp500_daily_overridden"].release_lag_days == 18
+    assert lag_jobs["kis_sp500_daily_overridden"].chunk_overlap_days == 14
+
+    assert len(invalid_str_errors) == 4
+    assert all(
+        err.error_code == ConfigErrorCode.SCHEMA_VALIDATION
+        and err.details["key_name"] == "release_lag_days"
+        and err.details["file_path"] == str(equities_csv.resolve())
+        for err in invalid_str_errors
+    )
+
+
+def test_resolve_workflow_jobs_cross_checks_master_frequency_and_reports_source_file_path(
+    tmp_path: Path,
+) -> None:
+    # 준비 (Arrange) — master_frequency_column 헤더 누락·빈 주기·불일치·대소문자 무시 일치 및 마스터 빈 PK 스킵
+    meta_dir = tmp_path / "data" / "metadata"
+    meta_dir.mkdir(parents=True)
+    (meta_dir / "exchanges.csv").write_text("exchange,kis_excd\nNASDAQ,NAS\n", encoding="utf-8")
+    master_csv = meta_dir / "master.csv"
+    equities_csv = meta_dir / "equities.csv"
+    equities_csv.write_text(
+        "ticker,exchange,status,canonical_key\nAAPL,NASDAQ,ACTIVE,AAPL\n",
+        encoding="utf-8",
+    )
+    cfg = _make_equity_pipeline_cfg(
+        frequency="D",
+        catalog_overrides={
+            "master_file": "data/metadata/master.csv",
+            "master_key_column": "canonical_key",
+            "canonical_key_column": "canonical_key",
+            "master_frequency_column": "frequency",
+        },
+    )
+
+    # 실행 (Act) — 1) 마스터 헤더 누락  2) 마스터 빈 주기  3) 주기 불일치  4) 대소문자 무시("d"=="D") + 빈 PK 행 무시
+    master_csv.write_text("canonical_key\nAAPL\n", encoding="utf-8")
+    with pytest.raises(ConfigurationError) as exc_missing_col:
+        resolve_workflow_jobs(cfg, "bronze_sp500", project_root=tmp_path)
+
+    master_csv.write_text("canonical_key,frequency\nAAPL,\n", encoding="utf-8")
+    with pytest.raises(ConfigurationError) as exc_blank_freq:
+        resolve_workflow_jobs(cfg, "bronze_sp500", project_root=tmp_path)
+
+    master_csv.write_text("canonical_key,frequency\nAAPL,M\n", encoding="utf-8")
+    with pytest.raises(ConfigurationError) as exc_mismatch:
+        resolve_workflow_jobs(cfg, "bronze_sp500", project_root=tmp_path)
+
+    master_csv.write_text("canonical_key,frequency\n,M\nAAPL,d\n", encoding="utf-8")
+    matched_jobs = resolve_workflow_jobs(cfg, "bronze_sp500", project_root=tmp_path)
+
+    # 검증 (Assert) — 헤더 누락·빈 주기는 마스터 CSV 경로, 주기 불일치는 카탈로그 CSV 경로 보고
+    assert exc_missing_col.value.error_code == ConfigErrorCode.SCHEMA_VALIDATION
+    assert exc_missing_col.value.details["key_name"] == "frequency"
+    assert exc_missing_col.value.details["file_path"] == str(master_csv.resolve())
+    assert "존재하지" in str(exc_missing_col.value)
+
+    assert exc_blank_freq.value.error_code == ConfigErrorCode.SCHEMA_VALIDATION
+    assert exc_blank_freq.value.details["key_name"] == "frequency"
+    assert exc_blank_freq.value.details["file_path"] == str(master_csv.resolve())
+    assert "비어" in str(exc_blank_freq.value)
+
+    assert exc_mismatch.value.error_code == ConfigErrorCode.SCHEMA_VALIDATION
+    assert exc_mismatch.value.details["key_name"] == "frequency"
+    assert exc_mismatch.value.details["file_path"] == str(equities_csv.resolve())
+    assert "일치하지" in str(exc_mismatch.value)
+
+    assert list(matched_jobs) == ["kis_sp500_daily_aapl"]
+    assert matched_jobs["kis_sp500_daily_aapl"].frequency == "D"

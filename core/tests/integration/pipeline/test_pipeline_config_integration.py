@@ -42,11 +42,11 @@ def test_resolve_workflow_jobs_expands_real_three_market_universes() -> None:
     crypto_silver = resolve_workflow_jobs(cfg.pipeline, "silver_daily_crypto")
     feature_store_gold = resolve_workflow_jobs(cfg.pipeline, "gold_daily_feature_store")
 
-    # 검증 (Assert) — 112 asia + 48 global + 5 crypto = 165건 상호 배타, 선행 0·슬래시 키·instrument_type 매핑
-    assert len(asia_bronze) == 112
-    assert len(global_bronze) == 48
-    assert len(crypto_bronze) == 5
-    assert len(asia_bronze) + len(global_bronze) + len(crypto_bronze) == 165
+    # 검증 (Assert) — 182 asia + 165 global + 7 crypto = 354건 상호 배타, 선행 0·슬래시 키·instrument_type 매핑
+    assert len(asia_bronze) == 182
+    assert len(global_bronze) == 165
+    assert len(crypto_bronze) == 7
+    assert len(asia_bronze) + len(global_bronze) + len(crypto_bronze) == 354
     assert set(asia_bronze).isdisjoint(global_bronze)
     assert set(asia_bronze).isdisjoint(crypto_bronze)
     assert set(global_bronze).isdisjoint(crypto_bronze)
@@ -69,13 +69,15 @@ def test_resolve_workflow_jobs_expands_real_three_market_universes() -> None:
     assert "kis_dow_jones_commodity_daily" not in global_bronze
     assert "kis_dow_jones_tires_daily" not in global_bronze
     assert "kis_commodity_wti_daily" not in global_bronze
+    assert "kis_nasdaq_daily" not in global_bronze
     assert crypto_bronze["upbit_krw_btc_daily"].schedule_group == "crypto"
     assert crypto_bronze["upbit_krw_btc_daily"].instrument_type is None
 
     all_jobs = {**asia_bronze, **global_bronze, **crypto_bronze}
+    assert "kis_nasdaq_daily" not in all_jobs
     for spec in all_jobs.values():
         if spec.asset_class == "market":
-            assert spec.instrument_type in {"index", "fx"}
+            assert spec.instrument_type in {"index", "fx", "etf"}
         else:
             assert spec.instrument_type is None
 
@@ -136,13 +138,15 @@ def test_pipeline_factory_wires_real_medallion_layers() -> None:
     assert gold_fs._market_filenames == ("asia.parquet", "global.parquet", "crypto.parquet")
     assert isinstance(gold_fs._silver_manifest_store, S3ManifestStore)
     assert gold_fs._silver_manifest_store._prefix == "silver"
+    assert isinstance(gold_fs._gold_manifest_store, S3ManifestStore)
+    assert gold_fs._gold_manifest_store._prefix == "gold"
     assert gold_fs._require_upstream_manifests is True
     assert gold_fs._workflow_config.target_subpath == "feature_store"
     assert gold_fs._workflow_config.max_search_days == 150
     assert gold_fs._workflow_config.resolve_search_days("macro") == 540
-    assert gold_fs._workflow_config.domains == ["macro", "market", "crypto"]
+    assert gold_fs._workflow_config.domains == ["macro", "market", "commodity", "crypto"]
     assert gold_fs._partition_cols == ("year", "month")
-    assert len(gold_fs._indicators) == 7
+    assert len(gold_fs._indicators) == 18
     assert set(gold_fs._indicators) == set(cfg.pipeline.indicators)
     assert not hasattr(gold_fs, "_preprocessor_service")
 

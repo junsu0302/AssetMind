@@ -576,9 +576,10 @@ def test_source_catalog_rejects_blank_mappings_bad_filters_and_partial_reference
 
 
 def test_source_endpoint_validates_calendar_base_date_schedule_group_and_instrument_type() -> None:
-    # 준비 (Arrange) — 윤년/비윤년, CSV schedule_group, instrument_type(None/index/fx/오류), crypto 자산군
+    # 준비 (Arrange) — 윤년/비윤년, CSV schedule_group, instrument_type(None/index/fx/etf/오류), crypto 자산군
     leap_payload = _make_source_payload(base_date="20240229", instrument_type="index")
     fx_payload = _make_source_payload(instrument_type="fx")
+    etf_payload = _make_source_payload(instrument_type="etf")
     non_leap_payload = _make_source_payload(base_date="20230229")
     csv_schedule_payload = _make_source_payload(
         schedule_group=None,
@@ -595,6 +596,7 @@ def test_source_endpoint_validates_calendar_base_date_schedule_group_and_instrum
     # 실행 (Act)
     leap_ep = SourceEndpointConfig.model_validate(leap_payload)
     fx_ep = SourceEndpointConfig.model_validate(fx_payload)
+    etf_ep = SourceEndpointConfig.model_validate(etf_payload)
     csv_schedule_ep = SourceEndpointConfig.model_validate(csv_schedule_payload)
     with pytest.raises(ValidationError) as exc_date:
         SourceEndpointConfig.model_validate(non_leap_payload)
@@ -609,6 +611,7 @@ def test_source_endpoint_validates_calendar_base_date_schedule_group_and_instrum
     assert leap_ep.base_date == "20240229"
     assert leap_ep.instrument_type == "index"
     assert fx_ep.instrument_type == "fx"
+    assert etf_ep.instrument_type == "etf"
     assert csv_schedule_ep.instrument_type is None
     assert csv_schedule_ep.schedule_group is None
     assert csv_schedule_ep.catalog.schedule_group_column == "schedule_group"
@@ -1035,3 +1038,53 @@ def test_source_release_lag_days_and_gold_domain_search_days_contract() -> None:
     assert exc_neg_lag.value.error_count() >= 1
     assert exc_bad_domain.value.error_count() >= 1
     assert exc_zero_days.value.error_count() >= 1
+
+
+def test_source_catalog_frequency_lag_columns_and_endpoint_chunk_overlap_contract() -> None:
+    # 준비 (Arrange) — 마스터 FK 동반 정상 지정, 단독/공백 컬럼명 위반, chunk_overlap_days 경계(기본 0/양수 14/음수 -1)
+    master_binding: dict[str, Any] = {
+        "file": "vendor.csv",
+        "master_file": "macro.csv",
+        "master_key_column": "series_id",
+        "canonical_key_column": "series_id",
+        "param_columns": {"series_id": "vendor_symbol"},
+    }
+
+    # 실행 (Act)
+    valid_catalog = SourceCatalogConfig(
+        **master_binding,
+        release_lag_days_column="  release_lag_days  ",
+        master_frequency_column="  frequency  ",
+    )
+    with pytest.raises(ValidationError) as exc_orphan_freq:
+        SourceCatalogConfig(
+            file="vendor.csv",
+            master_frequency_column="frequency",
+            param_columns={"k": "v"},
+        )
+    with pytest.raises(ValidationError) as exc_blank_lag:
+        SourceCatalogConfig(
+            file="vendor.csv",
+            release_lag_days_column="   ",
+            param_columns={"k": "v"},
+        )
+    with pytest.raises(ValidationError) as exc_blank_freq:
+        SourceCatalogConfig(**master_binding, master_frequency_column="   ")
+
+    ep_default = SourceEndpointConfig.model_validate(_make_source_payload())
+    ep_overlap = SourceEndpointConfig.model_validate(_make_source_payload(chunk_overlap_days=14))
+    with pytest.raises(ValidationError) as exc_neg_overlap:
+        SourceEndpointConfig.model_validate(_make_source_payload(chunk_overlap_days=-1))
+
+    # 검증 (Assert)
+    assert valid_catalog.release_lag_days_column == "release_lag_days"
+    assert valid_catalog.master_frequency_column == "frequency"
+    assert "master_file" in str(exc_orphan_freq.value)
+    assert exc_blank_lag.value.errors()[0]["loc"] == ("release_lag_days_column",)
+    assert exc_blank_lag.value.errors()[0]["type"] == "string_too_short"
+    assert exc_blank_freq.value.errors()[0]["loc"] == ("master_frequency_column",)
+    assert exc_blank_freq.value.errors()[0]["type"] == "string_too_short"
+    assert ep_default.chunk_overlap_days == 0
+    assert ep_overlap.chunk_overlap_days == 14
+    assert exc_neg_overlap.value.errors()[0]["loc"] == ("chunk_overlap_days",)
+    assert exc_neg_overlap.value.errors()[0]["type"] == "greater_than_equal"

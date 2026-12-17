@@ -1,6 +1,7 @@
 """src.extractor(UPBIT·KIS·FRED·ECOS 수집기, 팩토리, 서비스, 인증 전략) 단위 테스트."""
 
 import asyncio
+import copy
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -8,12 +9,14 @@ from typing import Any
 import jwt
 import pytest
 
+from src.common.decorators.rate_limit_decorator import reset_rate_limit_buckets
 from src.common.dtos import RequestDTO, ResolvedJobSpec
 from src.config.secrets import ECOSSettings, FREDSettings, KISSettings, UPBITSettings
 from src.exceptions import (
     ConfigErrorCode,
     ConfigurationError,
     ExtractorError,
+    RateLimitError,
 )
 from src.extractor.adapters.auth import KISAuthStrategy, UPBITAuthStrategy
 from src.extractor.extractor_factory import ExtractorFactory
@@ -704,3 +707,395 @@ def test_kis_auth_releases_file_lock_on_post_and_lock_wait_cancellation(tmp_path
 
     # 검증 (Assert)
     assert recovered_token == "Bearer kis-recovered-token"
+
+
+# ==============================================================================
+# 5. 청크 좌측 오버랩 · KIS EGW00201 재시도/대칭 병합 · ECOS/FRED 절단·중복 가드
+# ==============================================================================
+def test_abstract_extractor_applies_left_chunk_overlap_and_rejects_invalid_overlap_days() -> None:
+    # 준비 (Arrange) — 2026-05-01~2026-05-25(chunk_size=10, overlap=14): 첫 청크 포함 좌측 14일 확장, 전진은 +1일
+    kis_settings = KISSettings(
+        KIS_APP_KEY="kis-ak",
+        KIS_APP_SECRET="kis-as",
+        KIS_BASE_URL="https://kis.example.com",
+    )
+
+    def _make_spec(overlap_days: Any) -> ResolvedJobSpec:
+        return ResolvedJobSpec(
+            job_id="kis_spx_daily",
+            source_id="kis_overseas_index",
+            provider="KIS",
+            schema_id="kis_overseas",
+            path="/uapi/overseas-price/v1/quotations/inquire-daily-chartprice",
+            tr_id="FHKST03030100",
+            domain="overseas-price",
+            chunk_size=10,
+            chunk_overlap_days=overlap_days,
+            base_date="20200101",
+            params={"FID_INPUT_DATE_1": "$START_DATE", "FID_INPUT_DATE_2": "$END_DATE"},
+        )
+
+    http_client = _RecordingHttpClient(get_response={"rt_cd": "0", "output2": []})
+    range_req = RequestDTO(
+        job_id="kis_spx_daily",
+        params={"EXTRACT_MODE": "RANGE", "START_DATE": "20260501", "END_DATE": "20260525"},
+    )
+
+    # 실행 (Act)
+    dto = asyncio.run(
+        KISExtractor(http_client, _StubAuthStrategy(), kis_settings, _make_spec(14)).extract(range_req)
+    )
+    with pytest.raises(ExtractorError, match="chunk_overlap_days"):
+        asyncio.run(
+            KISExtractor(_RecordingHttpClient(), _StubAuthStrategy(), kis_settings, _make_spec(-1)).extract(range_req)
+        )
+    with pytest.raises(ExtractorError, match="chunk_overlap_days"):
+        asyncio.run(
+            KISExtractor(_RecordingHttpClient(), _StubAuthStrategy(), kis_settings, _make_spec(True)).extract(range_req)
+        )
+
+    # 검증 (Assert)
+    assert dto.meta["status"] == "success"
+    assert [
+        (call["params"]["FID_INPUT_DATE_1"], call["params"]["FID_INPUT_DATE_2"])
+        for call in http_client.get_calls
+    ] == [
+        ("20260417", "20260510"),
+        ("20260427", "20260520"),
+        ("20260507", "20260525"),
+    ]
+
+
+def test_kis_extractor_retries_business_rate_limit_and_raises_after_exhaustion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 준비 (Arrange) — EGW00201/EGW00202 2회 후 복구, 4회 소진 RateLimitError, 비-한도 코드 무재시도 (sleep 노옵)
+    recorded_delays: list[float] = []
+
+    async def _noop_sleep(delay: float) -> None:
+        recorded_delays.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", _noop_sleep)
+    kis_settings = KISSettings(
+        KIS_APP_KEY="kis-ak",
+        KIS_APP_SECRET="kis-as",
+        KIS_BASE_URL="https://kis.example.com",
+    )
+    spec = ResolvedJobSpec(
+        job_id="kis_kospi_daily",
+        source_id="kis_src",
+        provider="KIS",
+        schema_id="kis_idx",
+        path="/uapi/domestic-stock/v1/quotations/inquire-daily-indexchartprice",
+        tr_id="FHKUP03500100",
+        domain="domestic-stock",
+        chunk_size=100,
+        base_date="20200101",
+        params={},
+    )
+    req = RequestDTO(job_id="kis_kospi_daily", params={"EXECUTION_DATE": "20260515"})
+    recover_http = _RecordingHttpClient(
+        get_sequence=[
+            {"rt_cd": "1", "msg_cd": "EGW00201", "msg1": "초당 거래건수 초과"},
+            {"rt_cd": "1", "msg_cd": "EGW00202", "msg": "요청 한도 초과"},
+            {"rt_cd": "0", "output2": [{"stck_bsop_date": "20260515"}]},
+        ]
+    )
+    exhaust_http = _RecordingHttpClient(
+        get_sequence=[{"rt_cd": "1", "msg_cd": "EGW00201", "msg1": "초당 거래건수 초과"}] * 4
+    )
+    non_limit_http = _RecordingHttpClient(
+        get_sequence=[{"rt_cd": "1", "msg_cd": "EGW00123", "msg1": "invalid tr"}]
+    )
+
+    # 실행 (Act)
+    recovered_dto = asyncio.run(KISExtractor(recover_http, _StubAuthStrategy(), kis_settings, spec).extract(req))
+    recover_delays = list(recorded_delays)
+
+    recorded_delays.clear()
+    reset_rate_limit_buckets("KIS")
+    with pytest.raises(RateLimitError) as exc_exhausted:
+        asyncio.run(KISExtractor(exhaust_http, _StubAuthStrategy(), kis_settings, spec).extract(req))
+    exhaust_delays = list(recorded_delays)
+
+    recorded_delays.clear()
+    reset_rate_limit_buckets("KIS")
+    with pytest.raises(ExtractorError) as exc_non_limit:
+        asyncio.run(KISExtractor(non_limit_http, _StubAuthStrategy(), kis_settings, spec).extract(req))
+
+    # 검증 (Assert)
+    assert recovered_dto.meta["status"] == "success"
+    assert recovered_dto.data["output2"] == [{"stck_bsop_date": "20260515"}]
+    assert len(recover_http.get_calls) == 3
+    assert len(recover_delays) == 2 and all(delay >= 1.0 for delay in recover_delays)
+
+    assert "EGW00201" in str(exc_exhausted.value)
+    assert exc_exhausted.value.retry_after == pytest.approx(1.0)
+    assert len(exhaust_http.get_calls) == 4
+    assert len(exhaust_delays) == 3 and all(delay >= 1.0 for delay in exhaust_delays)
+
+    assert type(exc_non_limit.value) is ExtractorError
+    assert "invalid tr" in str(exc_non_limit.value)
+    assert len(non_limit_http.get_calls) == 1
+    assert recorded_delays == []
+
+
+def test_kis_create_response_merges_output_series_and_blocks_symmetric_key_mixing() -> None:
+    # 준비 (Arrange) — FHPTJ04040000 단일 배열 output 병합, 공존·순서 대칭 혼재, 미확정 output2=[] 폴백, 빈 입력
+    kis_settings = KISSettings(
+        KIS_APP_KEY="kis-ak",
+        KIS_APP_SECRET="kis-as",
+        KIS_BASE_URL="https://kis.example.com",
+    )
+    spec = ResolvedJobSpec(
+        job_id="kis_flow_daily",
+        source_id="kis_flow",
+        provider="KIS",
+        schema_id="kis_flow",
+        path="/uapi/domestic-stock/v1/quotations/inquire-investor",
+        tr_id="FHPTJ04040000",
+        domain="domestic-stock",
+        chunk_size=100,
+        base_date="20200101",
+        params={},
+    )
+    extractor = KISExtractor(_RecordingHttpClient(), _StubAuthStrategy(), kis_settings, spec)
+
+    output_chunks: list[dict[str, Any]] = [
+        {
+            "rt_cd": "0",
+            "output1": {"stck_clpr": "0.00"},
+            "output": [{}, {"stck_bsop_date": "20260501", "frgn_ntby_qty": "-100"}],
+        },
+        {"rt_cd": "0", "output": [{"stck_bsop_date": "20260502", "frgn_ntby_qty": "250"}, {}]},
+    ]
+    output_snapshot = copy.deepcopy(output_chunks)
+    promoted_chunks: list[dict[str, Any]] = [
+        {"rt_cd": "0", "output": {}},
+        {"rt_cd": "0", "output": [{}, {"stck_bsop_date": "20260502"}]},
+    ]
+    single_coexist_cases = (
+        {"rt_cd": "0", "output2": [], "output": None},
+        {"rt_cd": "0", "output2": None, "output": {}},
+    )
+    symmetric_mix_pairs: tuple[tuple[dict[str, Any], dict[str, Any], str], ...] = (
+        ({"rt_cd": "0", "output2": []}, {"rt_cd": "0", "output": []}, "시계열 키 불일치"),
+        ({"rt_cd": "0", "output2": None}, {"rt_cd": "0", "output": None}, "시계열 키 혼재"),
+        ({"rt_cd": "0", "output2": []}, {"rt_cd": "0", "output": {}}, "시계열 키 혼재"),
+        ({"rt_cd": "0", "output": {"a": 1}}, {"rt_cd": "0", "output": []}, "비정상 output 혼재"),
+    )
+
+    # 실행 (Act)
+    merged_output = extractor._create_response(output_chunks, "kis_flow_daily")
+    promoted_output = extractor._create_response(promoted_chunks, "kis_flow_daily")
+    fallback_dict = extractor._create_response([{"rt_cd": "0", "output": {"a": 1}}], "kis_flow_daily")
+    fallback_none = extractor._create_response([{"rt_cd": "0", "output": None}], "kis_flow_daily")
+    fallback_absent = extractor._create_response([{"rt_cd": "0"}], "kis_flow_daily")
+    empty_dto = extractor._create_response([], "kis_flow_daily")
+
+    # 검증 (Assert)
+    assert merged_output.data["output"] == [
+        {"stck_bsop_date": "20260501", "frgn_ntby_qty": "-100"},
+        {"stck_bsop_date": "20260502", "frgn_ntby_qty": "250"},
+    ]
+    assert merged_output.data["output1"] == {"stck_clpr": "0.00"}
+    assert "output2" not in merged_output.data
+    assert output_chunks == output_snapshot  # 입력 원본 청크 리스트 미오염
+
+    assert promoted_output.data["output"] == [{"stck_bsop_date": "20260502"}]
+    assert "output2" not in promoted_output.data
+
+    assert fallback_dict.data == {"rt_cd": "0", "output": {"a": 1}, "output2": []}
+    assert fallback_none.data == {"rt_cd": "0", "output": None, "output2": []}
+    assert fallback_absent.data == {"rt_cd": "0", "output2": []}
+    assert empty_dto.data == {} and empty_dto.meta["chunks_merged"] == 0
+
+    for payload in single_coexist_cases:
+        with pytest.raises(ExtractorError, match="시계열 키 혼재"):
+            extractor._create_response([payload], "kis_flow_daily")
+    for first, second, expected_msg in symmetric_mix_pairs:
+        for ordered in ([first, second], [second, first]):
+            with pytest.raises(ExtractorError, match=expected_msg):
+                extractor._create_response(ordered, "kis_flow_daily")
+    with pytest.raises(ExtractorError, match="비정상 output 형식"):
+        extractor._create_response([{"rt_cd": "0", "output": 123}], "kis_flow_daily")
+    with pytest.raises(ExtractorError, match="시세 데이터가 누락"):
+        extractor._create_response(
+            [{"rt_cd": "0", "output1": {"stck_prpr": "0.00"}, "output": [{}]}],
+            "kis_flow_daily",
+        )
+
+
+def test_ecos_extractor_validates_segment_bounds_truncation_and_duplicate_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 준비 (Arrange) — 2~5 세그먼트 URL 조립, 1/6/빈 세그먼트 차단, list_total_count 절단, 단일 청크 중복 TIME vs 청크 간 허용
+    ecos_settings = ECOSSettings(ECOS_API_KEY="ecos-k", ECOS_BASE_URL="https://ecos.example.com")
+
+    def _make_ecos_spec(series_id: str) -> ResolvedJobSpec:
+        return ResolvedJobSpec(
+            job_id="ecos_multi_seg",
+            source_id="ecos_src",
+            provider="ECOS",
+            schema_id="ecos_series",
+            path="/StatisticSearch",
+            tr_id=None,
+            domain=None,
+            chunk_size=100,
+            base_date="20260101",
+            lookback_fetch_days=1,
+            params={"series_id": series_id, "cycle": "D", "start_date": "$START_DATE", "end_date": "$END_DATE"},
+        )
+
+    req = RequestDTO(job_id="ecos_multi_seg", params={"EXECUTION_DATE": "20260515"})
+    ok_payload = {"StatisticSearch": {"list_total_count": 1, "row": [{"TIME": "20260515", "DATA_VALUE": "1.0"}]}}
+    http_two = _RecordingHttpClient(get_response=ok_payload)
+    http_five = _RecordingHttpClient(get_response=ok_payload)
+    http_invalid = _RecordingHttpClient()
+    extractor = ECOSExtractor(_RecordingHttpClient(), ecos_settings, _make_ecos_spec("stat/a"))
+
+    # 실행 (Act) — 1) 세그먼트 URL 조립(기본 상한 100000 포함) 및 잘못된 세그먼트 차단
+    asyncio.run(ECOSExtractor(http_two, ecos_settings, _make_ecos_spec("stat/a")).extract(req))
+    asyncio.run(ECOSExtractor(http_five, ecos_settings, _make_ecos_spec("stat/a/b/c/d")).extract(req))
+    for bad_series in ("only_stat", "stat/a/b/c/d/e", "stat/"):
+        with pytest.raises(ExtractorError):
+            asyncio.run(ECOSExtractor(http_invalid, ecos_settings, _make_ecos_spec(bad_series)).extract(req))
+
+    # 2) 청크 간 중복 TIME 허용 + 중첩 INFO-200 · row=None · 비-dict/빈 TIME 행 경계
+    cross_chunk_dto = extractor._create_response(
+        [
+            {"StatisticSearch": {"RESULT": {"CODE": "INFO-200", "MESSAGE": "데이터 없음"}}},
+            {"StatisticSearch": {"list_total_count": 0, "row": None}},
+            {
+                "StatisticSearch": {
+                    "list_total_count": 4,
+                    "row": ["non-dict", {"TIME": ""}, {"TIME": "   "}, {"TIME": "20260515", "DATA_VALUE": "1.0"}],
+                }
+            },
+            {
+                "StatisticSearch": {
+                    "RESULT": {"CODE": "INFO-000", "MESSAGE": "정상"},
+                    "list_total_count": 1,
+                    "row": [{"TIME": "20260515", "DATA_VALUE": "1.0"}],
+                }
+            },
+        ],
+        "ecos_multi_seg",
+    )
+
+    # 3) 단일 요청 상한(ECOS_MAX_ROWS_PER_REQUEST) 경계는 소형 상수로 축소해 == 통과 및 > 차단(len(row) 동일) 검증
+    monkeypatch.setattr("src.extractor.providers.ecos_extractor.ECOS_MAX_ROWS_PER_REQUEST", 2)
+    at_limit_dto = extractor._create_response(
+        [
+            {
+                "StatisticSearch": {
+                    "list_total_count": 2,
+                    "row": [{"TIME": "20260514", "DATA_VALUE": "1"}, {"TIME": "20260515", "DATA_VALUE": "2"}],
+                }
+            }
+        ],
+        "ecos_multi_seg",
+    )
+    bool_count_dto = extractor._create_response(
+        [{"StatisticSearch": {"list_total_count": True, "row": []}}],
+        "ecos_multi_seg",
+    )
+
+    # 검증 (Assert)
+    assert http_two.get_calls[0]["url"].endswith("/json/kr/1/100000/stat/D/20260515/20260515/a")
+    assert http_five.get_calls[0]["url"].endswith("/json/kr/1/100000/stat/D/20260515/20260515/a/b/c/d")
+    assert http_invalid.get_calls == []
+    assert cross_chunk_dto.data["StatisticSearch"]["list_total_count"] == 5
+    assert cross_chunk_dto.data["StatisticSearch"]["row"] == [
+        "non-dict",
+        {"TIME": ""},
+        {"TIME": "   "},
+        {"TIME": "20260515", "DATA_VALUE": "1.0"},
+        {"TIME": "20260515", "DATA_VALUE": "1.0"},
+    ]
+    assert at_limit_dto.data["StatisticSearch"]["list_total_count"] == 2
+    assert bool_count_dto.data["StatisticSearch"] == {"list_total_count": 0, "row": []}
+
+    with pytest.raises(ExtractorError, match="응답 절단"):
+        extractor._create_response(
+            [{"StatisticSearch": {"list_total_count": 2, "row": [{"TIME": "20260515"}]}}],
+            "ecos_multi_seg",
+        )
+    with pytest.raises(ExtractorError, match="응답 절단"):
+        extractor._create_response(
+            [
+                {
+                    "StatisticSearch": {
+                        "list_total_count": 3,
+                        "row": [{"TIME": "20260513"}, {"TIME": "20260514"}, {"TIME": "20260515"}],
+                    }
+                }
+            ],
+            "ecos_multi_seg",
+        )
+    with pytest.raises(ExtractorError, match="중복 TIME"):
+        extractor._create_response(
+            [
+                {
+                    "StatisticSearch": {
+                        "list_total_count": 2,
+                        "row": [{"TIME": "20260515", "DATA_VALUE": "1"}, {"TIME": " 20260515 ", "DATA_VALUE": "2"}],
+                    }
+                }
+            ],
+            "ecos_multi_seg",
+        )
+
+
+def test_fred_create_response_guards_truncation_and_handles_limit_zero_and_bool_metadata() -> None:
+    # 준비 (Arrange) — offset+len < count 차단, == 통과, limit=0·bool count/limit 무시, bool offset=0 폴백
+    fred_settings = FREDSettings(FRED_API_KEY="fred-k", FRED_BASE_URL="https://api.stlouisfed.org")
+    spec = ResolvedJobSpec(
+        job_id="fred_dgs10",
+        source_id="fred_daily",
+        provider="FRED",
+        schema_id="fred_series",
+        path="/fred/series/observations",
+        tr_id=None,
+        domain=None,
+        chunk_size=100,
+        base_date="20260501",
+        params={"series_id": "DGS10"},
+    )
+    extractor = FREDExtractor(_RecordingHttpClient(), fred_settings, spec)
+    two_obs = [{"date": "2026-05-01", "value": "4.1"}, {"date": "2026-05-02", "value": "4.2"}]
+
+    # 실행 (Act)
+    exact_dto = extractor._create_response(
+        [{"offset": 2, "limit": 5, "count": 4, "observations": two_obs}],
+        "fred_dgs10",
+    )
+    zero_limit_dto = extractor._create_response(
+        [{"offset": 0, "limit": 0, "count": 10, "observations": two_obs[:1]}],
+        "fred_dgs10",
+    )
+    bool_count_dto = extractor._create_response(
+        [{"limit": 10, "count": True, "observations": []}],
+        "fred_dgs10",
+    )
+    bool_limit_dto = extractor._create_response(
+        [{"offset": 0, "limit": True, "count": 10, "observations": []}],
+        "fred_dgs10",
+    )
+
+    # 검증 (Assert)
+    assert exact_dto.data["count"] == 2 and exact_dto.data["observations"] == two_obs
+    assert zero_limit_dto.data["count"] == 1
+    assert bool_count_dto.data["count"] == 0 and bool_count_dto.data["observations"] == []
+    assert bool_limit_dto.data["count"] == 0 and bool_limit_dto.data["observations"] == []
+
+    with pytest.raises(ExtractorError, match="응답 절단"):
+        extractor._create_response(
+            [{"offset": 2, "limit": 5, "count": 5, "observations": two_obs}],
+            "fred_dgs10",
+        )
+    with pytest.raises(ExtractorError, match="응답 절단"):
+        extractor._create_response(
+            [{"offset": True, "limit": 10, "count": 1, "observations": []}],
+            "fred_dgs10",
+        )

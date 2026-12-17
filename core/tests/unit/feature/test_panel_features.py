@@ -23,6 +23,17 @@ from src.feature.store.panel_features import (
 # ==============================================================================
 # Helper Builders & Independent Mathematical Oracles
 # ==============================================================================
+_NON_CLOSE_FEATURE_COLS: frozenset[str] = frozenset(  # 전체 prepared 기준 유지 비-종가 시계열 5피처
+    {
+        "intraday_range_ratio",
+        "volume_ratio_20d",
+        "trading_value_ratio_20d",
+        "futures_basis_ratio",
+        "futures_intraday_range_ratio",
+    }
+)
+
+
 def _build_deterministic_ohlcv_frame(
     *,
     job_id: str = "asset_alpha",
@@ -457,6 +468,196 @@ def test_ohlcv_panel_numerical_safety_degenerate_series_and_zero_warnings() -> N
     assert single_row[list(OHLCV_PANEL_FEATURE_COLS)].isna().all()
     all_nan_rows = mixed_out.loc[mixed_out["job_id"] == "all_nan_5"]
     assert all_nan_rows[list(OHLCV_PANEL_FEATURE_COLS)].isna().all().all()
+
+
+def test_ohlcv_panel_invalid_close_slicing_preserves_rows_rolling_and_causality() -> None:
+    # 준비 (Arrange) — 67행 중 중간 5행에 무효 종가(NaN/0/음수/±inf) 주입(유효 종가 62행) + 격리 검증용 2번째 자산
+    close_series_cols = [col for col in OHLCV_PANEL_FEATURE_COLS if col not in _NON_CLOSE_FEATURE_COLS]
+
+    alpha_df = _build_deterministic_ohlcv_frame(
+        job_id="asset_alpha", canonical_key="ALPHA", periods=67, base_price=100.0, phase=0.2
+    )
+    invalid_close_by_pos: dict[int, float] = {
+        2: np.nan,
+        7: 0.0,
+        15: -5.0,
+        33: np.inf,
+        50: -np.inf,
+    }
+    for pos, bad_close in invalid_close_by_pos.items():
+        alpha_df.loc[pos, "close"] = bad_close
+    # 무효 종가 행의 거래량·거래대금이 전체 prepared 기준 20일 롤링에 실제로 반영되는지 확인하기 위해 고유값 부여
+    alpha_df.loc[2, "volume"] = 5_000.0
+    alpha_df.loc[2, "trading_value"] = 250_000.0
+
+    peer_df = pd.DataFrame(
+        {
+            "trade_date": alpha_df["trade_date"].iloc[:4].tolist(),
+            "job_id": ["asset_peer"] * 4,
+            "canonical_key": ["PEER"] * 4,
+            "close": [50.0, np.nan, 100.0, 200.0],
+        }
+    )
+    combined_df = pd.concat([peer_df, alpha_df], ignore_index=True)
+    backup = combined_df.copy(deep=True)
+
+    # 독립 수리 오라클 — 유효 종가 슬라이스(62행)와 전체 prepared(67행)를 분리해 직접 손계산
+    invalid_positions = sorted(invalid_close_by_pos)
+    valid_positions = [pos for pos in range(len(alpha_df)) if pos not in invalid_close_by_pos]
+    valid_closes = alpha_df.loc[valid_positions, "close"].to_numpy(dtype=np.float64)
+    lr1_valid_oracle = np.array(
+        [math.log(valid_closes[k] / valid_closes[k - 1]) for k in range(1, len(valid_closes))],
+        dtype=np.float64,
+    )
+    exp_gap_lr1 = math.log(valid_closes[2] / valid_closes[1])  # pos=2(NaN) 건너뛴 pos=3 수익률
+    exp_gap_lr5 = math.log(valid_closes[6] / valid_closes[1])  # pos=2(NaN)·pos=7(0.0) 건너뛴 pos=8 5일 수익률
+    exp_lr60 = math.log(valid_closes[61] / valid_closes[1])
+    exp_vol60 = float(np.std(lr1_valid_oracle[1:61], ddof=1))
+    exp_ma_disp_20_60 = (float(np.mean(valid_closes[42:62])) / float(np.mean(valid_closes[2:62]))) - 1.0
+    exp_last_basis = (float(alpha_df.loc[66, "futures_prev_open"]) / float(valid_closes[61])) - 1.0
+
+    vol = alpha_df["volume"].to_numpy(dtype=np.float64)
+    tv = alpha_df["trading_value"].to_numpy(dtype=np.float64)
+    exp_vol_ratio_19 = float(vol[19] / np.mean(vol[:20]))
+    exp_tv_ratio_19 = float(tv[19] / np.mean(tv[:20]))
+    exp_intraday_33 = float(
+        (alpha_df.loc[33, "high"] - alpha_df.loc[33, "low"]) / alpha_df.loc[33, "open"]
+    )
+    exp_fut_intraday_33 = float(
+        (alpha_df.loc[33, "futures_prev_high"] - alpha_df.loc[33, "futures_prev_low"])
+        / alpha_df.loc[33, "futures_prev_open"]
+    )
+    exp_vol_ratio_33 = float(vol[33] / np.mean(vol[14:34]))
+    exp_tv_ratio_33 = float(tv[33] / np.mean(tv[14:34]))
+
+    shocked_df = combined_df.copy(deep=True)
+    last_alpha_mask = (shocked_df["job_id"] == "asset_alpha") & (
+        shocked_df["trade_date"] == alpha_df.loc[66, "trade_date"]
+    )
+    shocked_df.loc[last_alpha_mask, "close"] = shocked_df.loc[last_alpha_mask, "close"] * 3.5
+
+    # 실행 (Act) — 경고 수집 상태에서 원본·유효 종가 단독(fast-path)·마지막 유효 종가 변조 패널 연산
+    with warnings.catch_warnings(record=True) as caught_warnings:
+        warnings.simplefilter("always")
+        out = compute_ohlcv_panel_features(combined_df)
+        alpha_valid_only = compute_ohlcv_panel_features(alpha_df.loc[valid_positions])
+        shocked_out = compute_ohlcv_panel_features(shocked_df)
+
+    # 검증 (Assert) — 경고 0건, 입력 불변, 행 보존, 유효 슬라이스 오라클, 비-종가 전체 기준, 자산 격리 및 누수 차단
+    assert len(close_series_cols) == 14
+    runtime_or_future = [
+        warn for warn in caught_warnings if issubclass(warn.category, (RuntimeWarning, FutureWarning))
+    ]
+    assert runtime_or_future == []
+    pd.testing.assert_frame_equal(combined_df, backup)
+
+    alpha_out = out.loc[out["job_id"] == "asset_alpha"].reset_index(drop=True)
+    assert len(alpha_out) == 67
+    assert list(alpha_out["trade_date"]) == list(alpha_df["trade_date"])
+    assert alpha_out.loc[invalid_positions, close_series_cols].isna().all().all()
+    assert alpha_out.loc[invalid_positions, "futures_basis_ratio"].isna().all()
+
+    assert pd.isna(alpha_out.loc[valid_positions[0], "log_return_1d"])
+    np.testing.assert_allclose(
+        alpha_out.loc[valid_positions[1:], "log_return_1d"].to_numpy(dtype=np.float64),
+        lr1_valid_oracle,
+        rtol=1e-12,
+        atol=1e-13,
+    )
+    assert alpha_out.loc[3, "log_return_1d"] == pytest.approx(exp_gap_lr1, rel=1e-12, abs=1e-13)
+    assert alpha_out.loc[8, "log_return_5d"] == pytest.approx(exp_gap_lr5, rel=1e-12, abs=1e-13)
+
+    # 60일 롤링 창 붕괴 방지(마지막 유효 행에서 14개 종가 의존 피처 전원 유한 + 오라클 일치)
+    last_row = alpha_out.loc[66]
+    assert np.isfinite(last_row[close_series_cols].to_numpy(dtype=np.float64)).all()
+    assert last_row["log_return_60d"] == pytest.approx(exp_lr60, rel=1e-11, abs=1e-12)
+    assert last_row["volatility_60d"] == pytest.approx(exp_vol60, rel=1e-11, abs=1e-12)
+    assert last_row["ma_disparity_20d_60d"] == pytest.approx(exp_ma_disp_20_60, rel=1e-11, abs=1e-12)
+    assert last_row["futures_basis_ratio"] == pytest.approx(exp_last_basis, rel=1e-11, abs=1e-12)
+
+    # 14개 종가 시계열 피처 전체: slice-path(무효 행 포함)와 fast-path(유효 종가 단독) 차등 동치성 검증
+    pd.testing.assert_frame_equal(
+        alpha_out.loc[valid_positions, close_series_cols].reset_index(drop=True),
+        alpha_valid_only.loc[:, close_series_cols].reset_index(drop=True),
+        rtol=1e-12,
+        atol=1e-13,
+    )
+
+    # 비-종가 피처는 무효 종가 행을 포함한 전체 prepared 기준 유지(pos=19는 유효 종가 17행이나 전체 20행이므로 거래량 비율 활성)
+    assert pd.isna(alpha_out.loc[19, "volatility_20d"])
+    assert alpha_out.loc[19, "volume_ratio_20d"] == pytest.approx(exp_vol_ratio_19, rel=1e-12)
+    assert alpha_out.loc[19, "trading_value_ratio_20d"] == pytest.approx(exp_tv_ratio_19, rel=1e-12)
+    assert alpha_out.loc[33, "intraday_range_ratio"] == pytest.approx(exp_intraday_33, rel=1e-12)
+    assert alpha_out.loc[33, "futures_intraday_range_ratio"] == pytest.approx(exp_fut_intraday_33, rel=1e-12)
+    assert alpha_out.loc[33, "volume_ratio_20d"] == pytest.approx(exp_vol_ratio_33, rel=1e-12)
+    assert alpha_out.loc[33, "trading_value_ratio_20d"] == pytest.approx(exp_tv_ratio_33, rel=1e-12)
+
+    # 비연속 인덱스 재매핑 시 타 자산 간 경계 누수 없음 및 짧은 자산(유효 3행, eligible_moments=False) 고차/장기 피처 NaN 유지
+    peer_out = out.loc[out["job_id"] == "asset_peer"].reset_index(drop=True)
+    peer_other_close_cols = [col for col in close_series_cols if col != "log_return_1d"]
+    assert len(peer_out) == 4
+    assert len(peer_other_close_cols) == 13
+    assert pd.isna(peer_out.loc[0, "log_return_1d"])
+    assert peer_out.loc[1, close_series_cols].isna().all()
+    assert peer_out.loc[2, "log_return_1d"] == pytest.approx(math.log(100.0 / 50.0), rel=1e-12)
+    assert peer_out.loc[3, "log_return_1d"] == pytest.approx(math.log(200.0 / 100.0), rel=1e-12)
+    assert peer_out[peer_other_close_cols].isna().all().all()
+
+    # 반사실 인과성: 마지막 유효 종가 변조가 이전 66행 피처에 전혀 영향을 주지 않음
+    shocked_alpha_out = shocked_out.loc[shocked_out["job_id"] == "asset_alpha"].reset_index(drop=True)
+    pd.testing.assert_frame_equal(alpha_out.iloc[:66], shocked_alpha_out.iloc[:66])
+    assert shocked_alpha_out.loc[66, "log_return_1d"] != alpha_out.loc[66, "log_return_1d"]
+
+
+def test_ohlcv_panel_all_invalid_close_preserves_rows_and_non_close_features() -> None:
+    # 준비 (Arrange) — 패널 전체 종가가 무효(NaN/음수/0/±inf)인 5행 입력 + 유효 OHL/선물 컬럼
+    close_series_cols = [col for col in OHLCV_PANEL_FEATURE_COLS if col not in _NON_CLOSE_FEATURE_COLS]
+    dates = pd.date_range("2025-02-03", periods=5, freq="B")
+    open_arr = np.array([100.0, 200.0, 50.0, 400.0, 80.0], dtype=np.float64)
+    high_arr = np.array([110.0, 210.0, 55.0, 420.0, 88.0], dtype=np.float64)
+    low_arr = np.array([95.0, 190.0, 50.0, 380.0, 76.0], dtype=np.float64)
+    fut_open = np.array([100.0, 200.0, 100.0, 500.0, 250.0], dtype=np.float64)
+    fut_high = np.array([104.0, 220.0, 102.0, 515.0, 260.0], dtype=np.float64)
+    fut_low = np.array([99.0, 200.0, 97.0, 490.0, 245.0], dtype=np.float64)
+    df = pd.DataFrame(
+        {
+            "trade_date": dates,
+            "job_id": ["all_invalid"] * 5,
+            "open": open_arr,
+            "high": high_arr,
+            "low": low_arr,
+            "close": [np.nan, -1.0, 0.0, np.inf, -np.inf],
+            "futures_prev_open": fut_open,
+            "futures_prev_high": fut_high,
+            "futures_prev_low": fut_low,
+        }
+    )
+    backup = df.copy(deep=True)
+    expected_intraday = (high_arr - low_arr) / open_arr
+    expected_fut_intraday = (fut_high - fut_low) / fut_open
+
+    # 실행 (Act) — 전량 무효 종가 조기 반환 분기 실행
+    with warnings.catch_warnings(record=True) as caught_warnings:
+        warnings.simplefilter("always")
+        out = compute_ohlcv_panel_features(df)
+
+    # 검증 (Assert) — 경고 0건, 입력 불변, 행 수 유지, 종가 의존 14피처 전량 NaN, 비-종가 유효 피처 보존
+    runtime_or_future = [
+        warn for warn in caught_warnings if issubclass(warn.category, (RuntimeWarning, FutureWarning))
+    ]
+    assert runtime_or_future == []
+    pd.testing.assert_frame_equal(df, backup)
+    assert len(out) == 5
+    assert tuple(out.columns) == OHLCV_PANEL_OUTPUT_COLS
+    assert list(out["trade_date"]) == list(dates)
+    assert len(close_series_cols) == 14
+    assert out[close_series_cols].isna().all().all()
+    assert all(out[col].dtype == np.dtype("float64") for col in close_series_cols)
+    assert out["futures_basis_ratio"].isna().all()
+    np.testing.assert_allclose(out["intraday_range_ratio"], expected_intraday, rtol=1e-12, atol=1e-13)
+    np.testing.assert_allclose(
+        out["futures_intraday_range_ratio"], expected_fut_intraday, rtol=1e-12, atol=1e-13
+    )
 
 
 # ==============================================================================
