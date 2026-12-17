@@ -68,6 +68,17 @@ pipeline:
         value: { name: "value", type: "float32" }
 
     # --------------------------------------------------------------------------
+    # [4-1] FRED 원자재 현물 일간 시계열 (Silver commodity close 매핑)
+    # --------------------------------------------------------------------------
+    fred_commodity_series:
+      provider: "FRED"
+      payload_type: "dict"
+      explode_targets: ["observations"]
+      columns:
+        date: { name: "trade_date", type: "date" }
+        value: { name: "close", type: "float32" }
+
+    # --------------------------------------------------------------------------
     # [5] ECOS 한국은행 경제통계 시계열 공통
     # --------------------------------------------------------------------------
     ecos_series:
@@ -116,7 +127,7 @@ pipeline:
     kis_overseas_equity:
       provider: "KIS"
       payload_type: "dict"
-      explode_targets: ["output2"] # TODO: KIS 해외 개별주식 API 활성화 전 응답 필드 확정 필요
+      explode_targets: ["output2"] # 실측 확인 완료 (HHDFS76240000 해외주식·ETF 일봉)
       columns:
         xymd: { name: "trade_date", type: "date" }
         open: { name: "open", type: "float32" }
@@ -150,3 +161,30 @@ pipeline:
         low_price: { name: "low", type: "float32" }
         last_price: { name: "close", type: "float32" }
         vol: { name: "volume", type: "float64" }
+
+    # --------------------------------------------------------------------------
+    # [11~13] KIS 국내 시장 투자자별 일별 순매수 금액 (FHPTJ04040000, 단위: 백만원)
+    # --------------------------------------------------------------------------
+    kis_flow_foreign:
+      provider: "KIS"
+      payload_type: "dict"
+      explode_targets: ["output"]
+      columns:
+        stck_bsop_date: { name: "trade_date", type: "date" } # 영업 일자
+        frgn_ntby_tr_pbmn: { name: "value", type: "float32" } # 외국인 순매수 거래대금 (단위: 백만원)
+
+    kis_flow_institution:
+      provider: "KIS"
+      payload_type: "dict"
+      explode_targets: ["output"]
+      columns:
+        stck_bsop_date: { name: "trade_date", type: "date" } # 영업 일자
+        orgn_ntby_tr_pbmn: { name: "value", type: "float32" } # 기관 순매수 거래대금 (단위: 백만원)
+
+    kis_flow_individual:
+      provider: "KIS"
+      payload_type: "dict"
+      explode_targets: ["output"]
+      columns:
+        stck_bsop_date: { name: "trade_date", type: "date" } # 영업 일자
+        prsn_ntby_tr_pbmn: { name: "value", type: "float32" } # 개인 순매수 거래대금 (단위: 백만원)

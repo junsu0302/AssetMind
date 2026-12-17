@@ -3,7 +3,7 @@
 #
 # 스키마: src/config/schemas/pipeline/workflows.py (WorkflowConfig)
 # 설계 원칙:
-#   - 190개 job_id를 bronze/silver에 중복 나열하지 않고, 메타데이터 카탈로그의
+#   - 전체 job_id를 bronze/silver에 중복 나열하지 않고, 메타데이터 카탈로그의
 #     schedule_group(asia/global) selector 및 upstream 상속으로 드리프트를 원천 차단함.
 #   - source_dataset / target_dataset은 configs/global.yaml의 global.storage.datasets를 참조함.
 #   - 파이썬 코드에 하드코딩되어 있던 운영 임계치(concurrency, min_success_rate,
@@ -89,5 +89,5 @@ pipeline:
       domains:
         - "macro"
         - "market"
-        # - "commodity" # kis_commodity(KIS S 피드) 2023-01-23 갱신 중단으로 임시 제외 (대체 벤더 이관 시 재포함)
+        - "commodity"
         - "crypto"

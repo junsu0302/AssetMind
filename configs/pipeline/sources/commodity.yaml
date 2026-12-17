@@ -20,7 +20,7 @@ pipeline:
       chunk_size: 80 # FHKST03030100 구간 조회 안전화
       base_date: "20000101"
       lookback_fetch_days: 5
-      catalog:
+      catalog: &commodity_vendor_catalog
         file: "data/metadata/vendor_symbols.csv"
         filter:
           source_id: "kis_commodity"
@@ -30,6 +30,7 @@ pipeline:
         job_id_column: "job_id"
         schedule_group_column: "schedule_group"
         enabled_column: "is_active"
+        release_lag_days_column: "release_lag_days"
         param_columns:
           FID_INPUT_ISCD: "vendor_symbol"
       params:
@@ -37,3 +38,50 @@ pipeline:
         FID_INPUT_DATE_1: "$START_DATE"
         FID_INPUT_DATE_2: "$END_DATE"
         FID_PERIOD_DIV_CODE: "D"
+
+    fred_commodity_daily:
+      enabled: true
+      asset_class: "commodity"
+      provider: "FRED"
+      schema_id: "fred_commodity_series"
+      description: "FRED 일간 원자재 현물 가격 (WTI / Brent / 천연가스, 3개)"
+      path: "/series/observations"
+      chunk_size: 3650
+      base_date: "20000101"
+      lookback_fetch_days: 14
+      release_lag_days: 1
+      catalog:
+        <<: *commodity_vendor_catalog
+        filter:
+          source_id: "fred_commodity_daily"
+        param_columns:
+          series_id: "vendor_symbol"
+      params:
+        frequency: "d"
+        observation_start: "$START_DATE_DASH"
+        observation_end: "$END_DATE_DASH"
+
+    kis_commodity_etf_ams:
+      enabled: true
+      asset_class: "commodity"
+      provider: "KIS"
+      domain: "overseas-price"
+      schema_id: "kis_overseas_equity"
+      description: "KIS 미국 상장 원자재 ETF 일봉 (AMEX/NYSE Arca, 8개)"
+      path: "/uapi/overseas-price/v1/quotations/dailyprice"
+      tr_id: "HHDFS76240000"
+      chunk_size: 100
+      base_date: "20050101"
+      lookback_fetch_days: 5
+      catalog:
+        <<: *commodity_vendor_catalog
+        filter:
+          source_id: "kis_commodity_etf_ams"
+        param_columns:
+          SYMB: "vendor_symbol"
+      params:
+        AUTH: ""
+        EXCD: "AMS"
+        GUBN: "0"
+        BYMD: "$END_DATE"
+        MODP: "1"
