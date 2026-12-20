@@ -22,7 +22,7 @@ class UPBITExtractor(AbstractExtractor):
     """주입된 UPBITSettings와 ResolvedJobSpec을 기반으로 동작하는 UPBIT API 수집기.
 
     Attributes:
-        auth_strategy (IAuthStrategy): UPBIT JWT 서명 전략.
+        auth_strategy (IAuthStrategy): UPBIT 선택적 JWT 서명 전략.
         base_url (str): UPBIT API 기본 URL.
     """
 
@@ -37,7 +37,7 @@ class UPBITExtractor(AbstractExtractor):
 
         Args:
             http_client (IHttpClient): 비동기 HTTP 클라이언트 어댑터.
-            auth_strategy (IAuthStrategy): UPBIT JWT 인증 전략 객체.
+            auth_strategy (IAuthStrategy): UPBIT 선택적 JWT 인증 전략 객체.
             upbit_settings (UPBITSettings): 주입된 UPBIT API 시크릿 설정.
             job_spec (ResolvedJobSpec): 주입된 단건 수집 작업 명세.
         """
@@ -55,8 +55,8 @@ class UPBITExtractor(AbstractExtractor):
 
     @rate_limit(limit=10, period=1.0, bucket_key="UPBIT")
     async def _fetch_raw_data(self, request: RequestDTO) -> Any:
-        """JWT 인증 헤더와 청크 파라미터로 UPBIT API를 비동기 GET 호출한다."""
-        # 1. JWT 토큰 생성 및 URL·헤더 조립 후 GET 요청 수행
+        """선택적 JWT 인증 헤더와 청크 파라미터로 UPBIT API를 비동기 GET 호출한다."""
+        # 1. 선택적 JWT 토큰 생성 및 URL·헤더 조립 후 GET 요청 수행
         token = await self.auth_strategy.get_token(self.http_client)
         url = f"{self.base_url}/{self.job_spec.path.lstrip('/')}"
         headers = {"accept": "application/json"}

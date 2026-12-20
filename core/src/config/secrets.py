@@ -104,14 +104,17 @@ class BaseSecretSettings(BaseSettings):
     @model_validator(mode="before")
     @classmethod
     def _strip_secret_and_string_inputs(cls, data: Any) -> Any:
-        """문자열과 SecretStr 인스턴스의 앞뒤 공백을 사전 정리해 공백 전용 시크릿 통과를 차단한다."""
+        """문자열·SecretStr 앞뒤 공백을 정리하고 공백 상위 alias 섀도잉을 제거한다."""
         # 1. 매핑 입력이 아닌 경우 그대로 통과
         if not isinstance(data, Mapping):
             return data
 
-        # 2. 문자열 및 SecretStr 값의 앞뒤 공백 정리
+        # 2. AliasChoices 필드에서 공백 상위 alias가 후순위 alias를 가리지 않도록 정리
+        normalized_data = _drop_shadowed_blank_aliases(cls.model_fields, data)
+
+        # 3. 문자열 및 SecretStr 값의 앞뒤 공백 정리
         cleaned: dict[str, Any] = {}
-        for key, value in data.items():
+        for key, value in normalized_data.items():
             if isinstance(value, str):
                 cleaned[key] = value.strip()
             elif isinstance(value, SecretStr):
@@ -131,9 +134,9 @@ class BaseSecretSettings(BaseSettings):
             Raises:
                 ConfigurationError: 스키마 검증 실패 시 (평문 입력값 비노출).
             """
-            # 1. BaseSettings 초기화 및 검증 실패 시 평문 비노출 예외 변환
+            # 1. InitSettingsSource가 AliasChoices를 평가하기 전 공백 상위 alias 제거 후 초기화
             try:
-                super().__init__(**values)
+                super().__init__(**_drop_shadowed_blank_aliases(type(self).model_fields, values))
             except ValidationError as exc:
                 raise _build_secret_config_error(type(self).__name__, exc) from None
 
@@ -205,11 +208,29 @@ class KISSettings(BaseSecretSettings):
         app_key (SecretStr): KIS API 앱 키 (KIS_APP_KEY).
         app_secret (SecretStr): KIS API 앱 시크릿 (KIS_APP_SECRET).
         base_url (HttpUrlStr): KIS API 기본 엔드포인트 URL (KIS_BASE_URL).
+        token_cache_ssm_param (str | None): 토큰 공유 캐시용 SSM 파라미터명 (KIS_TOKEN_CACHE_SSM_PARAM).
+        aws_region (str | None): SSM 연동용 AWS 리전명 (AWS_REGION 우선, 미설정·공백 시 AWS_DEFAULT_REGION 폴백).
     """
 
     app_key: SecretStr = Field(alias="KIS_APP_KEY", min_length=1)
     app_secret: SecretStr = Field(alias="KIS_APP_SECRET", min_length=1)
     base_url: HttpUrlStr = Field(alias="KIS_BASE_URL", min_length=1)
+    token_cache_ssm_param: str | None = Field(
+        default=None, alias="KIS_TOKEN_CACHE_SSM_PARAM", min_length=1
+    )
+    aws_region: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("AWS_REGION", "AWS_DEFAULT_REGION"),
+        serialization_alias="AWS_REGION",
+        min_length=1,
+    )
+
+    @field_validator("token_cache_ssm_param", "aws_region", mode="before")
+    @classmethod
+    def _normalize_optional_fields(cls, value: Any) -> Any:
+        """명시적 입력으로 전달된 빈 문자열·공백 전용 문자열을 None으로 정규화한다."""
+        # 1. 공용 빈 값 정규화 헬퍼 위임
+        return _empty_value_to_none(value)
 
 
 class FREDSettings(BaseSecretSettings):
@@ -239,33 +260,36 @@ class ECOSSettings(BaseSecretSettings):
 class UPBITSettings(BaseSecretSettings):
     """업비트(UPBIT) API 전용 인증 및 연결 설정 모델.
 
+    공개 시세 조회 시에는 API 키 쌍을 생략(None)할 수 있으며,
+    자격증명을 지정할 때는 두 키를 반드시 함께 설정해야 한다.
+
     Attributes:
-        api_key (SecretStr): UPBIT API 액세스 키 (UPBIT_API_KEY).
-        secret_key (SecretStr): UPBIT API 시크릿 키 (UPBIT_SECRET_KEY).
+        api_key (SecretStr | None): UPBIT API 액세스 키 (UPBIT_API_KEY).
+        secret_key (SecretStr | None): UPBIT API 시크릿 키 (UPBIT_SECRET_KEY).
         base_url (HttpUrlStr): UPBIT API 기본 엔드포인트 URL (UPBIT_BASE_URL).
     """
 
-    api_key: SecretStr = Field(alias="UPBIT_API_KEY", min_length=1)
-    secret_key: SecretStr = Field(alias="UPBIT_SECRET_KEY", min_length=1)
+    api_key: SecretStr | None = Field(default=None, alias="UPBIT_API_KEY", min_length=1)
+    secret_key: SecretStr | None = Field(default=None, alias="UPBIT_SECRET_KEY", min_length=1)
     base_url: HttpUrlStr = Field(alias="UPBIT_BASE_URL", min_length=1)
 
+    @field_validator("api_key", "secret_key", mode="before")
+    @classmethod
+    def _normalize_optional_credentials(cls, value: Any) -> Any:
+        """명시적 입력으로 전달된 빈 문자열·공백 SecretStr을 None으로 정규화한다."""
+        # 1. 공용 빈 값 정규화 헬퍼 위임
+        return _empty_value_to_none(value)
 
-class PostgresSettings(BaseSecretSettings):
-    """PostgreSQL 접속 엔드포인트 및 자격증명 전용 설정 모델.
-
-    Attributes:
-        host (str): 데이터베이스 호스트 주소 (POSTGRES_HOST).
-        port (int): 데이터베이스 포트 번호 (POSTGRES_PORT).
-        database (str): 데이터베이스 이름 (POSTGRES_DB).
-        user (str): 접속 사용자명 (POSTGRES_USER).
-        password (SecretStr): 접속 비밀번호 (POSTGRES_PASSWORD).
-    """
-
-    host: str = Field(alias="POSTGRES_HOST", min_length=1)
-    port: int = Field(default=5432, alias="POSTGRES_PORT", ge=1, le=65535)
-    database: str = Field(alias="POSTGRES_DB", min_length=1)
-    user: str = Field(alias="POSTGRES_USER", min_length=1)
-    password: SecretStr = Field(alias="POSTGRES_PASSWORD", min_length=1)
+    @model_validator(mode="after")
+    def _validate_upbit_contract(self) -> Self:
+        """UPBIT API 자격증명 쌍(pair) 일괄 지정 여부를 검증한다."""
+        # 1. api_key와 secret_key 중 하나만 설정된 반쪽 자격증명 차단
+        _validate_credential_pair(
+            self.api_key,
+            self.secret_key,
+            "UPBIT_API_KEY와 UPBIT_SECRET_KEY는 둘 다 설정하거나 둘 다 생략해야 합니다.",
+        )
+        return self
 
 
 class S3Settings(BaseSecretSettings):
@@ -292,57 +316,22 @@ class S3Settings(BaseSecretSettings):
         min_length=1,
     )
 
-    if not TYPE_CHECKING:
-
-        def __init__(self, **values: Any) -> None:
-            """S3Settings 생성자 인자에서 공백 1순위 alias가 2순위 alias를 가리지 않도록 정리한다.
-
-            Args:
-                **values (Any): S3 설정 필드명 또는 환경변수 alias 기반 초기값.
-
-            Raises:
-                ConfigurationError: 스키마 검증 실패 시 (평문 입력값 비노출).
-            """
-            # 1. InitSettingsSource가 AliasChoices를 평가하기 전 공백 1순위 키 제거
-            super().__init__(**self._remove_shadowed_endpoint_alias(values))
-
-    @model_validator(mode="before")
-    @classmethod
-    def _remove_shadowed_endpoint_alias(cls, data: Any) -> Any:
-        """매핑 입력에서 공백 S3_ENDPOINT_URL과 LOCAL_S3_ENDPOINT가 공존하면 1순위 빈 키를 제거한다."""
-        # 1. model_validate / model_validate_json / model_validate_strings 및 __init__ 공통 폴백 정리
-        if (
-            isinstance(data, Mapping)
-            and "S3_ENDPOINT_URL" in data
-            and "LOCAL_S3_ENDPOINT" in data
-            and isinstance(data["S3_ENDPOINT_URL"], str)
-            and not data["S3_ENDPOINT_URL"].strip()
-        ):
-            return {key: value for key, value in data.items() if key != "S3_ENDPOINT_URL"}
-        return data
-
     @field_validator("access_key_id", "secret_access_key", "endpoint_url", mode="before")
     @classmethod
-    def _empty_value_to_none(cls, value: Any) -> Any:
+    def _normalize_optional_fields(cls, value: Any) -> Any:
         """명시적 입력으로 전달된 빈 문자열·공백 SecretStr을 None으로 정규화한다."""
-        # 1. 빈 문자열·공백 전용 문자열을 None으로 변환
-        if isinstance(value, str) and not value.strip():
-            return None
-        # 2. 공백 전용 SecretStr 인스턴스를 None으로 변환
-        if isinstance(value, SecretStr) and not value.get_secret_value().strip():
-            return None
-        return value
+        # 1. 공용 빈 값 정규화 헬퍼 위임
+        return _empty_value_to_none(value)
 
     @model_validator(mode="after")
     def _validate_s3_contract(self) -> Self:
         """AWS 자격증명 쌍(pair) 일괄 지정 및 endpoint_url URL 스킴·호스트 유효성을 검증한다."""
         # 1. access_key_id와 secret_access_key 중 하나만 설정된 반쪽 자격증명 차단
-        has_access_key = self.access_key_id is not None
-        has_secret_key = self.secret_access_key is not None
-        if has_access_key != has_secret_key:
-            raise ValueError(
-                "AWS_ACCESS_KEY_ID와 AWS_SECRET_ACCESS_KEY는 둘 다 설정하거나 둘 다 생략해야 합니다."
-            )
+        _validate_credential_pair(
+            self.access_key_id,
+            self.secret_access_key,
+            "AWS_ACCESS_KEY_ID와 AWS_SECRET_ACCESS_KEY는 둘 다 설정하거나 둘 다 생략해야 합니다.",
+        )
 
         # 2. endpoint_url 지정 시 공용 HTTP URL 검증 수행
         if self.endpoint_url is not None:
@@ -414,6 +403,53 @@ def validate_provider_settings(
 # ==============================================================================
 # Internal Helper Functions & Public-API Settings Source
 # ==============================================================================
+def _empty_value_to_none(value: Any) -> Any:
+    """빈 문자열 또는 공백 전용 문자열·SecretStr을 None으로 정규화한다."""
+    # 1. 빈 문자열·공백 전용 문자열을 None으로 변환
+    if isinstance(value, str) and not value.strip():
+        return None
+    # 2. 공백 전용 SecretStr 인스턴스를 None으로 변환
+    if isinstance(value, SecretStr) and not value.get_secret_value().strip():
+        return None
+    return value
+
+
+def _validate_credential_pair(first: Any, second: Any, message: str) -> None:
+    """자격증명 쌍이 둘 다 설정되거나 둘 다 None인지 검증한다."""
+    # 1. 한쪽만 설정된 반쪽 자격증명 차단
+    if (first is not None) != (second is not None):
+        raise ValueError(message)
+
+
+def _drop_shadowed_blank_aliases(
+    model_fields: Mapping[str, FieldInfo],
+    data: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    """매핑 입력에서 공백 상위 alias가 후순위 alias 폴백을 가리지 않도록 제거한다."""
+    # 1. 다중 alias(AliasChoices) 필드에서 후순위 키와 공존하는 공백 상위 키 수집
+    shadowed_keys: set[str] = set()
+    for field in model_fields.values():
+        aliases = _extract_explicit_aliases(field)
+        if len(aliases) < 2:
+            continue
+        present_indices = [idx for idx, alias in enumerate(aliases) if alias in data]
+        if len(present_indices) < 2:
+            continue
+        last_idx = present_indices[-1]
+        for idx in present_indices:
+            if idx == last_idx:
+                break
+            alias = aliases[idx]
+            value = data[alias]
+            if value is not None and _empty_value_to_none(value) is None:
+                shadowed_keys.add(alias)
+
+    # 2. 제거 대상이 없으면 원본 반환, 있으면 섀도잉 키만 제외
+    if not shadowed_keys:
+        return data
+    return {key: value for key, value in data.items() if key not in shadowed_keys}
+
+
 def _validate_http_url(value: str, field_label: str) -> str:
     """URL 문자열이 유효한 호스트를 포함한 http 또는 https 형식인지 검증한다."""
     # 1. urlparse로 스킴과 호스트(netloc) 동시 검증
