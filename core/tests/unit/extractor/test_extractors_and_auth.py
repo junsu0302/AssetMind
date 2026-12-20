@@ -2,7 +2,9 @@
 
 import asyncio
 import copy
-from datetime import datetime
+import json
+import logging
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +13,7 @@ import pytest
 
 from src.common.decorators.rate_limit_decorator import reset_rate_limit_buckets
 from src.common.dtos import RequestDTO, ResolvedJobSpec
+from src.common.log import KST_TIMEZONE, LogManager
 from src.config.secrets import ECOSSettings, FREDSettings, KISSettings, UPBITSettings
 from src.exceptions import (
     ConfigErrorCode,
@@ -75,6 +78,66 @@ class _RecordingHttpClient:
 
     async def close(self) -> None:
         self.closed = True
+
+
+class _FakeSSMClientError(Exception):
+    """botocore 비의존 SSM 클라이언트 오류 응답 더블."""
+
+    def __init__(self, code: str, message: str = "ssm error") -> None:
+        super().__init__(f"{code}: {message}")
+        self.response = {"Error": {"Code": code, "Message": message}}
+
+
+class _FakeSSMClient:
+    """SSM Parameter Store GetParameter/PutParameter 계약을 재현하는 경량 인메모리 페이크."""
+
+    def __init__(
+        self,
+        initial: dict[str, str] | None = None,
+        *,
+        get_error: Exception | None = None,
+        put_error: Exception | None = None,
+    ) -> None:
+        self.store: dict[str, str] = dict(initial or {})
+        self.get_error = get_error
+        self.put_error = put_error
+        self.get_calls: list[dict[str, Any]] = []
+        self.put_calls: list[dict[str, Any]] = []
+
+    def get_parameter(self, *, Name: str, WithDecryption: bool = False) -> dict[str, Any]:
+        self.get_calls.append({"Name": Name, "WithDecryption": WithDecryption})
+        if self.get_error is not None:
+            raise self.get_error
+        if Name not in self.store:
+            raise _FakeSSMClientError("ParameterNotFound", f"{Name} not found")
+        return {"Parameter": {"Name": Name, "Value": self.store[Name]}}
+
+    def put_parameter(
+        self,
+        *,
+        Name: str,
+        Value: str,
+        Type: str,
+        Overwrite: bool = False,
+    ) -> dict[str, Any]:
+        self.put_calls.append(
+            {"Name": Name, "Value": Value, "Type": Type, "Overwrite": Overwrite}
+        )
+        if self.put_error is not None:
+            raise self.put_error
+        self.store[Name] = Value
+        return {"Version": len(self.put_calls)}
+
+
+class _ListLogHandler(logging.Handler):
+    """테스트 중 특정 로거에 기록된 LogRecord를 수집하는 경량 핸들러."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
 
 
 # ==============================================================================
@@ -1099,3 +1162,291 @@ def test_fred_create_response_guards_truncation_and_handles_limit_zero_and_bool_
             [{"offset": True, "limit": 10, "count": 1, "observations": []}],
             "fred_dgs10",
         )
+
+
+# ==============================================================================
+# 6. Phase A 보강: KISAuthStrategy SSM 공유 캐시 & UPBIT 키리스 공개 시세 조회
+# ==============================================================================
+def test_kis_auth_ssm_cache_miss_publishes_secure_string_and_shares_across_instances(
+    tmp_path: Path,
+) -> None:
+    # 준비 (Arrange) — SSM ParameterNotFound 초기 상태, 분리된 로컬 cache_dir 2개, KISAuth 경고 수집
+    param_name = "/assetmind/dev/kis/token"
+    kis_settings = KISSettings(
+        KIS_APP_KEY="ssm-kis-ak",
+        KIS_APP_SECRET="ssm-kis-as",
+        KIS_BASE_URL="https://kis.example.com",
+        KIS_TOKEN_CACHE_SSM_PARAM=param_name,
+        AWS_REGION="ap-northeast-2",
+    )
+    fake_ssm = _FakeSSMClient()
+    future_kst = (datetime.now(KST_TIMEZONE) + timedelta(hours=6)).strftime("%Y-%m-%d %H:%M:%S")
+    http_issuer = _RecordingHttpClient(
+        post_response={
+            "access_token": "kis-ssm-token-001",
+            "access_token_token_expired": future_kst,
+        }
+    )
+    http_consumer = _RecordingHttpClient(post_response={"access_token": "should-not-be-called"})
+    http_local_mirror = _RecordingHttpClient(post_response={"access_token": "should-not-be-called"})
+
+    auth_issuer = KISAuthStrategy(
+        kis_settings=kis_settings,
+        cache_dir=tmp_path / "node_a",
+        ssm_client=fake_ssm,
+    )
+    auth_consumer = KISAuthStrategy(
+        kis_settings=kis_settings,
+        cache_dir=tmp_path / "node_b",
+        ssm_client=fake_ssm,
+    )
+    # 동일 node_b 로컬 파일 캐시만 사용해 SSM 미러링 결과를 확인 (SSM 비활성화)
+    auth_local_mirror = KISAuthStrategy(
+        kis_settings=kis_settings,
+        cache_dir=tmp_path / "node_b",
+        ssm_parameter_name="   ",
+    )
+
+    kis_logger = LogManager.get_logger("KISAuth")
+    log_handler = _ListLogHandler()
+    kis_logger.addHandler(log_handler)
+    try:
+        # 실행 (Act) — 1) ParameterNotFound 정상 미스→외부 발급·SSM 저장  2) 타 노드 SSM 히트→메모리·파일 미러링
+        tok_issued = asyncio.run(auth_issuer.get_token(http_issuer))
+        tok_from_ssm = asyncio.run(auth_consumer.get_token(http_consumer))
+        tok_from_memory = asyncio.run(auth_consumer.get_token(http_consumer))
+        tok_from_mirrored_file = asyncio.run(auth_local_mirror.get_token(http_local_mirror))
+    finally:
+        kis_logger.removeHandler(log_handler)
+
+    # 검증 (Assert)
+    assert tok_issued == "Bearer kis-ssm-token-001"
+    assert tok_from_ssm == "Bearer kis-ssm-token-001"
+    assert tok_from_memory == "Bearer kis-ssm-token-001"
+    assert tok_from_mirrored_file == "Bearer kis-ssm-token-001"
+
+    assert len(http_issuer.post_calls) == 1
+    assert http_consumer.post_calls == []
+    assert http_local_mirror.post_calls == []
+
+    # ParameterNotFound는 정상 캐시 미스이므로 WARNING 미발생, SecureString/Overwrite 및 account_digest 저장
+    warning_records = [r for r in log_handler.records if r.levelno >= logging.WARNING]
+    assert warning_records == []
+    assert fake_ssm.get_calls == [
+        {"Name": param_name, "WithDecryption": True},
+        {"Name": param_name, "WithDecryption": True},
+    ]
+    assert len(fake_ssm.put_calls) == 1
+    put_call = fake_ssm.put_calls[0]
+    assert put_call["Name"] == param_name
+    assert put_call["Type"] == "SecureString"
+    assert put_call["Overwrite"] is True
+    stored_payload = json.loads(put_call["Value"])
+    assert stored_payload["access_token"] == "kis-ssm-token-001"
+    assert isinstance(stored_payload["account_digest"], str) and len(stored_payload["account_digest"]) == 12
+    assert len(list((tmp_path / "node_b").glob(".kis_token_cache_*.json"))) == 1
+
+
+def test_kis_auth_ssm_cache_ignores_digest_mismatch_missing_digest_and_expiring_token(
+    tmp_path: Path,
+) -> None:
+    # 준비 (Arrange) — account_digest 누락, 타 계정 digest 불일치, 만료 임박(60분 버퍼 이내) 3가지 무효 SSM 케이스
+    param_name = "/assetmind/dev/kis/shared"
+    kis_account_a = KISSettings(
+        KIS_APP_KEY="account-a-ak",
+        KIS_APP_SECRET="account-a-as",
+        KIS_BASE_URL="https://kis.example.com",
+        KIS_TOKEN_CACHE_SSM_PARAM=param_name,
+    )
+    kis_account_b = KISSettings(
+        KIS_APP_KEY="account-b-ak",
+        KIS_APP_SECRET="account-b-as",
+        KIS_BASE_URL="https://kis.example.com",
+        KIS_TOKEN_CACHE_SSM_PARAM=param_name,
+    )
+    valid_future_iso = (datetime.now(KST_TIMEZONE) + timedelta(hours=6)).isoformat()
+    expiring_soon_iso = (datetime.now(KST_TIMEZONE) + timedelta(minutes=30)).isoformat()
+
+    # 초기 SSM 값: account_digest 누락 페이로드
+    fake_ssm = _FakeSSMClient(
+        initial={
+            param_name: json.dumps(
+                {"access_token": "legacy-no-digest", "expires_at": valid_future_iso}
+            )
+        }
+    )
+    http_a_missing = _RecordingHttpClient(post_response={"access_token": "tok-a-fresh"})
+    http_b_mismatch = _RecordingHttpClient(post_response={"access_token": "tok-b-fresh"})
+    http_a_expiring = _RecordingHttpClient(post_response={"access_token": "tok-a-renewed"})
+
+    # 실행 (Act)
+    # 1) account_digest 누락 → 무시·재발급·SSM 덮어쓰기(account_a의 digest 확보)
+    auth_a_1 = KISAuthStrategy(kis_settings=kis_account_a, cache_dir=tmp_path / "c1", ssm_client=fake_ssm)
+    tok_after_missing = asyncio.run(auth_a_1.get_token(http_a_missing))
+    digest_a = json.loads(fake_ssm.put_calls[0]["Value"])["account_digest"]
+
+    # 2) account_digest 불일치(account_b가 account_a의 SSM을 조회) → 무시·재발급·SSM 덮어쓰기
+    auth_b = KISAuthStrategy(kis_settings=kis_account_b, cache_dir=tmp_path / "c2", ssm_client=fake_ssm)
+    tok_after_mismatch = asyncio.run(auth_b.get_token(http_b_mismatch))
+    digest_b = json.loads(fake_ssm.put_calls[1]["Value"])["account_digest"]
+
+    # 3) account_digest 일치하지만 만료 임박(30분 잔여 < 60분 버퍼) → 무시·재발급·SSM 덮어쓰기
+    fake_ssm.store[param_name] = json.dumps(
+        {
+            "account_digest": digest_a,
+            "access_token": "tok-a-expiring",
+            "expires_at": expiring_soon_iso,
+        }
+    )
+    auth_a_2 = KISAuthStrategy(kis_settings=kis_account_a, cache_dir=tmp_path / "c3", ssm_client=fake_ssm)
+    tok_after_expiring = asyncio.run(auth_a_2.get_token(http_a_expiring))
+
+    # 검증 (Assert)
+    assert tok_after_missing == "Bearer tok-a-fresh"
+    assert tok_after_mismatch == "Bearer tok-b-fresh"
+    assert tok_after_expiring == "Bearer tok-a-renewed"
+    assert len(http_a_missing.post_calls) == 1
+    assert len(http_b_mismatch.post_calls) == 1
+    assert len(http_a_expiring.post_calls) == 1
+    assert digest_a != digest_b
+    assert len(fake_ssm.put_calls) == 3
+    assert all(call["Type"] == "SecureString" and call["Overwrite"] is True for call in fake_ssm.put_calls)
+    latest_stored = json.loads(fake_ssm.store[param_name])
+    assert latest_stored["account_digest"] == digest_a
+    assert latest_stored["access_token"] == "tok-a-renewed"
+
+
+def test_kis_auth_ssm_failures_and_corrupted_payload_warn_and_fallback_without_raising(
+    tmp_path: Path,
+) -> None:
+    # 준비 (Arrange) — SSM 조회 예외(AccessDenied·일반 예외), 손상 페이로드(비JSON·비객체·빈값), 저장 예외 시나리오
+    param_name = "/assetmind/dev/kis/faulty"
+    kis_settings = KISSettings(
+        KIS_APP_KEY="fault-kis-ak",
+        KIS_APP_SECRET="fault-kis-as",
+        KIS_BASE_URL="https://kis.example.com",
+        KIS_TOKEN_CACHE_SSM_PARAM=param_name,
+    )
+    ssm_access_denied = _FakeSSMClient(
+        get_error=_FakeSSMClientError("AccessDeniedException", "no permission")
+    )
+    ssm_get_and_put_fail = _FakeSSMClient(
+        get_error=RuntimeError("ssm endpoint timeout"),
+        put_error=RuntimeError("ssm write denied"),
+    )
+    corrupted_clients = [
+        ("corrupt_json", _FakeSSMClient(initial={param_name: "{not-valid-json"})),
+        ("non_dict_json", _FakeSSMClient(initial={param_name: '["not-a-dict"]'})),
+        ("empty_value", _FakeSSMClient(initial={param_name: "   "})),
+    ]
+
+    kis_logger = LogManager.get_logger("KISAuth")
+    log_handler = _ListLogHandler()
+    kis_logger.addHandler(log_handler)
+    try:
+        # 실행 (Act) — 1) AccessDenied 조회 실패→외부 발급 폴백
+        http_denied = _RecordingHttpClient(post_response={"access_token": "tok-after-denied"})
+        tok_denied = asyncio.run(
+            KISAuthStrategy(kis_settings, cache_dir=tmp_path / "denied", ssm_client=ssm_access_denied).get_token(
+                http_denied
+            )
+        )
+
+        # 2) 조회·저장 동시 예외→외부 발급 후 로컬 파일 캐시 유지 및 후속 인스턴스 파일 캐시 폴백
+        shared_local_dir = tmp_path / "fallback_local"
+        http_rw_fail = _RecordingHttpClient(post_response={"access_token": "tok-local-fallback"})
+        tok_rw_fail = asyncio.run(
+            KISAuthStrategy(kis_settings, cache_dir=shared_local_dir, ssm_client=ssm_get_and_put_fail).get_token(
+                http_rw_fail
+            )
+        )
+        http_file_hit = _RecordingHttpClient(post_response={"access_token": "should-not-call"})
+        tok_from_file_after_ssm_fail = asyncio.run(
+            KISAuthStrategy(kis_settings, cache_dir=shared_local_dir, ssm_client=ssm_get_and_put_fail).get_token(
+                http_file_hit
+            )
+        )
+
+        # 3) 손상 JSON / 비객체 루트 / 빈 Value → 경고 후 외부 재발급 폴백
+        corrupt_tokens: list[str] = []
+        for label, bad_ssm in corrupted_clients:
+            http_bad = _RecordingHttpClient(post_response={"access_token": f"tok-{label}"})
+            corrupt_tokens.append(
+                asyncio.run(
+                    KISAuthStrategy(kis_settings, cache_dir=tmp_path / label, ssm_client=bad_ssm).get_token(
+                        http_bad
+                    )
+                )
+            )
+    finally:
+        kis_logger.removeHandler(log_handler)
+
+    # 검증 (Assert)
+    assert tok_denied == "Bearer tok-after-denied"
+    assert tok_rw_fail == "Bearer tok-local-fallback"
+    assert tok_from_file_after_ssm_fail == "Bearer tok-local-fallback"
+    assert http_file_hit.post_calls == []
+    # 후속 인스턴스는 로컬 파일 캐시 히트로 SSM을 재호출하지 않음 (최초 1회 실패 호출만 존재)
+    assert len(ssm_get_and_put_fail.get_calls) == 1
+    assert len(ssm_get_and_put_fail.put_calls) == 1
+    assert corrupt_tokens == [
+        "Bearer tok-corrupt_json",
+        "Bearer tok-non_dict_json",
+        "Bearer tok-empty_value",
+    ]
+
+    warning_messages = [r.getMessage() for r in log_handler.records if r.levelno == logging.WARNING]
+    assert sum("SSM 캐시 조회 실패" in msg for msg in warning_messages) == 2
+    assert sum("SSM 캐시 저장 실패" in msg for msg in warning_messages) == 1
+    assert sum("SSM 캐시 파싱 실패" in msg for msg in warning_messages) == 3
+
+
+def test_upbit_keyless_auth_returns_empty_token_and_extractor_omits_authorization_header() -> None:
+    # 준비 (Arrange) — 키리스 UPBITSettings 대조군과 자격증명 설정 UPBITSettings를 실제 UPBITAuthStrategy와 조합
+    keyless_settings = UPBITSettings(UPBIT_BASE_URL="https://api.upbit.com")
+    auth_settings = UPBITSettings(
+        UPBIT_API_KEY="upbit-access-id",
+        UPBIT_SECRET_KEY="upbit-hs256-secret-key-32bytes!!",
+        UPBIT_BASE_URL="https://api.upbit.com",
+    )
+    keyless_auth = UPBITAuthStrategy(keyless_settings)
+    signed_auth = UPBITAuthStrategy(auth_settings)
+    sample_candle = [{"candle_date_time_kst": "2026-05-15T09:00:00", "trade_price": 120000000.0}]
+    http_keyless = _RecordingHttpClient(get_response=sample_candle)
+    http_signed = _RecordingHttpClient(get_response=sample_candle)
+    spec = ResolvedJobSpec(
+        job_id="upbit_krw_btc_public",
+        source_id="upbit_daily",
+        provider="UPBIT",
+        schema_id="upbit_candle",
+        path="/v1/candles/days",
+        tr_id=None,
+        domain=None,
+        chunk_size=200,
+        base_date="20250101",
+        lookback_fetch_days=1,
+        params={"market": "KRW-BTC", "to": "$END_DATE_UPBIT", "count": "$CHUNK_COUNT"},
+    )
+    request = RequestDTO(job_id="upbit_krw_btc_public", params={"EXECUTION_DATE": "20260515"})
+
+    # 실행 (Act)
+    keyless_token = asyncio.run(keyless_auth.get_token(http_keyless))
+    keyless_dto = asyncio.run(
+        UPBITExtractor(http_keyless, keyless_auth, keyless_settings, spec).extract(request)
+    )
+    signed_dto = asyncio.run(
+        UPBITExtractor(http_signed, signed_auth, auth_settings, spec).extract(request)
+    )
+
+    # 검증 (Assert)
+    assert keyless_token == ""
+    assert keyless_dto.meta["status"] == "success"
+    assert keyless_dto.data == sample_candle
+    assert len(http_keyless.get_calls) == 1
+    assert http_keyless.get_calls[0]["headers"] == {"accept": "application/json"}
+
+    assert signed_dto.meta["status"] == "success"
+    assert len(http_signed.get_calls) == 1
+    signed_headers = http_signed.get_calls[0]["headers"]
+    assert signed_headers["accept"] == "application/json"
+    assert signed_headers["authorization"].startswith("Bearer ")
