@@ -11,7 +11,6 @@ from src.config import find_project_root, load_config
 from src.config.schemas import (
     BronzeWorkflowConfig,
     GoldWorkflowConfig,
-    PostgresBackendConfig,
     S3BackendConfig,
     SilverWorkflowConfig,
 )
@@ -42,17 +41,13 @@ def test_load_dev_and_prod_configs_with_storage_isolation(
     assert dev_cfg.pipeline is not None and prod_cfg.pipeline is not None
 
     dev_s3 = dev_cfg.global_config.storage.backends["s3"]
-    dev_pg = dev_cfg.global_config.storage.backends["postgres"]
-    prod_pg = prod_cfg.global_config.storage.backends["postgres"]
+    prod_s3 = prod_cfg.global_config.storage.backends["s3"]
     assert isinstance(dev_s3, S3BackendConfig)
-    assert isinstance(dev_pg, PostgresBackendConfig)
-    assert isinstance(prod_pg, PostgresBackendConfig)
+    assert isinstance(prod_s3, S3BackendConfig)
     assert dev_cfg.global_config.logging.level == "DEBUG"
     assert prod_cfg.global_config.logging.level == "INFO"
     assert prod_cfg.global_config.logging.enable_file_handler is False
     assert prod_cfg.global_config.logging.console_format == "json"
-    assert dev_pg.default_schema != prod_pg.default_schema
-    assert prod_pg.pool.max_size >= dev_pg.pool.max_size
     assert (
         dev_cfg.pipeline.preprocessing.outlier_diagnosis.isolation_forest.random_state
         == dev_cfg.global_config.seed

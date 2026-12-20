@@ -1,6 +1,7 @@
 """src.config.schemas 패키지(전역·파이프라인·도메인 지표·ConfigManager 교차 불변식) 단위 테스트."""
 
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -17,8 +18,6 @@ from src.config.schemas import (
     LoggingConfig,
     PathsConfig,
     PipelineConfig,
-    PostgresBackendConfig,
-    PostgresPoolConfig,
     PreprocessingConfig,
     S3BackendConfig,
     SchemaPolicyConfig,
@@ -42,7 +41,6 @@ def _make_global_payload(seed: int = 42) -> dict[str, Any]:
         "storage": {
             "backends": {
                 "s3": {"type": "s3", "region": "ap-northeast-2"},
-                "postgres": {"type": "postgres", "default_schema": "dev_silver"},
             },
             "datasets": {
                 "bronze": {
@@ -214,18 +212,6 @@ def test_paths_config_strips_valid_strings_and_rejects_blank_path() -> None:
     assert "빈 문자열" in str(exc_blank.value)
 
 
-def test_postgres_pool_bounds() -> None:
-    # 준비 (Arrange) — min_size <= max_size 경계 입력
-    # 실행 (Act)
-    equal_pool = PostgresPoolConfig(min_size=5, max_size=5)
-    with pytest.raises(ValidationError) as exc_pool:
-        PostgresPoolConfig(min_size=6, max_size=5)
-
-    # 검증 (Assert)
-    assert equal_pool.min_size == 5
-    assert "min_size" in str(exc_pool.value)
-
-
 def test_storage_config_resolves_discriminated_backends_and_rejects_bad_partition_cols() -> None:
     # 준비 (Arrange)
     storage_payload = _make_global_payload()["storage"]
@@ -251,7 +237,6 @@ def test_storage_config_resolves_discriminated_backends_and_rejects_bad_partitio
 
     # 검증 (Assert)
     assert isinstance(valid.backends["s3"], S3BackendConfig)
-    assert isinstance(valid.backends["postgres"], PostgresBackendConfig)
     assert "partition_cols" in str(exc_blank_col.value)
     assert "partition_cols" in str(exc_dup_col.value)
 
@@ -267,10 +252,18 @@ def test_storage_config_rejects_blank_keys_missing_backend_and_non_s3_backend_re
         "backends": {},
         "datasets": {"bronze": {"backend": "missing", "bucket_name": "b", "prefix": "p", "format": "json"}},
     }
-    postgres_ref = {
-        "backends": {"pg": {"type": "postgres", "default_schema": "dev"}},
-        "datasets": {"bronze": {"backend": "pg", "bucket_name": "b", "prefix": "p", "format": "json"}},
+    invalid_backend_type = {
+        "backends": {"other": {"type": "gcs", "region": "ap-northeast-2"}},
+        "datasets": {"bronze": {"backend": "other", "bucket_name": "b", "prefix": "p", "format": "json"}},
     }
+    non_s3_constructed = StorageConfig.model_construct(
+        backends={"other": SimpleNamespace(type="gcs")},  # type: ignore[dict-item]
+        datasets={
+            "bronze": DatasetStorageConfig.model_construct(
+                backend="other", bucket_name="b", prefix="p", format="json"
+            )
+        },
+    )
 
     # 실행 (Act)
     with pytest.raises(ValidationError) as exc_blank_backend:
@@ -279,13 +272,16 @@ def test_storage_config_rejects_blank_keys_missing_backend_and_non_s3_backend_re
         StorageConfig.model_validate(blank_dataset_key)
     with pytest.raises(ValidationError) as exc_missing:
         StorageConfig.model_validate(missing_ref)
-    with pytest.raises(ValidationError) as exc_non_s3:
-        StorageConfig.model_validate(postgres_ref)
+    with pytest.raises(ValidationError) as exc_invalid_type:
+        StorageConfig.model_validate(invalid_backend_type)
+    with pytest.raises(ValueError) as exc_non_s3:
+        non_s3_constructed._validate_dataset_backend_refs()
 
     # 검증 (Assert)
     assert "storage.backends" in str(exc_blank_backend.value)
     assert "storage.datasets" in str(exc_blank_dataset.value)
     assert "미정의 스토리지 백엔드" in str(exc_missing.value)
+    assert exc_invalid_type.value.errors()[0]["type"] == "union_tag_invalid"
     assert "'s3' 타입 백엔드만" in str(exc_non_s3.value)
 
 
@@ -915,10 +911,10 @@ def test_config_manager_rejects_unregistered_source_and_target_datasets() -> Non
 # 5. StorageConfig.resolve_s3_dataset · Preprocessing 토글 · SourceEndpoint 경계
 # ==============================================================================
 def test_storage_config_resolve_s3_dataset_returns_pair_and_fails_fast_on_unknown_or_non_s3() -> None:
-    # 준비 (Arrange) — S3·Postgres 백엔드를 함께 보유한 StorageConfig
+    # 준비 (Arrange) — 정상 S3 StorageConfig 및 비-S3 백엔드가 주입된 손상 StorageConfig
     storage_cfg = StorageConfig.model_validate(_make_global_payload()["storage"])
     bad_dataset = DatasetStorageConfig.model_construct(
-        backend="postgres",
+        backend="other",
         bucket_name="b",
         prefix="p",
         format="parquet",
@@ -926,8 +922,8 @@ def test_storage_config_resolve_s3_dataset_returns_pair_and_fails_fast_on_unknow
         partition_cols=[],
     )
     corrupted_storage = StorageConfig.model_construct(
-        backends=storage_cfg.backends,
-        datasets={"bad_pg": bad_dataset},
+        backends={**storage_cfg.backends, "other": SimpleNamespace(type="gcs")},  # type: ignore[dict-item]
+        datasets={"bad_ds": bad_dataset},
     )
 
     # 실행 (Act)
@@ -935,7 +931,7 @@ def test_storage_config_resolve_s3_dataset_returns_pair_and_fails_fast_on_unknow
     with pytest.raises(ConfigurationError) as exc_missing:
         storage_cfg.resolve_s3_dataset("unknown_layer")
     with pytest.raises(ConfigurationError) as exc_non_s3:
-        corrupted_storage.resolve_s3_dataset("bad_pg")
+        corrupted_storage.resolve_s3_dataset("bad_ds")
 
     # 검증 (Assert)
     assert dataset_cfg.bucket_name == "dev-bronze"
