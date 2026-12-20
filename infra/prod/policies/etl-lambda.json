@@ -1,0 +1,104 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ListMedallionBuckets",
+      "Effect": "Allow",
+      "Action": [
+        "s3:ListBucket"
+      ],
+      "Resource": [
+        "arn:aws:s3:::${S3_BUCKET_PREFIX}-bronze",
+        "arn:aws:s3:::${S3_BUCKET_PREFIX}-silver",
+        "arn:aws:s3:::${S3_BUCKET_PREFIX}-gold"
+      ]
+    },
+    {
+      "Sid": "ReadWriteMedallionObjects",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:PutObject",
+        "s3:DeleteObject",
+        "s3:AbortMultipartUpload"
+      ],
+      "Resource": [
+        "arn:aws:s3:::${S3_BUCKET_PREFIX}-bronze/*",
+        "arn:aws:s3:::${S3_BUCKET_PREFIX}-silver/*",
+        "arn:aws:s3:::${S3_BUCKET_PREFIX}-gold/*"
+      ]
+    },
+    {
+      "Sid": "ReadProviderAndCacheParameters",
+      "Effect": "Allow",
+      "Action": [
+        "ssm:GetParameter",
+        "ssm:GetParameters",
+        "ssm:GetParametersByPath"
+      ],
+      "Resource": [
+        "arn:aws:ssm:${AWS_REGION}:${AWS_ACCOUNT_ID}:parameter/assetmind/${APP_ENV}/providers",
+        "arn:aws:ssm:${AWS_REGION}:${AWS_ACCOUNT_ID}:parameter/assetmind/${APP_ENV}/providers/*",
+        "arn:aws:ssm:${AWS_REGION}:${AWS_ACCOUNT_ID}:parameter/assetmind/${APP_ENV}/cache",
+        "arn:aws:ssm:${AWS_REGION}:${AWS_ACCOUNT_ID}:parameter/assetmind/${APP_ENV}/cache/*"
+      ]
+    },
+    {
+      "Sid": "WriteCacheParametersOnly",
+      "Effect": "Allow",
+      "Action": [
+        "ssm:PutParameter"
+      ],
+      "Resource": [
+        "arn:aws:ssm:${AWS_REGION}:${AWS_ACCOUNT_ID}:parameter/assetmind/${APP_ENV}/cache/*"
+      ]
+    },
+    {
+      "Sid": "UseKmsViaSsmOnly",
+      "Effect": "Allow",
+      "Action": [
+        "kms:Decrypt",
+        "kms:Encrypt"
+      ],
+      "Resource": [
+        "arn:aws:kms:${AWS_REGION}:${AWS_ACCOUNT_ID}:key/*"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "kms:ViaService": "ssm.${AWS_REGION}.amazonaws.com"
+        }
+      }
+    },
+    {
+      "Sid": "CreateEtlLambdaLogGroup",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogGroup"
+      ],
+      "Resource": [
+        "arn:aws:logs:${AWS_REGION}:${AWS_ACCOUNT_ID}:log-group:/aws/lambda/assetmind-${APP_ENV}-etl"
+      ]
+    },
+    {
+      "Sid": "WriteEtlLambdaLogStreams",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      "Resource": [
+        "arn:aws:logs:${AWS_REGION}:${AWS_ACCOUNT_ID}:log-group:/aws/lambda/assetmind-${APP_ENV}-etl:log-stream:*"
+      ]
+    },
+    {
+      "Sid": "PublishOnFailureAlert",
+      "Effect": "Allow",
+      "Action": [
+        "sns:Publish"
+      ],
+      "Resource": [
+        "arn:aws:sns:${AWS_REGION}:${AWS_ACCOUNT_ID}:assetmind-${APP_ENV}-alerts"
+      ]
+    }
+  ]
+}

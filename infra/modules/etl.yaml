@@ -1,0 +1,30 @@
+# 메달리온 ETL 배치 실행 컨테이너 모듈 (1서비스 = 1 .yaml)
+#
+# 사용 예:
+#   docker compose --env-file .env -f infra/local/compose.yaml run --rm etl etl run --layers bronze,silver --group asia
+
+services:
+  etl:
+    build:
+      context: ../..
+      dockerfile: infra/docker/etl.Dockerfile
+    profiles:
+      - "etl"
+    entrypoint: ["python", "-m", "src.cli"]
+    command: ["--help"]
+    env_file:
+      - ../../.env
+    environment:
+      APP_ENV: "dev"
+      S3_ENDPOINT_URL: "http://minio:9000"
+    read_only: true
+    tmpfs:
+      - "/tmp"
+    networks:
+      - assetmind_internal
+      - assetmind_egress
+
+networks:
+  assetmind_internal:
+    internal: true
+  assetmind_egress: {}

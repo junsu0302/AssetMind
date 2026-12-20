@@ -1,0 +1,23 @@
+# AssetMind 로컬 개발 환경 Docker Compose 진입점
+#
+# 실행 예 (프로젝트 루트 기준):
+#   docker compose --env-file .env -f infra/local/compose.yaml up -d
+#   docker compose --env-file .env -f infra/local/compose.yaml --profile etl build etl
+#
+# 로컬 전용 네트워크 정책:
+#   - assetmind_internal: internal: true (외부 인터넷 아웃바운드 차단, MinIO ↔ ETL 내부 통신)
+#   - assetmind_local: minio의 호스트 루프백 포트(127.0.0.1:9000/9001) 노출 호환용 로컬 브리지
+#     (Docker Engine/Desktop의 internal: true 단일 네트워크 포트 차단 회피, 외부 인바운드는 127.0.0.1로 차단)
+#   - assetmind_egress: 외부 금융 API(KIS·ECOS·FRED·Upbit) 호출용 아웃바운드 네트워크
+
+name: assetmind-local
+
+include:
+  - ../modules/minio.yaml
+  - ../modules/etl.yaml
+
+networks:
+  assetmind_internal:
+    internal: true
+  assetmind_local: {}
+  assetmind_egress: {}
