@@ -128,7 +128,7 @@ def _build_kis_auth_strategy(settings: Any) -> IAuthStrategy:
 
 
 def _build_upbit_auth_strategy(settings: Any) -> IAuthStrategy:
-    """UPBIT JWT 인증 전략을 지연 임포트해 인스턴스화한다."""
+    """UPBIT 선택적 JWT 인증 전략을 지연 임포트해 인스턴스화한다."""
     # 1. PyJWT 의존성 격리를 위해 UPBITAuthStrategy 지연 임포트
     from src.extractor.adapters.auth import UPBITAuthStrategy
 
@@ -159,7 +159,7 @@ def _build_upbit_extractor(
     job_spec: ResolvedJobSpec,
     auth_strategy: IAuthStrategy,
 ) -> AbstractExtractor:
-    """공유 UPBIT JWT 인증 전략으로 UPBITExtractor를 지연 임포트·조립한다."""
+    """공유 UPBIT 선택적 JWT 인증 전략으로 UPBITExtractor를 지연 임포트·조립한다."""
     # 1. UPBIT 수집기 지연 임포트 및 의존성 주입
     from src.extractor.providers.upbit_extractor import UPBITExtractor
 

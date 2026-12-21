@@ -250,3 +250,129 @@ def test_main_infers_range_mode_enforces_status_whitelist_and_loads_bronze_secre
     assert bronze_call["provider_settings"] == {}
     assert batch_calls[-1] == {"execution_date": "20261204", "start_date": None, "end_date": None}
     assert exc_unreg.value.error_code == ConfigErrorCode.SECRET_VALIDATION
+
+
+def test_run_workflow_with_injected_config_and_s3_skips_reload_and_returns_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 준비 (Arrange) — 사전 로드된 config·s3_settings 주입 시 로더·로깅·S3Settings 재호출 차단 검증
+    synthetic_cfg = _make_synthetic_config_manager()
+    injected_s3 = S3Settings(AWS_ACCESS_KEY_ID="injected-ak", AWS_SECRET_ACCESS_KEY="injected-sk")
+    expected_result: dict[str, Any] = {"status": STATUS_SUCCESS, "processed": 3}
+
+    load_config_calls: list[dict[str, Any]] = []
+    configure_calls: list[dict[str, Any]] = []
+    s3_calls: list[int] = []
+    factory_calls: list[dict[str, Any]] = []
+    batch_calls: list[dict[str, Any]] = []
+
+    class _RecordingPipeline:
+        async def __aenter__(self) -> Self:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def run_batch(self, **kwargs: Any) -> dict[str, Any]:
+            batch_calls.append(kwargs)
+            return expected_result
+
+    def _spy_factory(**kwargs: Any) -> _RecordingPipeline:
+        factory_calls.append(kwargs)
+        return _RecordingPipeline()
+
+    monkeypatch.setattr(main_module, "load_config", lambda **kw: load_config_calls.append(kw))
+    monkeypatch.setattr(main_module.LogManager, "configure", lambda **kw: configure_calls.append(kw))
+    monkeypatch.setattr(main_module, "S3Settings", lambda: s3_calls.append(1))
+    monkeypatch.setattr(main_module, "create_pipeline", _spy_factory)
+
+    # 실행 (Act)
+    result = asyncio.run(
+        main_module.run_workflow(
+            "  silver_daily_asia  ",
+            execution_date="20261204",
+            config=synthetic_cfg,
+            s3_settings=injected_s3,
+        )
+    )
+
+    # 검증 (Assert)
+    assert result == expected_result
+    assert load_config_calls == []
+    assert configure_calls == []
+    assert s3_calls == []
+    assert len(factory_calls) == 1
+    assert factory_calls[0]["workflow_id"] == "silver_daily_asia"
+    assert factory_calls[0]["config"] is synthetic_cfg
+    assert factory_calls[0]["s3_settings"] is injected_s3
+    assert factory_calls[0]["extract_mode"] == EXTRACT_MODE_TODAY
+    assert batch_calls == [{"execution_date": "20261204", "start_date": None, "end_date": None}]
+
+
+def test_run_workflow_loads_defaults_when_uninjected_and_rejects_blank_workflow_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 준비 (Arrange) — config=None·s3_settings=None 직접 호출 및 공백 workflow_id Fail-Fast 검증
+    synthetic_cfg = _make_synthetic_config_manager()
+    fallback_s3 = S3Settings(AWS_ACCESS_KEY_ID="default-ak", AWS_SECRET_ACCESS_KEY="default-sk")
+    expected_result: dict[str, Any] = {"status": STATUS_SUCCESS, "processed": 1}
+
+    load_config_calls: list[dict[str, Any]] = []
+    configure_calls: list[dict[str, Any]] = []
+    s3_calls: list[int] = []
+    factory_calls: list[dict[str, Any]] = []
+    batch_calls: list[dict[str, Any]] = []
+
+    class _RecordingPipeline:
+        async def __aenter__(self) -> Self:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def run_batch(self, **kwargs: Any) -> dict[str, Any]:
+            batch_calls.append(kwargs)
+            return expected_result
+
+    def _spy_load_config(**kwargs: Any) -> ConfigManager:
+        load_config_calls.append(kwargs)
+        return synthetic_cfg
+
+    def _spy_s3() -> S3Settings:
+        s3_calls.append(1)
+        return fallback_s3
+
+    def _spy_factory(**kwargs: Any) -> _RecordingPipeline:
+        factory_calls.append(kwargs)
+        return _RecordingPipeline()
+
+    monkeypatch.setattr(main_module, "load_config", _spy_load_config)
+    monkeypatch.setattr(main_module.LogManager, "configure", lambda **kw: configure_calls.append(kw))
+    monkeypatch.setattr(main_module, "S3Settings", _spy_s3)
+    monkeypatch.setattr(main_module, "create_pipeline", _spy_factory)
+
+    # 실행 (Act) — 1) 공백 workflow_id Fail-Fast (설정 로드 전 차단)  2) config=None 기본 로드 실행
+    with pytest.raises(ConfigurationError) as exc_blank:
+        asyncio.run(main_module.run_workflow("   "))
+    result = asyncio.run(main_module.run_workflow("silver_daily_asia"))
+
+    # 검증 (Assert)
+    assert exc_blank.value.error_code == ConfigErrorCode.INVALID_ENV
+    assert exc_blank.value.details["key_name"] == "workflow_id"
+
+    assert result == expected_result
+    assert load_config_calls == [{"domains": ["pipeline"]}]
+    assert len(configure_calls) == 1
+    assert configure_calls[0] == {
+        "level": synthetic_cfg.global_config.logging.level,
+        "log_dir": synthetic_cfg.global_config.paths.log_dir,
+        "filename": synthetic_cfg.global_config.logging.filename,
+        "enable_file_handler": synthetic_cfg.global_config.logging.enable_file_handler,
+        "console_format": synthetic_cfg.global_config.logging.console_format,
+    }
+    assert s3_calls == [1]
+    assert len(factory_calls) == 1
+    assert factory_calls[0]["config"] is synthetic_cfg
+    assert factory_calls[0]["s3_settings"] is fallback_s3
+    assert factory_calls[0]["extract_mode"] == EXTRACT_MODE_TODAY
+    assert batch_calls == [{"execution_date": None, "start_date": None, "end_date": None}]

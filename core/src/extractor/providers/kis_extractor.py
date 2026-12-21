@@ -4,10 +4,11 @@ import math
 from typing import Any
 
 from src.common.decorators.rate_limit_decorator import rate_limit
+from src.common.decorators.retry_decorator import retry
 from src.common.dtos import ExtractedDTO, RequestDTO, ResolvedJobSpec
 from src.common.interfaces import IAuthStrategy, IHttpClient
 from src.config.secrets import KISSettings
-from src.exceptions import ExtractorError
+from src.exceptions import ExtractorError, RateLimitError
 from src.extractor.providers.abstract_extractor import AbstractExtractor
 
 # ==============================================================================
@@ -16,6 +17,10 @@ from src.extractor.providers.abstract_extractor import AbstractExtractor
 KIS_SUCCESS_CODE: str = "0"  # KIS API 정상 응답 rt_cd 값
 KIS_SUMMARY_KEY: str = "output1"  # KIS 단건 요약 정보 응답 키
 KIS_SERIES_KEY: str = "output2"  # KIS 일별 시계열 배열 응답 키
+KIS_ALT_SERIES_KEY: str = "output"  # KIS 단일 배열형 시계열 응답 키(예: FHPTJ04040000)
+KIS_RATE_LIMIT_MSG_CODES: frozenset[str] = frozenset(  # KIS 비즈니스 레이트 리밋 응답 코드 집합
+    {"EGW00201", "EGW00202"}
+)
 
 
 # ==============================================================================
@@ -59,6 +64,7 @@ class KISExtractor(AbstractExtractor):
         if not (self.job_spec.tr_id and self.job_spec.tr_id.strip()):
             raise ExtractorError(f"설정 오류: '{request.job_id}' 정책에 비공백 'tr_id'가 누락되었습니다.")
 
+    @retry(max_retries=3, base_delay=0.5, backoff_factor=2.0, exceptions=(RateLimitError,))
     @rate_limit(limit=5, period=1.0, bucket_key="KIS")
     async def _fetch_raw_data(self, request: RequestDTO) -> Any:
         """인증 토큰과 요청 파라미터를 조립해 KIS API를 비동기 GET 호출한다."""
@@ -85,7 +91,17 @@ class KISExtractor(AbstractExtractor):
             if len(iscd) == 5 and iscd.isdigit():
                 params["FID_INPUT_ISCD"] = iscd[1:]
 
-        return await self.http_client.get(url, headers=headers, params=params)
+        # 3. API 호출 후 KIS 비즈니스 레이트 리밋 코드(EGW00201/EGW00202) 감지 시 RateLimitError 발생
+        response = await self.http_client.get(url, headers=headers, params=params)
+        if isinstance(response, dict) and response.get("rt_cd") != KIS_SUCCESS_CODE:
+            msg_cd = str(response.get("msg_cd") or "").strip()
+            if msg_cd in KIS_RATE_LIMIT_MSG_CODES:
+                msg = response.get("msg1", response.get("msg", "요청 한도 초과"))
+                raise RateLimitError(
+                    f"KIS API 요청 한도 초과: {msg} (msg_cd: {msg_cd})",
+                    retry_after=1.0,
+                )
+        return response
 
     def _create_response(self, raw_data_list: list[Any], job_id: str) -> ExtractedDTO:
         """KIS 청크 응답들의 비즈니스 에러를 검증하고 단일 ExtractedDTO로 병합한다."""
@@ -131,10 +147,51 @@ def _has_zero_quote_placeholder(output1: dict[str, Any]) -> bool:
     return False
 
 
+def _resolve_kis_series_key(
+    raw_data: dict[str, Any],
+    chunk_no: int,
+    total_chunks: int,
+) -> str | None:
+    """KIS 응답 딕셔너리의 시계열 키(output2 또는 output)를 판별하고 미확정 시 None을 반환한다."""
+    # 1. output2·output 키 존재 시 허용 타입(output2: None|list, output: None|list|dict) 검증
+    has_output2 = KIS_SERIES_KEY in raw_data
+    if has_output2:
+        raw_output2 = raw_data[KIS_SERIES_KEY]
+        if raw_output2 is not None and not isinstance(raw_output2, list):
+            raise ExtractorError(
+                f"KIS API 비정상 {KIS_SERIES_KEY} 형식 (Chunk {chunk_no}/{total_chunks}): "
+                f"list가 필요합니다. (Type: {type(raw_output2).__name__})"
+            )
+
+    has_output = KIS_ALT_SERIES_KEY in raw_data
+    raw_output = raw_data.get(KIS_ALT_SERIES_KEY)
+    if raw_output is not None and not isinstance(raw_output, (list, dict)):
+        raise ExtractorError(
+            f"KIS API 비정상 {KIS_ALT_SERIES_KEY} 형식 (Chunk {chunk_no}/{total_chunks}): "
+            f"list 또는 dict가 필요합니다. (Type: {type(raw_output).__name__})"
+        )
+
+    # 2. output2와 output 키 동시 공존(None·{} 포함) 차단 후 output2/output(list) 확정, 그 외는 미확정(None)
+    if has_output2 and has_output:
+        raise ExtractorError(
+            f"KIS API 시계열 키 혼재 감지 (Chunk {chunk_no}/{total_chunks}): "
+            f"'{KIS_SERIES_KEY}'와 '{KIS_ALT_SERIES_KEY}'가 함께 존재합니다."
+        )
+    if has_output2:
+        return KIS_SERIES_KEY
+    if isinstance(raw_output, list):
+        return KIS_ALT_SERIES_KEY
+    return None
+
+
 def _merge_kis_chunks(raw_data_list: list[Any], job_id: str) -> dict[str, Any]:
-    """KIS 청크 응답을 검증하고 시계열 배열(output2)과 최신 요약(output1)을 결합한다."""
-    # 1. 청크별 rt_cd·output2 검증 후 첫 청크 기준 얕은 복사 병합
+    """KIS 청크 응답을 검증하고 시계열 배열(output2 또는 output)과 최신 요약(output1)을 결합한다."""
+    # 1. 청크별 rt_cd·시계열 키 일관성 및 단건 output dict 혼재 여부를 검증하며 시계열 누적
     merged_data: dict[str, Any] = {}
+    merged_series: list[Any] = []
+    series_key: str | None = None
+    has_output_key = False
+    has_nonempty_output_dict = False
     total_chunks = len(raw_data_list)
 
     for idx, raw_data in enumerate(raw_data_list):
@@ -152,29 +209,54 @@ def _merge_kis_chunks(raw_data_list: list[Any], job_id: str) -> dict[str, Any]:
                 f"KIS API 부분 실패 (Chunk {chunk_no}/{total_chunks}): {msg} (Code: {rt_cd})"
             )
 
-        raw_output2 = raw_data.get(KIS_SERIES_KEY)
-        if raw_output2 is not None and not isinstance(raw_output2, list):
+        chunk_series_key = _resolve_kis_series_key(raw_data, chunk_no, total_chunks)
+        if KIS_ALT_SERIES_KEY in raw_data:
+            has_output_key = True
+        raw_output = raw_data.get(KIS_ALT_SERIES_KEY)
+        if isinstance(raw_output, dict) and raw_output:
+            has_nonempty_output_dict = True
+
+        if chunk_series_key is not None and series_key is not None and chunk_series_key != series_key:
             raise ExtractorError(
-                f"KIS API 비정상 {KIS_SERIES_KEY} 형식 (Chunk {chunk_no}/{total_chunks}): "
-                f"list가 필요합니다. (Type: {type(raw_output2).__name__})"
+                f"KIS API 시계열 키 불일치 (Chunk {chunk_no}/{total_chunks}): "
+                f"기존 '{series_key}', 신규 '{chunk_series_key}'"
+            )
+        if chunk_series_key is not None:
+            series_key = chunk_series_key
+        if has_output_key and series_key == KIS_SERIES_KEY:
+            raise ExtractorError(
+                f"KIS API 시계열 키 혼재 감지 (Chunk {chunk_no}/{total_chunks}): "
+                f"'{KIS_SERIES_KEY}'와 '{KIS_ALT_SERIES_KEY}'가 함께 존재합니다."
+            )
+        if has_nonempty_output_dict and series_key is not None:
+            raise ExtractorError(
+                f"KIS API 비정상 {KIS_ALT_SERIES_KEY} 혼재 (Chunk {chunk_no}/{total_chunks}): "
+                f"단건 dict 응답과 시계열 '{series_key}'가 함께 존재합니다."
+            )
+
+        # 휴장일 빈 딕셔너리 플레이스홀더([{}])를 제거해 다중 청크 혼입 차단
+        raw_series = raw_data.get(chunk_series_key) if chunk_series_key is not None else None
+        if isinstance(raw_series, list):
+            merged_series.extend(
+                item for item in raw_series if not (isinstance(item, dict) and not item)
             )
 
         if idx == 0:
             merged_data = dict(raw_data)
-            merged_data[KIS_SERIES_KEY] = list(raw_output2) if raw_output2 else []
             continue
 
-        # 후속 청크에 유효한 최신 output1 요약 딕셔너리가 있으면 최신 값으로 갱신하고 output2 누적
+        # 후속 청크에 유효한 최신 output1 요약 딕셔너리가 있으면 최신 값으로 갱신
         raw_output1 = raw_data.get(KIS_SUMMARY_KEY)
         if isinstance(raw_output1, dict) and raw_output1:
             merged_data[KIS_SUMMARY_KEY] = dict(raw_output1)
-        if raw_output2:
-            merged_data[KIS_SERIES_KEY].extend(raw_output2)
 
-    # 2. 전체 병합 완료 후 output2 공백 + output1 가격 필드 0.0 플레이스홀더(시세 누락) 차단
+    # 2. 루프 종료 후 확정 키(미확정 시 기본 output2)에 누적 시계열을 대입하고 0.0 플레이스홀더 차단
+    final_series_key = series_key or KIS_SERIES_KEY
+    if raw_data_list:
+        merged_data[final_series_key] = merged_series
     merged_output1 = merged_data.get(KIS_SUMMARY_KEY)
     if (
-        not merged_data.get(KIS_SERIES_KEY)
+        not merged_data.get(final_series_key)
         and isinstance(merged_output1, dict)
         and _has_zero_quote_placeholder(merged_output1)
     ):

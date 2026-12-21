@@ -1,11 +1,13 @@
 """Bronze 레이어(외부 API 수집 → 소스 단위 JSONL.zst 묶음 적재 → 실행 매니페스트 기록) 오케스트레이터."""
 
+from __future__ import annotations
+
 import asyncio
 import datetime
 from collections import defaultdict
 from collections.abc import Mapping
 from types import TracebackType
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
 
 from src.common.decorators.log_decorator import log_decorator
 from src.common.dtos import (
@@ -28,7 +30,7 @@ from src.pipeline.abstract_pipeline import (
     parse_date_range,
     parse_execution_date,
 )
-from src.pipeline.manifest import (
+from src.pipeline.controls.manifest import (
     MANIFEST_JOB_EMPTY,
     MANIFEST_JOB_FAILED,
     MANIFEST_JOB_SUCCESS,
@@ -37,11 +39,11 @@ from src.pipeline.manifest import (
     SourceBundleRecord,
     count_extracted_records,
 )
-from src.pipeline.protocols import (
-    ExtractorServiceProtocol,
-    LoaderServiceProtocol,
-    ManifestStoreProtocol,
-)
+
+if TYPE_CHECKING:
+    from src.extractor.extractor_service import ExtractorService
+    from src.loader.loader_service import LoaderService
+    from src.pipeline.controls.manifest import S3ManifestStore
 
 # ==============================================================================
 # Constants & Configuration
@@ -57,9 +59,9 @@ class BronzePipeline(AbstractPipeline):
 
     Attributes:
         _workflow_config (BronzeWorkflowConfig): Bronze 워크플로우 정책(concurrency, min_success_rate).
-        _extractor_service (ExtractorServiceProtocol): 외부 API 수집 서비스 프로토콜 구현체.
-        _loader_service (LoaderServiceProtocol[ExtractedDTO]): S3 Zstd 적재 서비스 프로토콜 구현체.
-        _manifest_store (ManifestStoreProtocol | None): Bronze 실행 매니페스트 저장소.
+        _extractor_service (ExtractorService): 외부 API 수집 서비스.
+        _loader_service (LoaderService): S3 Zstd 적재 서비스.
+        _manifest_store (S3ManifestStore | None): Bronze 실행 매니페스트 저장소.
         _job_specs (dict[str, ResolvedJobSpec]): 실행 대상 작업 명세 매핑.
         _extract_mode (str): 기본 수집 범위 모드 ("TODAY", "LEGACY" 또는 "RANGE").
     """
@@ -68,10 +70,10 @@ class BronzePipeline(AbstractPipeline):
         self,
         task_name: str,
         workflow_config: BronzeWorkflowConfig,
-        extractor_service: ExtractorServiceProtocol,
-        loader_service: LoaderServiceProtocol[ExtractedDTO],
+        extractor_service: ExtractorService,
+        loader_service: LoaderService,
         job_specs: Mapping[str, ResolvedJobSpec],
-        manifest_store: ManifestStoreProtocol | None = None,
+        manifest_store: S3ManifestStore | None = None,
         extract_mode: str = EXTRACT_MODE_TODAY,
     ) -> None:
         """BronzePipeline 인스턴스를 초기화하고 기본 수집 모드를 검증·바인딩한다.
@@ -79,10 +81,10 @@ class BronzePipeline(AbstractPipeline):
         Args:
             task_name (str): 워크플로우 고유 식별자.
             workflow_config (BronzeWorkflowConfig): Bronze 워크플로우 설정 모델.
-            extractor_service (ExtractorServiceProtocol): 주입된 수집 서비스.
-            loader_service (LoaderServiceProtocol[ExtractedDTO]): 주입된 적재 서비스.
+            extractor_service (ExtractorService): 주입된 수집 서비스.
+            loader_service (LoaderService): 주입된 적재 서비스.
             job_specs (Mapping[str, ResolvedJobSpec]): 카탈로그에서 전개된 작업 명세 매핑.
-            manifest_store (ManifestStoreProtocol | None, optional): 실행 매니페스트 S3 저장소.
+            manifest_store (S3ManifestStore | None, optional): 실행 매니페스트 S3 저장소.
             extract_mode (str, optional): 기본 수집 범위 모드 ("TODAY"/"LEGACY"/"RANGE").
 
         Raises:
@@ -422,6 +424,7 @@ class BronzePipeline(AbstractPipeline):
             "source": provider,
             "source_id": source_id,
             "job_id": source_id,
+            "schedule_group": self._workflow_config.selector.schedule_group,
             "execution_date": partition_date,
             "partition_date": partition_date,
             "bundle_format": "jsonl",

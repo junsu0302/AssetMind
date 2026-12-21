@@ -1,0 +1,54 @@
+# 로컬 오브젝트 스토리지(MinIO) 모듈 (1서비스 = 1 .yaml)
+#
+# 주의:
+#   - minio/minio-init에는 env_file을 마운트하지 않아 외부 API 키(KIS/FRED/ECOS 등) 주입을 차단한다.
+#   - MINIO_ROOT_USER/MINIO_ROOT_PASSWORD 폴백 치환을 위해 루트에서
+#     `docker compose --env-file .env -f infra/local/compose.yaml up -d`로 실행한다.
+#   - assetmind_internal은 internal: true로 유지하고, minio만 호스트 루프백 포트
+#     (127.0.0.1:9000/9001) 접근성 보장을 위해 로컬 브리지(assetmind_local)를 병행 연결한다.
+#     minio-init은 assetmind_internal 단독으로 유지하며 127.0.0.1 바인딩으로 외부 인바운드를 차단한다.
+
+services:
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: "${MINIO_ROOT_USER:-${AWS_ACCESS_KEY_ID}}"
+      MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD:-${AWS_SECRET_ACCESS_KEY}}"
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - ../../data/local/minio:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+    networks:
+      - assetmind_internal
+      - assetmind_local
+
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      ENDPOINT_URL: "http://minio:9000"
+      MINIO_ROOT_USER: "${MINIO_ROOT_USER:-${AWS_ACCESS_KEY_ID}}"
+      MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD:-${AWS_SECRET_ACCESS_KEY}}"
+      BUCKET_NAMES: "data-pipeline-dev-bronze data-pipeline-dev-silver data-pipeline-dev-gold"
+    volumes:
+      - ../scripts/init_minio.sh:/init_minio.sh:ro
+    entrypoint: ["/bin/sh", "/init_minio.sh"]
+    restart: "no"
+    networks:
+      - assetmind_internal
+
+networks:
+  assetmind_internal:
+    internal: true
+  assetmind_local: {}

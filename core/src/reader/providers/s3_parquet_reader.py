@@ -2,7 +2,7 @@
 
 import datetime
 import io
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import Any, ClassVar
@@ -13,6 +13,7 @@ import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 from botocore.exceptions import ClientError
 
+from src.common.dates import normalize_boundary_timestamp, normalize_trade_date_series
 from src.common.s3 import (
     IOPolicyProtocol,
     S3CredentialsProtocol,
@@ -82,23 +83,27 @@ class S3ParquetStreamingReader(AbstractS3Reader):
         end_date: datetime.date,
         *,
         date_col: str = "trade_date",
+        filenames: Sequence[str] | None = None,
     ) -> pd.DataFrame:
-        """지정된 날짜 구간의 월별 data.parquet만 직접 판독해 조건 필터링된 DataFrame을 반환한다.
+        """지정된 날짜 구간의 월별 Parquet 파일만 직접 판독해 조건 필터링된 DataFrame을 반환한다.
 
         Args:
-            source_path (str): 월별 파티션 상위 S3 프리픽스(예: ``silver/market_ohlcv/market=asia``).
+            source_path (str): 월별 파티션 상위 S3 프리픽스(예: ``silver/domain=market``).
             start_date (datetime.date): 조회 시작일(포함).
             end_date (datetime.date): 조회 종료일(포함).
             date_col (str, optional): 날짜 필터 기준 컬럼명. 기본값 ``"trade_date"``.
+            filenames (Sequence[str] | None, optional): 월별 파티션 내 판독할 Parquet 파일명 목록.
+                ``None``이면 기본 단일 파일(``data.parquet``)을 판독한다.
 
         Returns:
             pd.DataFrame: ``[start_date, end_date]`` 구간의 결합 DataFrame(부재 시 빈 DataFrame).
 
         Raises:
-            ReaderInitializationError: ``source_path``가 비어 있거나 ``start_date > end_date``인 경우.
+            ReaderInitializationError: ``source_path``가 비어 있거나 ``start_date > end_date``이거나
+                ``filenames``가 유효하지 않은 경우.
             DataReadStreamError: S3 I/O 또는 Parquet 역직렬화 실패 시.
         """
-        # 1. 경로·날짜 구간 엄격 타입 검증(None/NaT/int 오입력 차단) 및 Boto3 클라이언트 확보
+        # 1. 경로·날짜 구간·파일명 엄격 검증(None/NaT/int/경로 탐색·중복 차단) 및 Boto3 클라이언트 확보
         self._validate_source(source_path)
         start_ts = _normalize_boundary_timestamp(
             start_date, field_name="start_date", provider_name=self.provider_name
@@ -111,13 +116,19 @@ class S3ParquetStreamingReader(AbstractS3Reader):
                 message=f"[{self.provider_name}] 조회 시작일({start_date})이 종료일({end_date})보다 늦습니다.",
                 provider_name=self.provider_name,
             )
+        target_filenames = _normalize_parquet_filenames(
+            filenames,
+            allowed_suffixes=self.ALLOWED_SUFFIXES,
+            provider_name=self.provider_name,
+        )
         client = self._ensure_client()
         clean_prefix = normalize_s3_prefix(source_path)
 
-        # 2. [start_date, end_date]에 걸치는 월별 키만 산출해 단일/병렬 Arrow Table 판독
+        # 2. [start_date, end_date]에 걸치는 (year, month) × filename 키만 산출해 단일/병렬 Arrow Table 판독
         month_keys = [
-            f"{clean_prefix}/year={year:04d}/month={month:02d}/{MONTHLY_PARQUET_FILENAME}"
+            f"{clean_prefix}/year={year:04d}/month={month:02d}/{filename}"
             for year, month in _iter_year_months(start_ts.date(), end_ts.date())
+            for filename in target_filenames
         ]
         try:
             tables = _fetch_monthly_tables(
@@ -140,8 +151,8 @@ class S3ParquetStreamingReader(AbstractS3Reader):
                     message=f"[{self.provider_name}] 날짜 필터 기준 컬럼('{date_col}')이 Parquet 데이터에 존재하지 않습니다.",
                     source_path=source_path,
                 )
-            parsed_dates = pd.to_datetime(df[date_col], errors="coerce")
-            corrupt_mask = df[date_col].notna() & parsed_dates.isna()
+            normalized_dates = normalize_trade_date_series(df[date_col])
+            corrupt_mask = df[date_col].notna() & normalized_dates.isna()
             if corrupt_mask.any():
                 raise DataReadStreamError(
                     message=(
@@ -150,9 +161,6 @@ class S3ParquetStreamingReader(AbstractS3Reader):
                     ),
                     source_path=source_path,
                 )
-            if getattr(parsed_dates.dt, "tz", None) is not None:
-                parsed_dates = parsed_dates.dt.tz_localize(None)
-            normalized_dates = parsed_dates.dt.normalize()
             mask = normalized_dates.notna() & (normalized_dates >= start_ts) & (normalized_dates <= end_ts)
             df = df.loc[mask].copy()
             df[date_col] = normalized_dates.loc[mask]
@@ -250,17 +258,75 @@ def _normalize_boundary_timestamp(
     field_name: str,
     provider_name: str,
 ) -> pd.Timestamp:
-    """날짜·일시 경계값의 타입·NaT 여부를 엄격 검증하고 tz-naive 자정 기준 pd.Timestamp로 정규화한다."""
-    # 1. datetime.date/pd.Timestamp 외 입력(None, int, bool, str 등) 및 NaT 즉시 차단
-    if not isinstance(boundary, (datetime.date, pd.Timestamp)) or pd.isna(boundary):
+    """날짜·일시 경계값의 타입·NaT 여부를 엄격 검증하고 KST 기준 tz-naive 자정 pd.Timestamp로 정규화한다."""
+    # 1. 공용 경계 정규화기 위임 후 타입·NaT 오류를 ReaderInitializationError로 변환
+    try:
+        return normalize_boundary_timestamp(boundary, field_name=field_name)
+    except ValueError as exc:
         raise ReaderInitializationError(
             message=f"[{provider_name}] {field_name}는 유효한 datetime.date/datetime 객체여야 합니다: {boundary!r}",
             provider_name=provider_name,
+            original_exception=exc,
+        ) from exc
+
+
+def _normalize_parquet_filenames(
+    filenames: Sequence[str] | None,
+    *,
+    allowed_suffixes: tuple[str, ...],
+    provider_name: str,
+) -> tuple[str, ...]:
+    """월별 범위 판독 대상 Parquet 파일명 목록을 검증·정규화해 불변 튜플로 반환한다."""
+    # 1. 미지정(None) 시 하위 호환 기본 단일 파일명 튜플 반환
+    if filenames is None:
+        return (MONTHLY_PARQUET_FILENAME,)
+
+    # 2. 단일 문자열·바이트 오입력 및 빈 시퀀스 차단
+    if isinstance(filenames, (str, bytes, bytearray)) or not isinstance(filenames, Sequence):
+        raise ReaderInitializationError(
+            message=f"[{provider_name}] filenames는 파일명 문자열 시퀀스여야 합니다: {filenames!r}",
+            provider_name=provider_name,
         )
-    ts = pd.Timestamp(boundary)
-    if ts.tzinfo is not None:
-        ts = ts.tz_localize(None)
-    return ts.normalize()
+    if not filenames:
+        raise ReaderInitializationError(
+            message=f"[{provider_name}] filenames는 최소 1개 이상의 파일명이 필요합니다.",
+            provider_name=provider_name,
+        )
+
+    # 3. 개별 파일명의 공백·경로 구분자·허용 확장자·중복 검증 후 순서 유지 튜플 생성
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw_name in filenames:
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            raise ReaderInitializationError(
+                message=f"[{provider_name}] filenames 원소는 비어 있지 않은 문자열이어야 합니다: {raw_name!r}",
+                provider_name=provider_name,
+            )
+        cleaned = raw_name.strip()
+        if "/" in cleaned or "\\" in cleaned or ".." in cleaned or "\x00" in cleaned:
+            raise ReaderInitializationError(
+                message=(
+                    f"[{provider_name}] filenames 원소에 경로 구분자 또는 탐색 문자를 포함할 수 없습니다: "
+                    f"{raw_name!r}"
+                ),
+                provider_name=provider_name,
+            )
+        if allowed_suffixes and (not cleaned.endswith(allowed_suffixes) or cleaned in allowed_suffixes):
+            raise ReaderInitializationError(
+                message=(
+                    f"[{provider_name}] filenames 원소는 허용 확장자({allowed_suffixes})를 가진 "
+                    f"유효한 파일명이어야 합니다: {raw_name!r}"
+                ),
+                provider_name=provider_name,
+            )
+        if cleaned in seen:
+            raise ReaderInitializationError(
+                message=f"[{provider_name}] filenames에 중복된 파일명이 존재합니다: {cleaned!r}",
+                provider_name=provider_name,
+            )
+        seen.add(cleaned)
+        normalized.append(cleaned)
+    return tuple(normalized)
 
 
 def _iter_year_months(

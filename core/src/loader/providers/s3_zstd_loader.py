@@ -175,6 +175,14 @@ class S3ZstdLoader(AbstractLoader):
         if clean_job_id is not None and "/" in clean_job_id:
             invalid_fields.append("meta.job_id")
 
+        raw_schedule_group = dto.meta.get("schedule_group")
+        if raw_schedule_group is not None and (
+            not isinstance(raw_schedule_group, str)
+            or not (clean_group := raw_schedule_group.strip())
+            or any(tok in clean_group for tok in ("/", "\\", "..", "\x00"))
+        ):
+            invalid_fields.append("meta.schedule_group")
+
         if invalid_fields:
             raise LoaderValidationError(
                 message=f"검증 실패: S3 파티셔닝에 필요한 유효한 문자열 메타 키가 누락되었거나 오염되었습니다: {invalid_fields}",
@@ -244,7 +252,15 @@ class S3ZstdLoader(AbstractLoader):
                 dto_name=dto_name,
             ) from exc
         is_jsonl = bool(dto.meta.get("bundle_format") == "jsonl" or "source" in self._partition_cols)
-        file_stem = source_id if is_jsonl else entity_id
+        clean_schedule_group = _extract_non_empty_meta_str(dto.meta, "schedule_group")
+        if is_jsonl:
+            file_stem = (
+                f"{source_id}_{clean_schedule_group.lower()}"
+                if clean_schedule_group is not None
+                else source_id
+            )
+        else:
+            file_stem = entity_id
         extension = "jsonl.zst" if is_jsonl else "json.zst"
         return f"{hive_prefix}{file_stem}_{file_date}.{extension}"
 

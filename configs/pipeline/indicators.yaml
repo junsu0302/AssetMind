@@ -1,0 +1,191 @@
+# ==============================================================================
+# 타겟 독립적 도메인 파생 지표 정의 (Gold Cross-Domain Derived Indicators)
+#
+# 스키마: src/config/schemas/pipeline/indicators.py (DomainIndicatorConfig)
+# 설계 원칙:
+#   - 특정 예측 호라이즌(예: 20일)이나 타겟 라벨에 종속되지 않는 단일 시점(Point-in-Time)
+#     다중 시계열 금융 도메인 보편 사실(장단기 금리차, 신용 스프레드, 한-미 금리차)만 선언함.
+#   - 모든 선언 지표는 Gold Feature Store의 cross_domain 파생 피처로 통합 산출·적재됨.
+# ==============================================================================
+
+pipeline:
+  indicators:
+    # --------------------------------------------------------------------------
+    # 미국 국채 수익률 곡선 장단기 금리차 (Term Spread)
+    # --------------------------------------------------------------------------
+    us_yield_spread_10y_2y:
+      description: "미국 국채 장단기 금리차 (10년물 - 2년물)"
+      category: "yield_spread"
+      operation: "spread"
+      left_job: "fred_us_treasury_10y_daily"
+      left_col: "value"
+      right_job: "fred_us_treasury_2y_daily"
+      right_col: "value"
+
+    us_yield_spread_30y_10y:
+      description: "미국 국채 초장기 금리차 (30년물 - 10년물)"
+      category: "yield_spread"
+      operation: "spread"
+      left_job: "fred_us_treasury_30y_daily"
+      left_col: "value"
+      right_job: "fred_us_treasury_10y_daily"
+      right_col: "value"
+
+    # --------------------------------------------------------------------------
+    # 한국 국고채 장단기 금리차 및 회사채 신용 스프레드
+    # --------------------------------------------------------------------------
+    kr_yield_spread_10y_3y:
+      description: "한국 국고채 장단기 금리차 (10년물 - 3년물)"
+      category: "yield_spread"
+      operation: "spread"
+      left_job: "ecos_ktb_10y_daily"
+      left_col: "value"
+      right_job: "ecos_ktb_3y_daily"
+      right_col: "value"
+
+    kr_credit_spread_bbb_aa:
+      description: "한국 회사채 3년물 등급 간 신용 스프레드 (BBB- - AA-)"
+      category: "credit_spread"
+      operation: "spread"
+      left_job: "ecos_cb_3y_bbb_minus_daily"
+      left_col: "value"
+      right_job: "ecos_cb_3y_aa_minus_daily"
+      right_col: "value"
+
+    kr_credit_spread_aa_ktb3y:
+      description: "한국 우량 회사채 신용 스프레드 (회사채 3년 AA- - 국고채 3년)"
+      category: "credit_spread"
+      operation: "spread"
+      left_job: "ecos_cb_3y_aa_minus_daily"
+      left_col: "value"
+      right_job: "ecos_ktb_3y_daily"
+      right_col: "value"
+
+    # --------------------------------------------------------------------------
+    # 한-미 교차 시장 금리 스프레드
+    # --------------------------------------------------------------------------
+    kr_us_10y_spread:
+      description: "한-미 국채 10년물 금리차 (한국 국고채 10년 - 미국 국채 10년)"
+      category: "cross_rate_spread"
+      operation: "spread"
+      left_job: "ecos_ktb_10y_daily"
+      left_col: "value"
+      right_job: "fred_us_treasury_10y_daily"
+      right_col: "value"
+
+    kr_us_2y_spread:
+      description: "한-미 국채 2년물 금리차 (한국 국고채 2년 - 미국 국채 2년)"
+      category: "cross_rate_spread"
+      operation: "spread"
+      left_job: "ecos_ktb_2y_daily"
+      left_col: "value"
+      right_job: "fred_us_treasury_2y_daily"
+      right_col: "value"
+
+    kr_us_base_rate_spread:
+      description: "한-미 기준금리차 (한국은행 기준금리 - 미국 실효 연방기금금리)"
+      category: "cross_rate_spread"
+      operation: "spread"
+      left_job: "ecos_bok_base_rate_daily"
+      left_col: "value"
+      right_job: "fred_us_base_rate_daily"
+      right_col: "value"
+
+    # --------------------------------------------------------------------------
+    # 추가 단기 신용·장단기 금리차 및 무역수지 스프레드
+    # --------------------------------------------------------------------------
+    kr_cp_cd_spread:
+      description: "한국 단기 신용 스프레드 (CP 91일 - CD 91일)"
+      category: "credit_spread"
+      operation: "spread"
+      left_job: "ecos_cp_91d_daily"
+      left_col: "value"
+      right_job: "ecos_cd_91d_daily"
+      right_col: "value"
+
+    us_yield_spread_10y_3m:
+      description: "미국 국채 장단기 금리차 (10년물 - 3개월물)"
+      category: "yield_spread"
+      operation: "spread"
+      left_job: "fred_us_treasury_10y_daily"
+      left_col: "value"
+      right_job: "fred_us_treasury_3m_daily"
+      right_col: "value"
+
+    kr_trade_balance_monthly:
+      description: "한국 월간 무역수지 (수출총액 - 수입총액, 통관기준 천불)"
+      category: "trade_balance"
+      operation: "spread"
+      left_job: "ecos_kr_export_total_monthly"
+      left_col: "value"
+      right_job: "ecos_kr_import_total_monthly"
+      right_col: "value"
+
+    # --------------------------------------------------------------------------
+    # 교차 자산 상대 비율 (ratio_minus_one)
+    # --------------------------------------------------------------------------
+    copper_gold_ratio:
+      description: "구리/금 상대 비율 (CPER / GLD - 1)"
+      category: "cross_asset_ratio"
+      operation: "ratio_minus_one"
+      left_job: "kis_etf_copper_cper_daily"
+      left_col: "close"
+      right_job: "kis_etf_gold_gld_daily"
+      right_col: "close"
+
+    ewy_kospi_ratio:
+      description: "USD 기준 EWY / KRW 기준 KOSPI - 1, 환율 미조정 상대 비율"
+      category: "cross_asset_ratio"
+      operation: "ratio_minus_one"
+      left_job: "kis_etf_msci_korea_ewy_daily"
+      left_col: "close"
+      right_job: "kis_kospi_daily"
+      right_col: "close"
+
+    us_growth_defensive_xlk_xlu_ratio:
+      description: "미국 성장주/방어주 상대 비율 (XLK / XLU - 1)"
+      category: "cross_asset_ratio"
+      operation: "ratio_minus_one"
+      left_job: "kis_etf_us_technology_xlk_daily"
+      left_col: "close"
+      right_job: "kis_etf_us_utilities_xlu_daily"
+      right_col: "close"
+
+    us_credit_risk_hyg_tlt_ratio:
+      description: "미국 크레딧 리스크 선호 비율 (HYG / TLT - 1)"
+      category: "cross_asset_ratio"
+      operation: "ratio_minus_one"
+      left_job: "kis_etf_us_high_yield_hyg_daily"
+      left_col: "close"
+      right_job: "kis_etf_us_treasury_20y_tlt_daily"
+      right_col: "close"
+
+    # --------------------------------------------------------------------------
+    # 유동성 및 실물 경기 사이클 비율 (ratio_minus_one)
+    # --------------------------------------------------------------------------
+    us_m1_m2_ratio:
+      description: "미국 협의/광의 통화량 비율 (M1 / M2 - 1)"
+      category: "liquidity_ratio"
+      operation: "ratio_minus_one"
+      left_job: "fred_us_m1_money_supply_monthly"
+      left_col: "value"
+      right_job: "fred_us_m2_money_supply_monthly"
+      right_col: "value"
+
+    kr_m1_m2_ratio:
+      description: "한국 협의/광의 통화량 비율 (M1 평잔 SA / M2 평잔 SA - 1)"
+      category: "liquidity_ratio"
+      operation: "ratio_minus_one"
+      left_job: "ecos_kr_m1_avg_sa_monthly"
+      left_col: "value"
+      right_job: "ecos_kr_m2_avg_sa_monthly"
+      right_col: "value"
+
+    kr_mfg_shipment_inventory_ratio:
+      description: "한국 광공업 출하/재고 비율 (출하지수 SA / 재고지수 SA - 1)"
+      category: "macro_cycle_ratio"
+      operation: "ratio_minus_one"
+      left_job: "ecos_kr_mining_mfg_shipment_sa_monthly"
+      left_col: "value"
+      right_job: "ecos_kr_mining_mfg_inventory_sa_monthly"
+      right_col: "value"

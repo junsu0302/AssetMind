@@ -34,14 +34,16 @@ class KISTransformer(SchemaTransformer):
         has_remaining: bool,
     ) -> pd.DataFrame:
         """단일 KIS 중첩 컬럼(dict 또는 list[dict])을 전개해 원본 DataFrame에 가로 병합한다."""
-        # 1. 단일 패스로 문자열 복원·후속 타겟 존재 시에만 빈 리스트/결측 셀 플레이스홀더 치환
+        # 1. 단일 패스로 문자열 복원·최종 타겟 빈 dict 플레이스홀더 제거·후속 타겟용 플레이스홀더 보정
         work = df.copy()
         normalized_vals: list[Any] = []
         has_list = False
         for raw_val in work[target]:
             parsed = self._parse_nested_value(raw_val)
             if isinstance(parsed, list):
-                if len(parsed) == 0 and has_remaining:
+                if not has_remaining:
+                    parsed = [el for el in parsed if not (isinstance(el, dict) and not el)]
+                elif len(parsed) == 0:
                     parsed = [{}]
                 has_list = True
             elif has_remaining and (

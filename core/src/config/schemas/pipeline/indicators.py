@@ -9,7 +9,6 @@ from src.config.schemas.base import BaseConfig
 # ==============================================================================
 # Constants & Configuration
 # ==============================================================================
-IndicatorScope = Literal["asia", "global", "crypto", "cross"]  # 도메인 지표 산출 계층·시장 범위
 IndicatorOperation = Literal["spread", "ratio_minus_one", "intraday_range"]  # 지원 단일 시점 연산 유형
 
 
@@ -17,12 +16,11 @@ IndicatorOperation = Literal["spread", "ratio_minus_one", "intraday_range"]  # �
 # Public API Classes
 # ==============================================================================
 class DomainIndicatorConfig(BaseConfig):
-    """단일 시점(Point-in-Time) 타겟 독립적 도메인 파생 지표 정의 스키마.
+    """Gold Feature Store(cross_domain)용 타겟 독립적 도메인 파생 지표 정의 스키마.
 
     Attributes:
         description (str): 도메인 지표 설명.
-        scope (IndicatorScope): 산출 범위 ("asia"/"global"/"crypto"는 Silver, "cross"는 Gold).
-        category (str): 지표 분류 태그 (예: "yield_spread", "credit_spread", "basis", "range").
+        category (str): 지표 분류 태그 (예: "yield_spread", "credit_spread", "cross_rate_spread").
         operation (IndicatorOperation): 단일 시점 연산 유형 ("spread", "ratio_minus_one", "intraday_range").
         left_job (str): 좌항(또는 기준 자산) job_id.
         left_col (str): 좌항 컬럼명 (예: "value", "high", "futures_prev_open").
@@ -32,7 +30,6 @@ class DomainIndicatorConfig(BaseConfig):
     """
 
     description: str = Field(min_length=1)
-    scope: IndicatorScope
     category: str = Field(min_length=1)
     operation: IndicatorOperation
     left_job: str = Field(min_length=1)

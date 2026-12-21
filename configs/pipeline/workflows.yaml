@@ -1,0 +1,93 @@
+# ==============================================================================
+# 메달리온 파이프라인 워크플로우 조립 정책 (Pipeline Workflows)
+#
+# 스키마: src/config/schemas/pipeline/workflows.py (WorkflowConfig)
+# 설계 원칙:
+#   - 전체 job_id를 bronze/silver에 중복 나열하지 않고, 메타데이터 카탈로그의
+#     schedule_group(asia/global) selector 및 upstream 상속으로 드리프트를 원천 차단함.
+#   - source_dataset / target_dataset은 configs/global.yaml의 global.storage.datasets를 참조함.
+#   - 파이썬 코드에 하드코딩되어 있던 운영 임계치(concurrency, min_success_rate,
+#     lookback_trading_days, max_search_days)를 선언적 설정으로 승격함.
+# ==============================================================================
+
+pipeline:
+  workflows:
+    # --------------------------------------------------------------------------
+    # [Bronze] 외부 API 원천 데이터 수집 → S3 소스 단위 묶음 JSONL+Zstd 적재 + Manifest
+    # --------------------------------------------------------------------------
+    bronze_daily_asia:
+      description: "아시아 거시경제·주가지수·환율 일일 수집 배치"
+      layer: "bronze"
+      target_dataset: "bronze"
+      selector:
+        schedule_group: "asia"
+        enabled_only: true
+      concurrency: 10
+      min_success_rate: 1.0
+
+    bronze_daily_global:
+      description: "글로벌 주요 지수·원자재·미국 국채 금리 일일 수집 배치"
+      layer: "bronze"
+      target_dataset: "bronze"
+      selector:
+        schedule_group: "global"
+        enabled_only: true
+      concurrency: 10
+      min_success_rate: 1.0
+
+    bronze_daily_crypto:
+      description: "가상자산(UPBIT) UTC 마감 기준 일봉 일일 수집 배치"
+      layer: "bronze"
+      target_dataset: "bronze"
+      selector:
+        schedule_group: "crypto"
+        enabled_only: true
+      concurrency: 5
+      min_success_rate: 1.0
+
+    # --------------------------------------------------------------------------
+    # [Silver] Bronze Manifest 검증·정형화·Long Format 정규화·도메인 지표 → 월별 Upsert
+    # --------------------------------------------------------------------------
+    silver_daily_asia:
+      description: "아시아 지수·환율·금리 Long 정규화, 구조 정제 및 도메인 지표 적재"
+      layer: "silver"
+      upstream: "bronze_daily_asia"
+      source_dataset: "bronze"
+      target_dataset: "silver"
+
+    silver_daily_global:
+      description: "미국·유럽 지수·원자재·미국채 Long 정규화, 구조 정제 및 도메인 지표 적재"
+      layer: "silver"
+      upstream: "bronze_daily_global"
+      source_dataset: "bronze"
+      target_dataset: "silver"
+
+    silver_daily_crypto:
+      description: "가상자산 일봉 Long 정규화 및 구조 정제 적재"
+      layer: "silver"
+      upstream: "bronze_daily_crypto"
+      source_dataset: "bronze"
+      target_dataset: "silver"
+
+    # --------------------------------------------------------------------------
+    # [Gold] 5대 도메인 Silver 통합 판독·보편 파생 피처 산출 → Feature Store 월별 Upsert
+    # --------------------------------------------------------------------------
+    gold_daily_feature_store:
+      description: "5대 도메인 Silver 통합 및 Gold Feature Store 보편 파생 피처 적재 배치"
+      layer: "gold"
+      upstream:
+        - "silver_daily_asia"
+        - "silver_daily_global"
+        - "silver_daily_crypto"
+      source_dataset: "silver"
+      target_dataset: "gold"
+      target_subpath: "feature_store"
+      lookback_trading_days: 70
+      max_search_days: 150
+      domain_search_days:
+        macro: 540
+      domains:
+        - "macro"
+        - "market"
+        - "commodity"
+        - "crypto"

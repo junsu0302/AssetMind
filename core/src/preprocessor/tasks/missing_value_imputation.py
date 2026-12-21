@@ -16,8 +16,41 @@ from src.preprocessor.tasks.missing_value.abstract_imputer import AbstractImpute
 
 
 # ==============================================================================
-# Public API Classes
+# Public API Classes & Functions
 # ==============================================================================
+def build_holiday_row_mask(
+    index: pd.Index,
+    holiday_timestamps: Sequence[Any],
+) -> np.ndarray:
+    """시계열 인덱스에서 시장 공통 휴장일 타임스탬프와 일치하는 행의 불리언 마스크를 생성한다.
+
+    pandas ``DatetimeIndex.astype(str)``(``YYYY-MM-DD``)와 원소별 ``str(idx)``
+    (``YYYY-MM-DD 00:00:00``)를 모두 매칭해 날짜·타임스탬프·정수·중복 인덱스 전반의
+    포맷 불일치를 방지한다.
+
+    Args:
+        index (pd.Index): 휴장일 행을 판별할 시계열 인덱스.
+        holiday_timestamps (Sequence[Any]): 시장 공통 휴장일로 진단된 타임스탬프 목록.
+
+    Returns:
+        np.ndarray: ``index``와 동일한 길이를 갖는 1차원 ``bool`` 불리언 배열.
+    """
+    # 1. 빈 인덱스 또는 빈 휴장일 목록이면 전 행 False 마스크 즉시 반환
+    row_count = len(index)
+    if row_count == 0 or len(holiday_timestamps) == 0:
+        return np.zeros(row_count, dtype=bool)
+
+    # 2. 인덱스 문자열 표현과 원소별 str() 표현을 논리합 결합해 휴장일 행 마스크 생성
+    holiday_set = {str(timestamp) for timestamp in holiday_timestamps}
+    str_index_mask = np.asarray(index.astype(str).isin(holiday_set), dtype=bool)
+    element_str_mask = np.fromiter(
+        (str(idx) in holiday_set for idx in index),
+        dtype=bool,
+        count=row_count,
+    )
+    return str_index_mask | element_str_mask
+
+
 class MissingValueImputation:
     """주입된 보간 전략 맵을 기반으로 단기 실험 버킷과 중·장기 결측 보간 아티팩트를 생성하는 태스크."""
 
@@ -90,15 +123,20 @@ class MissingValueImputation:
             )
 
         try:
-            # 2. 양수 필수 가격 컬럼 숨은 0 정규화 및 Cold Start 조기 폴백 처리
+            # 2. 양수 필수 가격 컬럼 숨은 0 정규화 및 유효 윈도우 검증·Cold Start 조기 폴백 처리
             working_df = _normalize_hidden_zeros(df, self._positive_price_suffixes)
-            if diagnosis_report.get("is_cold_start", False):
+            effective_window_size = _resolve_effective_window_size(
+                diagnosis_report,
+                default_window_size=len(working_df),
+                imputer_type=self.__class__.__name__,
+            )
+            if diagnosis_report.get("is_cold_start", False) or effective_window_size == 0:
                 return _build_cold_start_artifacts(working_df, self._short_term_imputers.keys())
 
-            # 3. 유효 윈도우 길이 기준 단기·중기·장기 결측 자산군 라우팅 분류
+            # 3. 비휴장 유효 윈도우 길이 기준 단기·중기·장기 결측 자산군 라우팅 분류
             short_term_assets, medium_term_assets, long_term_assets = _classify_assets_by_gap(
                 diagnosis_report["asset_max_run_length"],
-                window_length=len(working_df),
+                window_length=effective_window_size,
                 short_term_threshold=self._short_term_threshold,
                 medium_term_threshold=self._medium_term_threshold,
             )
@@ -156,6 +194,30 @@ class MissingValueImputation:
 # ==============================================================================
 # Internal Helper Functions
 # ==============================================================================
+def _resolve_effective_window_size(
+    diagnosis_report: Mapping[str, Any],
+    *,
+    default_window_size: int,
+    imputer_type: str,
+) -> int:
+    """진단 리포트의 비휴장 유효 윈도우 길이를 검증해 반환하고 부재 시 기본 길이를 사용한다."""
+    # 1. 유효 윈도우 길이 미기재 시 폴백 반환, 기재 시 0 이상 정수 계약 검증
+    raw_window_size = diagnosis_report.get("effective_window_size")
+    if raw_window_size is None:
+        return default_window_size
+    if (
+        isinstance(raw_window_size, bool)
+        or not isinstance(raw_window_size, (int, np.integer))
+        or int(raw_window_size) < 0
+    ):
+        raise ImputationExecutionError(
+            message=f"진단 리포트의 effective_window_size는 0 이상의 정수여야 합니다: {raw_window_size!r}",
+            imputer_type=imputer_type,
+            target_assets=[],
+        )
+    return int(raw_window_size)
+
+
 def _build_cold_start_artifacts(
     working_df: pd.DataFrame,
     imputer_names: Iterable[str],
@@ -259,16 +321,13 @@ def _normalize_hidden_zeros(
 
 def _ffill_market_holidays(
     working_df: pd.DataFrame,
-    holiday_timestamps: list[Any],
+    holiday_timestamps: Sequence[Any],
     *,
     isolated_assets: Sequence[str] = (),
 ) -> pd.DataFrame:
     """전사적 시장 휴장일 행의 결측치를 장기 격리 자산을 제외하고 직전 유효 영업일 값으로 전방 대치한다."""
-    # 1. 휴장일 불리언 마스크와 ffill 허용 컬럼(장기 격리 자산 제외) 선별
-    if not holiday_timestamps or working_df.empty:
-        return working_df
-
-    holiday_mask = working_df.index.astype(str).isin({str(t) for t in holiday_timestamps})
+    # 1. 공용 휴장일 행 마스크와 ffill 허용 컬럼(장기 격리 자산 제외) 선별
+    holiday_mask = build_holiday_row_mask(working_df.index, holiday_timestamps)
     if not holiday_mask.any():
         return working_df
 

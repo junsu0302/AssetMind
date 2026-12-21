@@ -82,30 +82,6 @@ class S3TuningConfig(BaseConfig):
     max_concurrency: int = Field(default=10, ge=1)
 
 
-class PostgresPoolConfig(BaseConfig):
-    """PostgreSQL 커넥션 풀 정책 스키마.
-
-    Attributes:
-        min_size (int): 최소 유휴 커넥션 수.
-        max_size (int): 최대 허용 커넥션 수.
-        timeout_sec (int): 커넥션 획득 대기 타임아웃(초).
-    """
-
-    min_size: int = Field(default=1, ge=1)
-    max_size: int = Field(default=5, ge=1)
-    timeout_sec: int = Field(default=30, ge=1)
-
-    @model_validator(mode="after")
-    def _validate_pool_bounds(self) -> Self:
-        """커넥션 풀 최소 크기가 최대 크기를 초과하지 않도록 검증한다."""
-        # 1. min_size <= max_size 불변식 확인
-        if self.min_size > self.max_size:
-            raise ValueError(
-                f"PostgreSQL 풀 min_size({self.min_size})는 max_size({self.max_size})보다 클 수 없습니다."
-            )
-        return self
-
-
 class S3BackendConfig(BaseConfig):
     """AWS S3 / MinIO 물리 스토리지 백엔드 정책 스키마.
 
@@ -122,24 +98,8 @@ class S3BackendConfig(BaseConfig):
     tuning: S3TuningConfig = Field(default_factory=S3TuningConfig)
 
 
-class PostgresBackendConfig(BaseConfig):
-    """PostgreSQL 물리 스토리지 백엔드 정책 스키마(접속 민감정보 제외).
-
-    host, port, database, user, password는 src.config.secrets.PostgresSettings로 분리 관리한다.
-
-    Attributes:
-        type (Literal["postgres"]): Discriminated Union 판별자.
-        default_schema (str): 기본 대상 DB 스키마명.
-        pool (PostgresPoolConfig): 커넥션 풀 정책.
-    """
-
-    type: Literal["postgres"] = "postgres"
-    default_schema: str = Field(min_length=1)
-    pool: PostgresPoolConfig = Field(default_factory=PostgresPoolConfig)
-
-
 StorageBackendConfig = Annotated[
-    S3BackendConfig | PostgresBackendConfig,
+    S3BackendConfig,
     Field(discriminator="type"),
 ]
 
@@ -189,7 +149,7 @@ class StorageConfig(BaseConfig):
         validate_non_empty_mapping_keys(self.backends, "storage.backends")
         validate_non_empty_mapping_keys(self.datasets, "storage.datasets")
 
-        # 2. 미등록 백엔드 및 비-S3 백엔드(postgres 등) 오참조 전수 검사
+        # 2. 미등록 백엔드 및 비-S3 백엔드 오참조 전수 검사
         missing_refs: list[str] = []
         invalid_backend_types: list[str] = []
         for dataset_name, dataset in self.datasets.items():

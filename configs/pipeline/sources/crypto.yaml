@@ -1,0 +1,37 @@
+# ==============================================================================
+# 가상자산(Crypto) 수집 엔드포인트 규격 (UPBIT 원화 마켓 일봉)
+#
+# 설계 원칙:
+#   - 순수 가상자산 마스터(data/metadata/crypto.csv: BTC-KRW, ETH-KRW 등)와
+#     벤더 심볼로지(data/metadata/vendor_symbols.csv: KRW-BTC 등)를 분리 관리함.
+#   - master_file / canonical_key_column을 명시하여 마스터 PK 참조 무결성을 보장함.
+# ==============================================================================
+
+pipeline:
+  sources:
+    upbit_daily:
+      enabled: true
+      asset_class: "crypto"
+      provider: "UPBIT"
+      schema_id: "upbit_candle"
+      description: "UPBIT 가상자산 일봉 (원화 6종 + USDT-BTC 1종, 총 7개)"
+      path: "/v1/candles/days"
+      chunk_size: 200
+      base_date: "20170901"
+      lookback_fetch_days: 1
+      catalog:
+        file: "data/metadata/vendor_symbols.csv"
+        filter:
+          source_id: "upbit_daily"
+        master_file: "data/metadata/crypto.csv"
+        master_key_column: "symbol"
+        canonical_key_column: "canonical_key"
+        job_id_column: "job_id"
+        schedule_group_column: "schedule_group"
+        enabled_column: "is_active"
+        release_lag_days_column: "release_lag_days"
+        param_columns:
+          market: "vendor_symbol"
+      params:
+        to: "$END_DATE_UPBIT"
+        count: "$CHUNK_COUNT"

@@ -10,6 +10,7 @@ from src.config.schemas.base import BaseConfig
 from src.config.schemas.pipeline.types import (
     AssetClass,
     Frequency,
+    InstrumentType,
     Provider,
     ScheduleGroup,
 )
@@ -48,6 +49,8 @@ class SourceCatalogConfig(BaseConfig):
         job_id_column (str | None): 수집 작업 ID 컬럼명(미지정 시 엔드포인트·티커 기반 생성).
         schedule_group_column (str | None): 행별 스케줄 그룹(asia/global/crypto) 컬럼명.
         enabled_column (str | None): 행별 활성화 여부(true/false) 컬럼명.
+        release_lag_days_column (str | None): 행별 공식 발표 지연 일수(0 이상 정수) 오버라이드 컬럼명.
+        master_frequency_column (str | None): 마스터 CSV에서 소스의 frequency와 대조할 주기 컬럼명.
         param_columns (dict[str, str]): API 파라미터명 → CSV(또는 조인된 exchanges.csv) 컬럼명 매핑.
         exchanges_file (str | None): 거래소 참조 마스터 CSV 경로.
         exchange_column (str | None): 거래소 조인 키 컬럼명.
@@ -61,6 +64,8 @@ class SourceCatalogConfig(BaseConfig):
     job_id_column: str | None = Field(default=None, min_length=1)
     schedule_group_column: str | None = Field(default=None, min_length=1)
     enabled_column: str | None = Field(default=None, min_length=1)
+    release_lag_days_column: str | None = Field(default=None, min_length=1)
+    master_frequency_column: str | None = Field(default=None, min_length=1)
     param_columns: dict[str, str] = Field(min_length=1)
     exchanges_file: str | None = Field(default=None, min_length=1)
     exchange_column: str | None = Field(default=None, min_length=1)
@@ -87,11 +92,15 @@ class SourceCatalogConfig(BaseConfig):
                     f"catalog.filter['{col_name}'] 목록은 비어 있지 않은 문자열 원소를 포함해야 합니다."
                 )
 
-        # 3. 순수 마스터 FK 바인딩 3종(master_file, master_key_column, canonical_key_column) 일괄 지정 확인
+        # 3. 순수 마스터 FK 바인딩 3종(master_file, master_key_column, canonical_key_column) 및 주기 컬럼 의존성 확인
         master_fields = (self.master_file, self.master_key_column, self.canonical_key_column)
         if any(master_fields) and not all(master_fields):
             raise ValueError(
                 "catalog.master_file, master_key_column, canonical_key_column은 함께 지정되어야 합니다."
+            )
+        if self.master_frequency_column is not None and self.master_file is None:
+            raise ValueError(
+                "catalog.master_frequency_column은 catalog.master_file과 함께 지정되어야 합니다."
             )
 
         # 4. exchanges_file ↔ exchange_column 양방향 일괄 지정 확인
@@ -107,6 +116,7 @@ class SourceEndpointConfig(BaseConfig):
     Attributes:
         enabled (bool): 엔드포인트 수집 활성화 여부.
         asset_class (AssetClass): 소속 표준 자산군.
+        instrument_type (InstrumentType | None): 동일 자산군 내 세부 상품 유형 구분자("index", "fx", "etf").
         provider (Provider): 외부 데이터 공급자 (대문자 표준 식별자).
         schema_id (str): configs/pipeline/schemas.yaml의 정규화 스키마 ID.
         frequency (Frequency): 시계열 수집 주기 표준 코드 (기본값 "D").
@@ -115,8 +125,10 @@ class SourceEndpointConfig(BaseConfig):
         tr_id (str | None): KIS 등 트랜잭션 ID.
         domain (str | None): 공급자 내 세부 API 도메인.
         chunk_size (int): 단일 요청 최대 조회 단위.
+        chunk_overlap_days (int): 청크 좌측 오버랩 일수(기본값 0).
         base_date (str): 백필 기준 시작일 (YYYYMMDD).
         lookback_fetch_days (int): TODAY 모드 증분 수집 시 발표 지연·수정을 포괄하는 룩백 일수.
+        release_lag_days (int): 공식 발표·공표 지연 보정 일수(available_at_kst 산출용, 기본값 0).
         schedule_group (ScheduleGroup | None): 엔드포인트 고정 스케줄 그룹(CSV 행별 컬럼 미사용 시).
         catalog (SourceCatalogConfig): 메타데이터 CSV 카탈로그 바인딩 정보.
         params (dict[str, Any]): API 고정/템플릿 쿼리 파라미터.
@@ -124,6 +136,7 @@ class SourceEndpointConfig(BaseConfig):
 
     enabled: bool = True
     asset_class: AssetClass
+    instrument_type: InstrumentType | None = None
     provider: Provider
     schema_id: str = Field(min_length=1)
     frequency: Frequency = "D"
@@ -132,8 +145,10 @@ class SourceEndpointConfig(BaseConfig):
     tr_id: str | None = Field(default=None, min_length=1)
     domain: str | None = Field(default=None, min_length=1)
     chunk_size: int = Field(ge=1)
+    chunk_overlap_days: int = Field(default=0, ge=0)
     base_date: str = Field(pattern=r"^\d{8}$")
     lookback_fetch_days: int = Field(default=2, ge=1)
+    release_lag_days: int = Field(default=0, ge=0)
     schedule_group: ScheduleGroup | None = None
     catalog: SourceCatalogConfig
     params: dict[str, Any] = Field(default_factory=dict)

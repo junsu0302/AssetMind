@@ -1,8 +1,11 @@
 """통합 설정(ConfigManager)과 시크릿을 받아 메달리온 레이어별 파이프라인을 조립하는 팩토리."""
 
+from __future__ import annotations
+
 import csv
 from collections.abc import Mapping
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from src.common.dtos import EXTRACT_MODE_TODAY, ResolvedJobSpec
 from src.config import find_project_root
@@ -19,7 +22,9 @@ from src.config.schemas.pipeline import (
 from src.config.secrets import BaseSecretSettings, S3Settings
 from src.exceptions import ConfigErrorCode, ConfigurationError
 from src.pipeline.abstract_pipeline import AbstractPipeline
-from src.pipeline.protocols import ManifestStoreProtocol
+
+if TYPE_CHECKING:
+    from src.pipeline.controls.manifest import S3ManifestStore
 
 
 # ==============================================================================
@@ -273,7 +278,7 @@ def _create_silver_pipeline(
     job_schema_map = {job_id: spec.schema_id for job_id, spec in job_specs.items()}
     market = _resolve_silver_market(pipeline_cfg, workflow_id)
 
-    # 2. 스토리지·변환·매니페스트 서비스 조립 및 도메인 지표·파티션 정책 주입
+    # 2. 스토리지·변환·매니페스트 서비스 조립 및 파티션 정책 주입
     reader_service = ReaderService(
         storage_config=config.global_config.storage,
         s3_settings=s3_settings,
@@ -292,6 +297,11 @@ def _create_silver_pipeline(
         dataset_key=workflow.source_dataset,
         s3_settings=s3_settings,
     )
+    silver_manifest_store = _create_manifest_store(
+        config=config,
+        dataset_key=workflow.target_dataset,
+        s3_settings=s3_settings,
+    )
     partition_cols = config.global_config.storage.datasets[workflow.target_dataset].partition_cols
     return SilverPipeline(
         task_name=workflow_id,
@@ -302,7 +312,7 @@ def _create_silver_pipeline(
         job_specs=job_specs,
         market=market,
         manifest_store=manifest_store,
-        indicators=pipeline_cfg.indicators,
+        silver_manifest_store=silver_manifest_store,
         partition_cols=partition_cols,
     )
 
@@ -314,11 +324,10 @@ def _create_gold_pipeline(
     pipeline_cfg: PipelineConfig,
     s3_settings: S3Settings,
 ) -> AbstractPipeline:
-    """GoldPipeline과 Reader·Preprocessor·Loader·통합 상류 시장 의존 그래프를 조립한다."""
-    # 1. 지연 임포트 및 상류 Silver 워크플로우별 시장 그룹 목록 추출
+    """GoldPipeline과 Reader·Loader·통합 상류 시장·선언적 지표 의존 그래프를 조립한다."""
+    # 1. 지연 임포트 및 상류 Silver 워크플로우별 스케줄 그룹 목록 추출
     from src.loader.loader_service import LoaderService
     from src.pipeline.gold_pipeline import GoldPipeline
-    from src.preprocessor.preprocessor_service import PreprocessorService
     from src.reader.reader_service import ReaderService
 
     upstream_markets = tuple(
@@ -331,12 +340,19 @@ def _create_gold_pipeline(
         storage_config=config.global_config.storage,
         s3_settings=s3_settings,
     )
-    preprocessor_service = PreprocessorService(
-        preprocessing_config=pipeline_cfg.preprocessing,
-    )
     loader_service = LoaderService(
         storage_config=config.global_config.storage,
         target_dataset=workflow.target_dataset,
+        s3_settings=s3_settings,
+    )
+    silver_manifest_store = _create_manifest_store(
+        config=config,
+        dataset_key=workflow.source_dataset,
+        s3_settings=s3_settings,
+    )
+    gold_manifest_store = _create_manifest_store(
+        config=config,
+        dataset_key=workflow.target_dataset,
         s3_settings=s3_settings,
     )
     partition_cols = config.global_config.storage.datasets[workflow.target_dataset].partition_cols
@@ -344,10 +360,11 @@ def _create_gold_pipeline(
         task_name=workflow_id,
         workflow_config=workflow,
         reader_service=reader_service,
-        preprocessor_service=preprocessor_service,
         loader_service=loader_service,
         upstream_markets=upstream_markets,
         indicators=pipeline_cfg.indicators,
+        silver_manifest_store=silver_manifest_store,
+        gold_manifest_store=gold_manifest_store,
         partition_cols=partition_cols,
     )
 
@@ -357,10 +374,10 @@ def _create_manifest_store(
     config: ConfigManager,
     dataset_key: str,
     s3_settings: S3Settings,
-) -> ManifestStoreProtocol:
-    """지정된 논리 데이터셋(Bronze)의 S3 백엔드 정책으로 S3ManifestStore를 생성한다."""
+) -> S3ManifestStore:
+    """지정된 논리 데이터셋(Bronze·Silver·Gold)의 S3 백엔드 정책으로 S3ManifestStore를 생성한다."""
     # 1. 논리 데이터셋·S3 백엔드 해석 후 S3ManifestStore 조립
-    from src.pipeline.manifest import S3ManifestStore
+    from src.pipeline.controls.manifest import S3ManifestStore
 
     dataset_cfg, backend_cfg = config.global_config.storage.resolve_s3_dataset(dataset_key)
     return S3ManifestStore(
@@ -460,7 +477,7 @@ def _expand_source_jobs(
         csv_path=csv_path,
         id_source_col=id_source_col,
     )
-    master_keys = _load_master_keys(
+    master_keys, master_frequencies = _load_master_keys(
         catalog=catalog,
         project_root=project_root,
         data_root=data_root,
@@ -492,6 +509,7 @@ def _expand_source_jobs(
         if has_joined_filter and not _matches_catalog_row(enriched_row, source, selector):
             continue
 
+        canonical_key = ""
         if master_keys is not None and catalog.canonical_key_column is not None:
             canonical_key = row[catalog.canonical_key_column]
             if not canonical_key or canonical_key not in master_keys:
@@ -500,6 +518,30 @@ def _expand_source_jobs(
                     f"('{canonical_key}')이 마스터 CSV('{catalog.master_file}')의 "
                     f"'{catalog.master_key_column}' PK 집합에 존재하지 않습니다.",
                     key_name=catalog.canonical_key_column,
+                    file_path=csv_path,
+                    error_code=ConfigErrorCode.SCHEMA_VALIDATION,
+                )
+
+        if (
+            master_frequencies is not None
+            and catalog.master_frequency_column is not None
+            and catalog.master_file is not None
+        ):
+            master_freq = master_frequencies.get(canonical_key, "").strip().upper()
+            if not master_freq:
+                raise ConfigurationError(
+                    f"마스터 CSV('{catalog.master_file}')의 '{catalog.master_key_column}'="
+                    f"'{canonical_key}' 행에 '{catalog.master_frequency_column}' 값이 비어 있습니다.",
+                    key_name=catalog.master_frequency_column,
+                    file_path=_resolve_catalog_path(catalog.master_file, project_root, data_root),
+                    error_code=ConfigErrorCode.SCHEMA_VALIDATION,
+                )
+            if master_freq != source.frequency:
+                raise ConfigurationError(
+                    f"카탈로그 '{catalog.file}' {row_index}행('{canonical_key}')의 마스터 주기"
+                    f"('{master_freq}')가 소스 '{source_id}'의 frequency('{source.frequency}')와 "
+                    "일치하지 않습니다.",
+                    key_name=catalog.master_frequency_column,
                     file_path=csv_path,
                     error_code=ConfigErrorCode.SCHEMA_VALIDATION,
                 )
@@ -560,30 +602,74 @@ def _load_master_keys(
     project_root: Path,
     data_root: Path | None,
     csv_cache: dict[Path, tuple[list[str], list[dict[str, str]]]],
-) -> set[str] | None:
-    """순수 도메인 마스터 CSV가 설정된 경우 캐시에서 1회 로드해 유효 PK 집합을 반환한다."""
-    # 1. 마스터 FK 바인딩 미설정 소스는 None 반환
+) -> tuple[set[str] | None, dict[str, str] | None]:
+    """순수 도메인 마스터 CSV를 1회 스캔해 유효 PK 집합과 선택적 주기(frequency) 맵을 반환한다."""
+    # 1. 마스터 FK 바인딩 미설정 소스는 (None, None) 반환
     if catalog.master_file is None or catalog.master_key_column is None:
-        return None
+        return None, None
 
-    # 2. 경로 해석·캐시 로드 후 PK 헤더 존재 검증 및 비공백 키 집합 추출
+    # 2. 경로 해석·캐시 로드 후 PK 및 선택적 주기 헤더 존재 검증
     master_path = _resolve_catalog_path(catalog.master_file, project_root, data_root)
     if master_path not in csv_cache:
         csv_cache[master_path] = _read_csv_rows(master_path)
     master_headers, master_rows = csv_cache[master_path]
-    if catalog.master_key_column not in master_headers:
+    pk_col = catalog.master_key_column
+    if pk_col not in master_headers:
         raise ConfigurationError(
-            f"마스터 CSV('{catalog.master_file}')에 PK 컬럼 "
-            f"'{catalog.master_key_column}'이 존재하지 않습니다.",
-            key_name=catalog.master_key_column,
+            f"마스터 CSV('{catalog.master_file}')에 PK 컬럼 '{pk_col}'이 존재하지 않습니다.",
+            key_name=pk_col,
             file_path=master_path,
             error_code=ConfigErrorCode.SCHEMA_VALIDATION,
         )
-    return {
-        master_row[catalog.master_key_column]
-        for master_row in master_rows
-        if master_row.get(catalog.master_key_column)
-    }
+    freq_col = catalog.master_frequency_column
+    if freq_col is not None and freq_col not in master_headers:
+        raise ConfigurationError(
+            f"마스터 CSV('{catalog.master_file}')에 주기 컬럼 '{freq_col}'이 존재하지 않습니다.",
+            key_name=freq_col,
+            file_path=master_path,
+            error_code=ConfigErrorCode.SCHEMA_VALIDATION,
+        )
+
+    # 3. 마스터 행 단일 순회로 비공백 PK 집합과 선택적 PK -> frequency 맵 구성
+    master_keys: set[str] = set()
+    master_frequencies: dict[str, str] | None = {} if freq_col is not None else None
+    for master_row in master_rows:
+        pk_value = master_row.get(pk_col)
+        if not pk_value:
+            continue
+        master_keys.add(pk_value)
+        if master_frequencies is not None and freq_col is not None:
+            master_frequencies[pk_value] = master_row.get(freq_col, "")
+    return master_keys, master_frequencies
+
+
+def _parse_release_lag_days(
+    raw_value: object,
+    default_days: int,
+    col_name: str,
+    catalog_file: str,
+    row_index: int,
+    csv_path: Path,
+) -> int:
+    """카탈로그 행의 release_lag_days 값을 0 이상 정수로 파싱하거나 빈 문자열 시 기본값으로 폴백한다."""
+    # 1. 빈 문자열은 엔드포인트 기본값 폴백, bool 제외 0 이상 정수 및 ASCII 숫자 문자열만 허용
+    if isinstance(raw_value, int) and not isinstance(raw_value, bool) and raw_value >= 0:
+        return raw_value
+    if isinstance(raw_value, str):
+        text = raw_value.strip()
+        if not text:
+            return default_days
+        if text.isascii() and text.isdigit():
+            return int(text)
+
+    # 2. bool·음수·소수·비숫자 입력은 즉시 SCHEMA_VALIDATION 오류로 차단
+    raise ConfigurationError(
+        f"카탈로그 '{catalog_file}' {row_index}행의 '{col_name}' 값은 "
+        f"0 이상의 정수여야 합니다: {raw_value!r}",
+        key_name=col_name,
+        file_path=csv_path,
+        error_code=ConfigErrorCode.SCHEMA_VALIDATION,
+    )
 
 
 def _build_resolved_job_spec(
@@ -632,6 +718,18 @@ def _build_resolved_job_spec(
         if catalog.schedule_group_column is not None
         else (source.schedule_group or "")
     )
+    release_lag_days = (
+        _parse_release_lag_days(
+            raw_value=enriched_row.get(catalog.release_lag_days_column, ""),
+            default_days=source.release_lag_days,
+            col_name=catalog.release_lag_days_column,
+            catalog_file=catalog.file,
+            row_index=row_index,
+            csv_path=csv_path,
+        )
+        if catalog.release_lag_days_column is not None
+        else source.release_lag_days
+    )
     return ResolvedJobSpec(
         job_id=job_id,
         source_id=source_id,
@@ -648,6 +746,9 @@ def _build_resolved_job_spec(
         asset_class=source.asset_class,
         schedule_group=schedule_group,
         lookback_fetch_days=source.lookback_fetch_days,
+        instrument_type=source.instrument_type,
+        release_lag_days=release_lag_days,
+        chunk_overlap_days=source.chunk_overlap_days,
     )
 
 
@@ -744,6 +845,8 @@ def _validate_catalog_headers(
         required_columns.append((catalog.enabled_column, "enabled"))
     if catalog.schedule_group_column is not None:
         required_columns.append((catalog.schedule_group_column, "schedule_group"))
+    if catalog.release_lag_days_column is not None:
+        required_columns.append((catalog.release_lag_days_column, "release_lag_days"))
     required_columns.append((id_source_col, "job_id"))
     for csv_col in catalog.param_columns.values():
         required_columns.append((csv_col, "매핑"))
