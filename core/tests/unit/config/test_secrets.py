@@ -1,16 +1,16 @@
-"""src.config.secrets 모듈(BaseSecretSettings 및 6종 시크릿 모델)의 격리·보안 단위 테스트."""
+"""src.config.secrets 모듈(BaseSecretSettings 및 5종 시크릿 모델)의 격리·보안 단위 테스트."""
 
 import json
 from pathlib import Path
 
 import pytest
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 
 from src.config import (
+    BaseSecretSettings,
     ECOSSettings,
     FREDSettings,
     KISSettings,
-    PostgresSettings,
     S3Settings,
     UPBITSettings,
 )
@@ -57,22 +57,27 @@ def test_alias_only_isolation_blocks_os_user_collision_and_supports_casefold(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # 준비 (Arrange) — macOS/Linux의 $USER 등 파이썬 필드명과 동일한 OS 환경변수 주입
+    class _AliasScopedSettings(BaseSecretSettings):
+        host: str = Field(alias="DEMO_SVC_HOST", min_length=1)
+        port: int = Field(default=5432, alias="DEMO_SVC_PORT", ge=1, le=65535)
+        user: str = Field(alias="DEMO_SVC_USER", min_length=1)
+
+    for key in ("DEMO_SVC_USER", "demo_svc_user", "DEMO_SVC_PORT"):
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("USER", "os_host_user")
     monkeypatch.setenv("HOST", "os_host_name")
-    monkeypatch.setenv("POSTGRES_HOST", "db.local")
-    monkeypatch.setenv("POSTGRES_DB", "aria")
-    monkeypatch.setenv("POSTGRES_PASSWORD", "pw-123")
+    monkeypatch.setenv("DEMO_SVC_HOST", "svc.local")
 
     # 실행 (Act)
     with pytest.raises(ConfigurationError) as exc_info:
-        PostgresSettings()
+        _AliasScopedSettings(_env_file=None)
 
-    monkeypatch.setenv("postgres_user", "aria_user")
-    cfg = PostgresSettings()
+    monkeypatch.setenv("demo_svc_user", "aria_user")
+    cfg = _AliasScopedSettings(_env_file=None)
 
     # 검증 (Assert)
     assert exc_info.value.error_code == ConfigErrorCode.SECRET_VALIDATION
-    assert "POSTGRES_USER" in exc_info.value.details["failed_fields"]
+    assert "DEMO_SVC_USER" in exc_info.value.details["failed_fields"]
     assert cfg.user == "aria_user"
     assert cfg.port == 5432
 
@@ -266,6 +271,95 @@ def test_s3_endpoint_alias_choices_and_blank_shadowing_fallback(
     assert primary_wins.endpoint_url == "https://s3.custom.local"
     assert via_init.endpoint_url == "http://init-minio:9000"
     assert via_validate.endpoint_url == "http://validate-minio:9000"
+
+
+def test_upbit_settings_keyless_mode_blank_normalization_and_half_credential_guard() -> None:
+    # 준비 (Arrange) — 공개 시세 조회용 키리스·공백 정규화 및 반쪽 자격증명 평문 비노출 점검 데이터
+    secret_ak = "UPBIT_ACCESS_KEY_LEAK_CHECK"
+    secret_sk = "UPBIT_SECRET_KEY_LEAK_CHECK"
+    blank_secret = SecretStr("   ")
+
+    # 실행 (Act)
+    keyless_cfg = UPBITSettings(UPBIT_BASE_URL="https://api.upbit.com")
+    blank_normalized = UPBITSettings(
+        UPBIT_API_KEY="   ",
+        UPBIT_SECRET_KEY=blank_secret,
+        UPBIT_BASE_URL="https://api.upbit.com",
+    )
+    with pytest.raises(ConfigurationError) as exc_only_ak:
+        UPBITSettings(UPBIT_API_KEY=secret_ak, UPBIT_BASE_URL="https://api.upbit.com")
+    with pytest.raises(ConfigurationError) as exc_only_sk:
+        UPBITSettings(UPBIT_SECRET_KEY=secret_sk, UPBIT_BASE_URL="https://api.upbit.com")
+
+    # 검증 (Assert)
+    assert keyless_cfg.api_key is None
+    assert keyless_cfg.secret_key is None
+    assert keyless_cfg.base_url == "https://api.upbit.com"
+    assert blank_normalized.api_key is None
+    assert blank_normalized.secret_key is None
+
+    for err, leaked_value in ((exc_only_ak.value, secret_ak), (exc_only_sk.value, secret_sk)):
+        serialized = json.dumps(err.to_dict(), ensure_ascii=False)
+        assert err.error_code == ConfigErrorCode.SECRET_VALIDATION
+        assert err.details["model"] == "UPBITSettings"
+        assert err.details["failed_fields"] == []
+        assert err.__cause__ is None
+        assert err.original_exception is None
+        assert leaked_value not in str(err) and leaked_value not in serialized
+
+
+def test_kis_settings_optional_ssm_param_and_aws_region_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 준비 (Arrange) — KIS 필수 자격증명 기본값
+    base_kwargs = {
+        "KIS_APP_KEY": "kis-ak",
+        "KIS_APP_SECRET": "kis-as",
+        "KIS_BASE_URL": "https://kis.example.com",
+    }
+
+    # 실행 (Act) — 미설정·공백 정규화, AWS_REGION 공백 시 AWS_DEFAULT_REGION 폴백 및 우선순위 확인
+    default_cfg = KISSettings(**base_kwargs)
+    blank_cfg = KISSettings(
+        **base_kwargs,
+        KIS_TOKEN_CACHE_SSM_PARAM="   ",
+        AWS_REGION="   ",
+    )
+
+    monkeypatch.setenv("KIS_TOKEN_CACHE_SSM_PARAM", "  /assetmind/kis/token  ")
+    monkeypatch.setenv("AWS_REGION", "   ")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "ap-northeast-2")
+    fallback_env_cfg = KISSettings(**base_kwargs)
+
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    primary_env_cfg = KISSettings(**base_kwargs)
+
+    init_fallback_cfg = KISSettings(
+        **base_kwargs,
+        AWS_REGION="   ",
+        AWS_DEFAULT_REGION="ap-northeast-2",
+    )
+    init_primary_cfg = KISSettings(
+        **base_kwargs,
+        AWS_REGION="us-west-2",
+        AWS_DEFAULT_REGION="ap-northeast-2",
+    )
+
+    # 검증 (Assert)
+    assert default_cfg.token_cache_ssm_param is None
+    assert default_cfg.aws_region is None
+    assert blank_cfg.token_cache_ssm_param is None
+    assert blank_cfg.aws_region is None
+
+    assert fallback_env_cfg.token_cache_ssm_param == "/assetmind/kis/token"
+    assert fallback_env_cfg.aws_region == "ap-northeast-2"
+    assert fallback_env_cfg.model_dump(by_alias=True)["AWS_REGION"] == "ap-northeast-2"
+    assert fallback_env_cfg.model_dump(by_alias=True)["KIS_TOKEN_CACHE_SSM_PARAM"] == "/assetmind/kis/token"
+
+    assert primary_env_cfg.aws_region == "us-east-1"
+    assert primary_env_cfg.model_dump(by_alias=True)["AWS_REGION"] == "us-east-1"
+    assert init_fallback_cfg.aws_region == "ap-northeast-2"
+    assert init_primary_cfg.aws_region == "us-west-2"
 
 
 # ==============================================================================

@@ -1,0 +1,219 @@
+name: Manual ETL Dispatch
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "실행할 ETL 액션"
+        type: choice
+        required: true
+        default: run
+        options:
+          - run
+          - backfill
+          - catalog
+          - workflow
+      layers:
+        description: "대상 레이어 (쉼표 구분: bronze,silver,gold_feature_store)"
+        type: string
+        required: false
+        default: "bronze,silver"
+      group:
+        description: "대상 스케줄 그룹"
+        type: choice
+        required: false
+        default: all
+        options:
+          - asia
+          - crypto
+          - global
+          - all
+      date:
+        description: "단일 실행 기준일 (YYYYMMDD, run/workflow 전용)"
+        type: string
+        required: false
+        default: ""
+      start_date:
+        description: "백필 시작일 (YYYYMMDD, backfill/workflow 전용)"
+        type: string
+        required: false
+        default: ""
+      end_date:
+        description: "백필 종료일 (YYYYMMDD, backfill/workflow 전용)"
+        type: string
+        required: false
+        default: ""
+      chunk_by:
+        description: "백필 분할 단위 (none이면 미전달)"
+        type: choice
+        required: false
+        default: none
+        options:
+          - none
+          - year
+          - month
+      workflow_id:
+        description: "단일 워크플로우 ID (workflow 전용)"
+        type: string
+        required: false
+        default: ""
+      publish_catalog:
+        description: "실행 완료 후 카탈로그 발행 여부 (run/backfill 전용)"
+        type: boolean
+        required: false
+        default: false
+      catalog_layer:
+        description: "카탈로그 대상 레이어 (catalog 액션 또는 publish_catalog=true 시 사용)"
+        type: choice
+        required: false
+        default: all
+        options:
+          - all
+          - silver
+          - gold
+      dry_run:
+        description: "실제 쓰기 없이 실행 계획만 검증"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  invoke-etl-lambda:
+    name: Invoke AWS ETL Lambda
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      AWS_REGION: ap-northeast-2
+      LAMBDA_FUNCTION_NAME: assetmind-prod-etl
+    steps:
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_GITHUB_OIDC_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Build strict JSON payload
+        env:
+          INPUT_ACTION: ${{ inputs.action }}
+          INPUT_LAYERS: ${{ inputs.layers }}
+          INPUT_GROUP: ${{ inputs.group }}
+          INPUT_DATE: ${{ inputs.date }}
+          INPUT_START_DATE: ${{ inputs.start_date }}
+          INPUT_END_DATE: ${{ inputs.end_date }}
+          INPUT_CHUNK_BY: ${{ inputs.chunk_by }}
+          INPUT_WORKFLOW_ID: ${{ inputs.workflow_id }}
+          INPUT_PUBLISH_CATALOG: ${{ inputs.publish_catalog }}
+          INPUT_CATALOG_LAYER: ${{ inputs.catalog_layer }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          def get_str(env_key: str) -> str:
+              return os.environ.get(env_key, "").strip()
+
+          def get_bool(env_key: str) -> bool:
+              return get_str(env_key).lower() == "true"
+
+          def fail(message: str) -> None:
+              print(f"::error::{message}", file=sys.stderr)
+              sys.exit(1)
+
+          action = get_str("INPUT_ACTION")
+          dry_run = get_bool("INPUT_DRY_RUN")
+          publish_catalog = get_bool("INPUT_PUBLISH_CATALOG")
+          catalog_layer = get_str("INPUT_CATALOG_LAYER") or "all"
+          layers = [item.strip() for item in get_str("INPUT_LAYERS").split(",") if item.strip()]
+          group = get_str("INPUT_GROUP")
+          date = get_str("INPUT_DATE")
+          start_date = get_str("INPUT_START_DATE")
+          end_date = get_str("INPUT_END_DATE")
+          chunk_by = get_str("INPUT_CHUNK_BY")
+          workflow_id = get_str("INPUT_WORKFLOW_ID")
+
+          payload: dict[str, object] = {"action": action}
+
+          if action == "run":
+              if not layers:
+                  fail(f"{action} 액션에는 1개 이상의 layers를 입력해야 합니다.")
+              payload["layers"] = layers
+              if group:
+                  payload["group"] = group
+              if date:
+                  payload["date"] = date
+              payload["publish_catalog"] = publish_catalog
+              if publish_catalog:
+                  payload["catalog_layer"] = catalog_layer
+              payload["dry_run"] = dry_run
+          elif action == "backfill":
+              if not layers:
+                  fail(f"{action} 액션에는 1개 이상의 layers를 입력해야 합니다.")
+              if not start_date or not end_date:
+                  fail("backfill 액션에는 start_date와 end_date를 모두 입력해야 합니다.")
+              payload["layers"] = layers
+              if group:
+                  payload["group"] = group
+              payload["start_date"] = start_date
+              payload["end_date"] = end_date
+              if chunk_by and chunk_by != "none":
+                  payload["chunk_by"] = chunk_by
+              payload["publish_catalog"] = publish_catalog
+              if publish_catalog:
+                  payload["catalog_layer"] = catalog_layer
+              payload["dry_run"] = dry_run
+          elif action == "catalog":
+              payload["catalog_layer"] = catalog_layer
+              payload["dry_run"] = dry_run
+          elif action == "workflow":
+              if not workflow_id:
+                  fail("workflow 액션에는 workflow_id를 입력해야 합니다.")
+              payload["workflow_id"] = workflow_id
+              if date:
+                  payload["date"] = date
+              if start_date:
+                  payload["start_date"] = start_date
+              if end_date:
+                  payload["end_date"] = end_date
+              payload["dry_run"] = dry_run
+          else:
+              fail(f"지원하지 않는 ETL 액션입니다: {action!r}")
+
+          serialized = json.dumps(payload, ensure_ascii=False)
+          Path("payload.json").write_text(serialized, encoding="utf-8")
+          print("Assembled payload:", serialized)
+          PY
+
+      - name: Invoke ETL Lambda and verify response
+        env:
+          AWS_MAX_ATTEMPTS: "1"
+        run: |
+          aws lambda invoke \
+            --region "${AWS_REGION}" \
+            --cli-read-timeout 960 \
+            --function-name "${LAMBDA_FUNCTION_NAME}" \
+            --cli-binary-format raw-in-base64-out \
+            --payload file://payload.json \
+            response.json > invoke_meta.json
+
+          cat invoke_meta.json
+          echo ""
+          cat response.json
+          echo ""
+
+          python3 - <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          meta = json.loads(Path("invoke_meta.json").read_text(encoding="utf-8"))
+          if meta.get("FunctionError"):
+              print(f"::error::Lambda invocation failed: {meta['FunctionError']}", file=sys.stderr)
+              sys.exit(1)
+          PY

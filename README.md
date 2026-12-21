@@ -28,8 +28,9 @@ AssetMind는 오프라인 예측 모델링에서 그치지 않고 **데이터 �
 ```mermaid
 flowchart LR
     subgraph Current["Current Core (Implemented)"]
-        A["External APIs (KIS · ECOS · FRED · Upbit)"] --> B["Medallion ETL (Bronze · Silver · Gold)"]
-        B --> C["Feature · 8-Model ML/DL · SHAP · Offline Backtest"]
+        A["External APIs (KIS · ECOS · FRED · Upbit)"] --> B["EventBridge Scheduler · AWS Lambda (arm64)"]
+        B --> B2["Medallion ETL → AWS S3 (Bronze · Silver · Gold)"]
+        B2 --> C["Feature · 8-Model ML/DL · SHAP · Offline Backtest"]
     end
 
     subgraph R1["Release 1.0 (In Progress)"]
@@ -57,17 +58,19 @@ flowchart LR
 | :--- | :--- | :--- |
 | **Data & Storage** | Python 3.12, Pandas, PyArrow, Pydantic v2, Zstandard, AWS S3 / MinIO | 경량 운영 DB (SQLite / PostgreSQL) |
 | **Modeling & XAI** | PyTorch, Scikit-learn, XGBoost, LightGBM, CatBoost, Optuna, SHAP, SciPy | Open-source sLLM, Hybrid DB/RAG *(Release 2.0)* |
-| **Ops & Quality** | Poetry, pytest, Ruff, GitHub Actions CI | 경량 AWS 일간 배치, KIS 모의투자(VTS) 봇 *(Release 1.0)* |
+| **Ops & Quality** | EventBridge Scheduler, AWS Lambda (`arm64`), AWS SSM, Docker, Poetry, pytest, Ruff, GitHub Actions CI | KIS 모의투자(VTS) 봇 *(Release 1.0)* |
 
 ---
 
 ## 4. Local Verification
 
 ```bash
-poetry install --no-root --no-interaction
-poetry run ruff check core/src core/tests infra/dags infra/scripts
+poetry install --no-root --with model --no-interaction
+poetry run ruff check core/src core/tests infra/prod/entrypoints
 poetry run pytest core/tests -m "not slow" --cov=src --cov-report=term-missing
 ```
+
+> 로컬 MinIO 기동, ETL CLI(`etl run`/`backfill`/`catalog`/`workflow`) 및 AWS 경량 배치(EventBridge + Lambda) 배포 절차는 [infra/README.md](infra/README.md)를 참고하세요.
 
 ---
 
@@ -79,7 +82,7 @@ poetry run pytest core/tests -m "not slow" --cov=src --cov-report=term-missing
 
 | Sprint | 핵심 목표 | 상태 | Log |
 | :--- | :--- | :---: | :---: |
-| **Sprint 1** | 1인 체제 루트·의존성 정비, ETL·전처리 시점 정렬·무결성 강화, 4개 API 수집기 확장·누락 지표 보강, Airflow·미사용 DB 제거 및 AWS 경량 배치 | 진행 중 | [Sprint 1](https://github.com/junsu0302/AssetMind/discussions/2) |
+| **Sprint 1** | 1인 체제 루트·의존성 정비, ETL·전처리 시점 정렬·무결성 강화, 4개 API 수집기 확장·누락 지표 보강, Airflow·미사용 DB 제거 및 AWS 경량 배치(EventBridge + Lambda · S3 · D-12) | 진행 중 | [Sprint 1](https://github.com/junsu0302/AssetMind/discussions/2) |
 | **Sprint 2** | 18종 데이터셋·호라이즌 모듈화, 파생 피처 정비 및 추론 파이프라인 신설, 모델 과적합 검증(DSR·Purged 부트스트랩) 고도화 | 예정 | - |
 | **Sprint 3** | 3단계 거버넌스(공격·일반·방어(최대 낙폭(Maximum Drawdown, MDD))), 1-Step 트레이딩 시스템, 모의/실투자 전환형 봇 배포 및 DB 로깅 | 예정 | - |
 

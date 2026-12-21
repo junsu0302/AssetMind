@@ -2,7 +2,6 @@
 
 import numpy as np
 import pandas as pd
-from sklearn.ensemble import IsolationForest
 
 from src.preprocessor.tasks._common import HIDDEN_ZERO_EPSILON
 from src.preprocessor.tasks.outlier.abstract_diagnosis import AbstractOutlierDiagnosis
@@ -69,11 +68,13 @@ class IsolationForestDiagnosis(AbstractOutlierDiagnosis):
         if len(active_columns) < 3:
             return outlier_mask
 
-        # 4. 활성 자산 표준화 행렬 전치(자산 x 시점)로 Isolation Forest 예측 실행
+        # 4. 활성 자산 표준화 행렬 전치(자산 x 시점)로 Isolation Forest 예측 실행 (경량 ETL 격리를 위해 지연 임포트)
         scaled_active = (filled_df[active_columns] - means[active_columns]).div(
             valid_std[active_columns],
             axis=1,
         )
+        from sklearn.ensemble import IsolationForest
+
         model = IsolationForest(
             contamination=self._contamination,
             random_state=self._random_state,

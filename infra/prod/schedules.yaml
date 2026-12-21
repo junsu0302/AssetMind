@@ -1,0 +1,56 @@
+# EventBridge Scheduler 일간 메달리온 ETL 선언적 스케줄 정의
+#
+# 주의:
+#   - EventBridge Scheduler cron 표현식은 6필드(분 시 일 월 요일 년) 규격을 사용한다.
+#   - deploy.sh --service etl 실행 시 이 파일을 파싱해 AWS EventBridge Scheduler와 동기화한다.
+
+service: etl
+flexible_time_window:
+  mode: "OFF"
+retry_policy:
+  maximum_retry_attempts: 3
+  maximum_event_age_in_seconds: 3600
+
+schedules:
+  - name: bronze-silver-asia
+    description: "아시아 시장(KST 00:00) 일간 bronze_daily_asia → silver_daily_asia 배치"
+    schedule_expression: "cron(0 0 * * ? *)"
+    timezone: "Asia/Seoul"
+    enabled: true
+    payload:
+      action: "run"
+      layers:
+        - "bronze"
+        - "silver"
+      group: "asia"
+      timezone: "Asia/Seoul"
+      publish_catalog: false
+
+  - name: bronze-silver-crypto
+    description: "가상자산(Upbit, KST 09:10) 일간 bronze_daily_crypto → silver_daily_crypto 배치"
+    schedule_expression: "cron(10 9 * * ? *)"
+    timezone: "Asia/Seoul"
+    enabled: true
+    payload:
+      action: "run"
+      layers:
+        - "bronze"
+        - "silver"
+      group: "crypto"
+      timezone: "Asia/Seoul"
+      publish_catalog: false
+
+  - name: bronze-silver-global-gold-feature-store
+    description: "글로벌 시장(America/New_York 00:00) 일간 bronze_daily_global → silver_daily_global → gold_daily_feature_store → catalog 배치"
+    schedule_expression: "cron(0 0 * * ? *)"
+    timezone: "America/New_York"
+    enabled: true
+    payload:
+      action: "run"
+      layers:
+        - "bronze"
+        - "silver"
+        - "gold_feature_store"
+      group: "global"
+      timezone: "America/New_York"
+      publish_catalog: true
