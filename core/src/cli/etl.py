@@ -28,7 +28,9 @@ from src.pipeline.abstract_pipeline import STATUS_SUCCESS, parse_date_range, par
 _LAYER_BRONZE: str = "bronze"  # Bronze 원천 레이어 식별자
 _LAYER_SILVER: str = "silver"  # Silver 정규화 레이어 식별자
 _LAYER_GOLD_FEATURE_STORE: str = "gold_feature_store"  # Gold Feature Store 레이어 식별자
+_LAYER_GOLD_DATA_MART: str = "gold_data_mart"  # Gold Data Mart 레이어 식별자
 _LAYER_GOLD: str = "gold"  # Gold 데이터셋 및 카탈로그 레이어 식별자
+_DEFAULT_GOLD_DATA_MART_WORKFLOW: str = "gold_data_mart_kospi_swing_20d"  # 기본 Gold Data Mart 워크플로우 ID
 _ACTION_RUN: str = "run"  # 단건 일일 배치 실행 액션명
 _ACTION_BACKFILL: str = "backfill"  # 구간 분할 백필 실행 액션명
 _ACTION_CATALOG: str = "catalog"  # 카탈로그 단독 발행 액션명
@@ -44,8 +46,8 @@ _BOOL_PAYLOAD_KEYS: tuple[str, ...] = (  # 엄격한 bool 검증이 적용되는
 )
 
 # 외부 계약 Public 상수
-ETL_LAYERS: tuple[str, ...] = (  # 위상 정렬 기준 지원 ETL 레이어 목록(향후 gold_data_mart 확장)
-    _LAYER_BRONZE, _LAYER_SILVER, _LAYER_GOLD_FEATURE_STORE,
+ETL_LAYERS: tuple[str, ...] = (  # 위상 정렬 기준 지원 ETL 레이어 목록
+    _LAYER_BRONZE, _LAYER_SILVER, _LAYER_GOLD_FEATURE_STORE, _LAYER_GOLD_DATA_MART,
 )
 SCHEDULE_GROUPS: tuple[str, ...] = ("asia", "crypto", "global")  # 일일 배치 스케줄 그룹 순서
 GROUP_ALL: str = "all"  # 전체 스케줄 그룹 전개 선택자
@@ -57,7 +59,7 @@ GROUP_DEFAULT_TIMEZONES: dict[str, str] = {  # 스케줄 그룹별 기본 D-1 �
     "global": "America/New_York",
     GROUP_ALL: "Asia/Seoul",
 }
-GOLD_DEFAULT_TIMEZONE: str = "America/New_York"  # gold_feature_store 단독 실행 시 기본 IANA 타임존
+GOLD_DEFAULT_TIMEZONE: str = "America/New_York"  # gold_feature_store·gold_data_mart 전용 실행 시 기본 IANA 타임존
 ETL_ACTIONS: tuple[str, ...] = (_ACTION_RUN, _ACTION_BACKFILL, _ACTION_CATALOG, _ACTION_WORKFLOW)  # 허용된 ETL 액션 목록
 
 # CLI·Lambda 공용 요청 페이로드 허용 키 화이트리스트
@@ -203,7 +205,7 @@ def plan_etl_steps(
     publish_catalog: bool = False,
     catalog_layer: str = _DEFAULT_CATALOG_LAYER,
     workflow_id: str | None = None,
-    available_workflows: Collection[str] | None = None,
+    available_workflows: Mapping[str, Any] | Collection[str] | None = None,
     now_utc: datetime.datetime | None = None,
 ) -> list[EtlStep]:
     """요청 인자를 검증하고 위상 정렬된 순차 ETL 실행 스텝 목록을 생성한다.
@@ -220,12 +222,13 @@ def plan_etl_steps(
         publish_catalog (bool, optional): 실행 완료 후 카탈로그 발행 스텝 추가 여부.
         catalog_layer (str, optional): 카탈로그 발행 대상(``"all"``, ``"silver"``, ``"gold"``).
         workflow_id (str | None, optional): ``workflow`` 액션 실행 대상 워크플로우 ID.
-        available_workflows (Collection[str] | None, optional): 설정에 등록된 워크플로우 ID 컬렉션.
-            지정 시 계획된 모든 워크플로우 스텝의 존재 여부를 검증한다.
+        available_workflows (Mapping[str, Any] | Collection[str] | None, optional): 설정에 등록된 워크플로우
+            매핑(``WorkflowConfig`` 등) 또는 ID 컬렉션. 지정 시 ``gold_data_mart`` 다중 워크플로우 전개와
+            계획된 모든 워크플로우 스텝의 존재 여부를 검증한다.
         now_utc (datetime.datetime | None, optional): D-1 산출 시 사용할 기준 UTC 시각.
 
     Returns:
-        list[EtlStep]: 위상 정렬(``bronze`` → ``silver`` → ``gold_feature_store`` → 선택적 ``catalog``)된 스텝 목록.
+        list[EtlStep]: 위상 정렬(``bronze`` → ``silver`` → ``gold_feature_store`` → ``gold_data_mart`` → 선택적 ``catalog``)된 스텝 목록.
 
     Raises:
         ConfigurationError: 액션·레이어·그룹·날짜·분할 단위·타임존·워크플로우 인자가 유효하지 않거나
@@ -246,7 +249,7 @@ def plan_etl_steps(
     if normalized_action == _ACTION_RUN:
         steps = _plan_run_steps(
             normalized_layers, normalized_group, target_groups,
-            date, start_date, end_date, timezone_name, workflow_id, now_utc,
+            date, start_date, end_date, timezone_name, workflow_id, available_workflows, now_utc,
         )
     elif normalized_action == _ACTION_BACKFILL:
         _reject_disallowed_args(_ACTION_BACKFILL, {"date": date, "workflow_id": workflow_id})
@@ -255,12 +258,18 @@ def plan_etl_steps(
                 f"backfill 액션은 1개 이상의 layers를 지정해야 합니다 (허용: {list(ETL_LAYERS)}).",
                 key_name="layers",
             )
+        gold_data_mart_targets = (
+            _resolve_gold_data_mart_targets(available_workflows)
+            if _LAYER_GOLD_DATA_MART in normalized_layers
+            else ()
+        )
         steps = [
             step
             for chunk_start, chunk_end in split_date_range(start_date, end_date, chunk_by=normalized_chunk_by)
             for step in _expand_layer_steps(
                 normalized_layers, target_groups,
                 extract_mode=EXTRACT_MODE_RANGE, start_date=chunk_start, end_date=chunk_end,
+                gold_data_mart_targets=gold_data_mart_targets,
             )
         ]
     elif normalized_action == _ACTION_CATALOG:
@@ -503,6 +512,30 @@ def _normalize_layers(layers: str | Sequence[str] | None) -> tuple[str, ...]:
     return tuple(layer for layer in ETL_LAYERS if layer in layer_set)
 
 
+def _resolve_gold_data_mart_targets(
+    available_workflows: Mapping[str, Any] | Collection[str] | None,
+) -> tuple[str, ...]:
+    """설정 워크플로우 매핑의 layer 메타데이터 또는 기본 계약으로부터 gold_data_mart 타깃 목록을 산출한다."""
+    # 1. layer 속성을 보유한 워크플로우 매핑(실제 WorkflowConfig 등)이면 선언 순서대로 gold_data_mart 추출
+    if isinstance(available_workflows, Mapping) and any(
+        isinstance(getattr(wf, "layer", None), str) for wf in available_workflows.values()
+    ):
+        matched = tuple(
+            str(wf_id)
+            for wf_id, wf in available_workflows.items()
+            if getattr(wf, "layer", None) == _LAYER_GOLD_DATA_MART
+        )
+        if not matched:
+            raise _config_error(
+                f"설정에 '{_LAYER_GOLD_DATA_MART}' 레이어 워크플로우가 정의되어 있지 않습니다.",
+                key_name="layers",
+            )
+        return matched
+
+    # 2. 미주입(None)·문자열 리스트·스텁 dict 등 layer 메타 부재 시 기본 Gold Data Mart 워크플로우 반환
+    return (_DEFAULT_GOLD_DATA_MART_WORKFLOW,)
+
+
 def _expand_layer_steps(
     layers: tuple[str, ...],
     target_groups: tuple[str, ...],
@@ -511,15 +544,18 @@ def _expand_layer_steps(
     execution_date: str | None = None,
     start_date: str | None = None,
     end_date: str | None = None,
+    gold_data_mart_targets: tuple[str, ...] = (_DEFAULT_GOLD_DATA_MART_WORKFLOW,),
 ) -> list[EtlStep]:
     """위상 정렬된 레이어 튜플과 대상 그룹을 워크플로우 EtlStep 목록으로 전개한다."""
-    # 1. 레이어별 타깃 목록(bronze/silver는 그룹별, gold_feature_store는 단일)을 일괄 확장
+    # 1. 레이어별 타깃 목록(bronze/silver는 그룹별, gold_feature_store는 단일, gold_data_mart는 선언 목록) 확장
     steps: list[EtlStep] = []
     for layer in layers:
         if layer in (_LAYER_BRONZE, _LAYER_SILVER):
             targets = tuple(f"{layer}_daily_{group_name}" for group_name in target_groups)
         elif layer == _LAYER_GOLD_FEATURE_STORE:
             targets = ("gold_daily_feature_store",)
+        elif layer == _LAYER_GOLD_DATA_MART:
+            targets = gold_data_mart_targets
         else:
             raise _config_error(f"지원하지 않는 ETL 레이어입니다: {layer!r} (허용: {list(ETL_LAYERS)})", key_name="layers")
         steps.extend(
@@ -545,6 +581,7 @@ def _plan_run_steps(
     end_date: str | None,
     timezone_name: str | None,
     workflow_id: str | None,
+    available_workflows: Mapping[str, Any] | Collection[str] | None,
     now_utc: datetime.datetime | None,
 ) -> list[EtlStep]:
     """run 액션의 필수 인자 검증·기본 D-1 기준일 산출·위상 전개 스텝을 생성한다."""
@@ -556,17 +593,26 @@ def _plan_run_steps(
             key_name="layers",
         )
 
-    # 2. 기준일 확정(명시 date 우선, 미지정 시 timezone_name > gold_feature_store 단독 > 그룹 기본 타임존 D-1)
+    # 2. 기준일 확정(명시 date 우선, 미지정 시 timezone_name > Gold 전용 레이어 > 그룹 기본 타임존 D-1)
     if date is not None:
         target_date = parse_execution_date(date).strftime(_DATE_FORMAT_COMPACT)
     else:
+        is_gold_only = set(layers) <= {_LAYER_GOLD_FEATURE_STORE, _LAYER_GOLD_DATA_MART}
         resolved_tz = (
             timezone_name
             if timezone_name is not None
-            else (GOLD_DEFAULT_TIMEZONE if layers == (_LAYER_GOLD_FEATURE_STORE,) else GROUP_DEFAULT_TIMEZONES[group])
+            else (GOLD_DEFAULT_TIMEZONE if is_gold_only else GROUP_DEFAULT_TIMEZONES[group])
         )
         target_date = resolve_default_target_date(resolved_tz, now_utc)
-    return _expand_layer_steps(layers, target_groups, extract_mode=EXTRACT_MODE_TODAY, execution_date=target_date)
+    gold_data_mart_targets = (
+        _resolve_gold_data_mart_targets(available_workflows)
+        if _LAYER_GOLD_DATA_MART in layers
+        else ()
+    )
+    return _expand_layer_steps(
+        layers, target_groups, extract_mode=EXTRACT_MODE_TODAY, execution_date=target_date,
+        gold_data_mart_targets=gold_data_mart_targets,
+    )
 
 
 def _plan_workflow_steps(

@@ -12,6 +12,7 @@ from src.config import find_project_root
 from src.config.schemas.config import ConfigManager
 from src.config.schemas.pipeline import (
     BronzeWorkflowConfig,
+    GoldDataMartWorkflowConfig,
     GoldWorkflowConfig,
     PipelineConfig,
     SilverWorkflowConfig,
@@ -133,7 +134,7 @@ def create_pipeline(
             기본값 EXTRACT_MODE_TODAY.
 
     Returns:
-        AbstractPipeline: 의존성 주입이 완료된 Bronze/Silver/Gold 파이프라인 인스턴스.
+        AbstractPipeline: 의존성 주입이 완료된 Bronze/Silver/Gold/GoldDataMart 파이프라인 인스턴스.
 
     Raises:
         ConfigurationError: pipeline 도메인 미로드 또는 workflow_id 미존재·미지원 유형 시.
@@ -184,6 +185,15 @@ def create_pipeline(
             config=config,
             pipeline_cfg=pipeline_cfg,
             s3_settings=s3_settings,
+        )
+    if isinstance(workflow, GoldDataMartWorkflowConfig):
+        return _create_gold_data_mart_pipeline(
+            workflow_id=workflow_id,
+            workflow=workflow,
+            config=config,
+            pipeline_cfg=pipeline_cfg,
+            s3_settings=s3_settings,
+            project_root=project_root,
         )
     raise ConfigurationError(
         f"지원하지 않는 파이프라인 워크플로우 유형입니다: {type(workflow).__name__}",
@@ -364,6 +374,66 @@ def _create_gold_pipeline(
         upstream_markets=upstream_markets,
         indicators=pipeline_cfg.indicators,
         silver_manifest_store=silver_manifest_store,
+        gold_manifest_store=gold_manifest_store,
+        partition_cols=partition_cols,
+    )
+
+
+def _create_gold_data_mart_pipeline(
+    workflow_id: str,
+    workflow: GoldDataMartWorkflowConfig,
+    config: ConfigManager,
+    pipeline_cfg: PipelineConfig,
+    s3_settings: S3Settings,
+    project_root: Path | None,
+) -> AbstractPipeline:
+    """GoldDataMartPipeline과 Reader·Loader·카탈로그·스키마 메타·전처리·매니페스트 의존 그래프를 조립한다."""
+    # 1. 지연 임포트 및 소스별 원천 표준 컬럼 맵·정적 카탈로그 엔트리 수집
+    from src.loader.loader_service import LoaderService
+    from src.pipeline.controls.catalog import collect_static_catalog_entries
+    from src.pipeline.gold_data_mart_pipeline import GoldDataMartPipeline
+    from src.reader.reader_service import ReaderService
+
+    source_raw_cols = {
+        source_id: frozenset(col.name for col in pipeline_cfg.schemas[src.schema_id].columns.values())
+        for source_id, src in pipeline_cfg.sources.items()
+    }
+    catalog_entries = collect_static_catalog_entries(
+        pipeline_cfg,
+        project_root=project_root,
+        data_root=config.global_config.paths.data_root,
+    )
+
+    # 2. 선택적 전처리·스토리지·Gold 매니페스트 서비스 조립 및 파티션 정책 주입
+    preprocessor_service = None
+    if workflow.preprocess_enabled:
+        from src.preprocessor.preprocessor_service import PreprocessorService
+
+        preprocessor_service = PreprocessorService(pipeline_cfg.preprocessing)
+    reader_service = ReaderService(
+        storage_config=config.global_config.storage,
+        s3_settings=s3_settings,
+    )
+    loader_service = LoaderService(
+        storage_config=config.global_config.storage,
+        target_dataset=workflow.target_dataset,
+        s3_settings=s3_settings,
+    )
+    gold_manifest_store = _create_manifest_store(
+        config=config,
+        dataset_key=workflow.target_dataset,
+        s3_settings=s3_settings,
+    )
+    partition_cols = config.global_config.storage.datasets[workflow.target_dataset].partition_cols
+    return GoldDataMartPipeline(
+        task_name=workflow_id,
+        workflow_config=workflow,
+        reader_service=reader_service,
+        loader_service=loader_service,
+        catalog_entries=catalog_entries,
+        source_raw_cols=source_raw_cols,
+        indicators=pipeline_cfg.indicators,
+        preprocessor_service=preprocessor_service,
         gold_manifest_store=gold_manifest_store,
         partition_cols=partition_cols,
     )
