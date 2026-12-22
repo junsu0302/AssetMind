@@ -24,13 +24,27 @@ from src.feature.store.panel_features import (
 # ==============================================================================
 # Constants & Configuration
 # ==============================================================================
-# 출력 스키마 계약 상수 (외부 Gold 빌더 재사용)
+# 출력 스키마·수급 피처 계약 상수 (외부 Gold 빌더·카탈로그 재사용)
 CROSS_DOMAIN_OUTPUT_COLS: tuple[str, ...] = (  # 교차 도메인 피처 고정 5컬럼 출력 스키마
     "trade_date",
     "feature_id",
     "category",
     "value",
     "available_at",
+)
+INVESTOR_FLOW_CUM_SPECS: tuple[tuple[str, str, int], ...] = (  # 국내 투자자별 수급 누적 피처 12종 정의(feature_id, source_job_id, window)
+    ("flow_kospi_foreign_cum_5d", "kis_flow_kospi_foreign_daily", 5),
+    ("flow_kospi_foreign_cum_20d", "kis_flow_kospi_foreign_daily", 20),
+    ("flow_kospi_institution_cum_5d", "kis_flow_kospi_institution_daily", 5),
+    ("flow_kospi_institution_cum_20d", "kis_flow_kospi_institution_daily", 20),
+    ("flow_kospi_individual_cum_5d", "kis_flow_kospi_individual_daily", 5),
+    ("flow_kospi_individual_cum_20d", "kis_flow_kospi_individual_daily", 20),
+    ("flow_kosdaq_foreign_cum_5d", "kis_flow_kosdaq_foreign_daily", 5),
+    ("flow_kosdaq_foreign_cum_20d", "kis_flow_kosdaq_foreign_daily", 20),
+    ("flow_kosdaq_institution_cum_5d", "kis_flow_kosdaq_institution_daily", 5),
+    ("flow_kosdaq_institution_cum_20d", "kis_flow_kosdaq_institution_daily", 20),
+    ("flow_kosdaq_individual_cum_5d", "kis_flow_kosdaq_individual_daily", 5),
+    ("flow_kosdaq_individual_cum_20d", "kis_flow_kosdaq_individual_daily", 20),
 )
 
 # 교차 도메인 시계열 피처 공용 파라미터 및 참조 job_id 선언 (사전 필터링·연산·KRX 달력 공용 SSOT)
@@ -63,16 +77,18 @@ def compute_cross_domain_features(
     domain_frames: Mapping[str, pd.DataFrame],
     indicators: Mapping[str, Any] | None = None,
 ) -> pd.DataFrame:
-    """전 도메인 Silver 원장에서 선언적 지표·교차 시계열·공통 달력 피처(5컬럼)를 산출한다.
+    """전 도메인 Silver 원장에서 선언적 지표·교차 시계열·투자자 수급 누적·달력 피처(5컬럼)를 산출한다.
 
     입력 ``domain_frames`` 중 일부 도메인이 비어 있거나 생략되어도 예외 없이 동작하며,
-    양쪽 원천 시계열이 모두 존재하는 피처만 graceful하게 산출한다. 양쪽 원천에
-    ``available_at``이 존재하고 이종 시차 시장(공통 거래일 우항 지연 또는 공통 거래일 부재 시
+    원천 시계열이 존재하는 피처만 graceful하게 산출한다. 양쪽 원천에 ``available_at``이
+    존재하고 이종 시차 시장(공통 거래일 우항 지연 또는 공통 거래일 부재 시
     ``available_at - trade_date`` 가용 지연 오프셋 차이)이 감지되면
     ``available_at_right <= available_at_left`` 엄격 인과 ``asof`` 정렬을 자동 적용한다.
-    모든 산출 행에 물리 확정 시각(``available_at``)을 전파하며, 달력 피처 축은
-    ``kis_kospi_daily`` 실측 KRX 거래일을 우선 기준으로 삼고 부재 시 ``crypto`` 외 도메인
-    합집합 → 전체 합집합 순으로 안전 폴백한다.
+    국내 투자자별 수급 6종(KOSPI·KOSDAQ × 외국인·기관·개인)에 대해서는 유효 관측치 기준
+    5거래일·20거래일 누적 순매수 12종(``category="investor_flow"``)을 산출한다. 모든 산출 행에
+    물리 확정 시각(``available_at``)을 전파하며, 달력 피처 축은 ``kis_kospi_daily`` 실측 KRX
+    거래일을 우선 기준으로 삼고 부재 시 ``crypto`` 외 도메인 합집합 → 전체 합집합 순으로
+    안전 폴백한다.
 
     Args:
         domain_frames (Mapping[str, pd.DataFrame]): 도메인별 Silver Long DataFrame 매핑
@@ -98,13 +114,14 @@ def compute_cross_domain_features(
     if calendar_trade_dates.empty:
         return _empty_cross_domain_frame()
 
-    # 3. (job_id, col) -> (value, available_at) 공유 Lazy 캐시 기반 3개 피처 그룹 순차 산출
+    # 3. (job_id, col) -> (value, available_at) 공유 Lazy 캐시 기반 4개 피처 그룹 순차 산출
     series_cache: dict[tuple[str, str], tuple[pd.Series, pd.Series | None]] = {}
     parts: list[pd.DataFrame] = []
 
     if indicators:
         parts.extend(_compute_declarative_indicators(job_frames, indicators, series_cache))
     parts.extend(_compute_cross_series_features(job_frames, series_cache))
+    parts.extend(_compute_investor_flow_features(job_frames, series_cache))
     parts.extend(_compute_calendar_features(calendar_trade_dates))
 
     # 4. 비유한값·결측 제거, PK 중복 제거 및 (trade_date, feature_id) 오름차순 정렬 반환
@@ -129,11 +146,13 @@ def _empty_cross_domain_frame() -> pd.DataFrame:
 
 def _collect_target_job_ids(indicators: Mapping[str, Any] | None) -> set[str]:
     """교차 피처와 선언적 지표가 참조하는 job_id를 사전 수집하고 연산 화이트리스트를 검증한다."""
-    # 1. 고정 교차 시계열 4종 참조 job_id 등록
+    # 1. 고정 교차 시계열 4종 및 국내 투자자별 수급 누적 12종 참조 job_id 등록
     target_job_ids: set[str] = set(_CROSS_PRICE_JOB_IDS)
     for _, _, left_jobs, right_jobs in _SPREAD_CHANGE_SPECS:
         target_job_ids.update(left_jobs)
         target_job_ids.update(right_jobs)
+    for _, source_job_id, _ in INVESTOR_FLOW_CUM_SPECS:
+        target_job_ids.add(source_job_id)
 
     # 2. 선언적 지표 연산 유형 선행 검증(원천 부재 시에도 Fail-Fast) 및 job_id 추가
     if indicators:
@@ -508,6 +527,32 @@ def _compute_cross_series_features(
             if corr_frame is not None:
                 parts.append(corr_frame)
 
+    return parts
+
+
+def _compute_investor_flow_features(
+    job_frames: Mapping[str, list[pd.DataFrame]],
+    cache: dict[tuple[str, str], tuple[pd.Series, pd.Series | None]],
+) -> list[pd.DataFrame]:
+    """국내 투자자별 수급 원천 6종에서 5일·20일 누적 순매수 피처 12종을 산출한다."""
+    # 1. 수급 스펙 순회, 유효 관측치(dropna) 기준 롤링 누적합 계산 및 Long 프레임 조립
+    parts: list[pd.DataFrame] = []
+    for feature_id, source_job_id, window in INVESTOR_FLOW_CUM_SPECS:
+        val_series, avail_series = _lookup_domain_series(
+            source_job_id, "value", job_frames, cache
+        )
+        valid_series = val_series.dropna()
+        if len(valid_series) < window:
+            continue
+        cum_series = valid_series.rolling(window=window, min_periods=window).sum()
+        frame = _build_long_feature_frame(
+            cum_series,
+            feature_id=feature_id,
+            category="investor_flow",
+            available_at=avail_series,
+        )
+        if frame is not None:
+            parts.append(frame)
     return parts
 
 
