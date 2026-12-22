@@ -674,7 +674,7 @@ def test_flow_1_enrichment_bronze_silver_gold_and_catalog_e2e(
 
     gold_catalog = fake_s3.read_json(gold_bucket, expected_gold_catalog_key)
     feature_ids = {item["feature_id"] for item in gold_catalog["cross_domain_features"]}
-    assert len(gold_catalog["cross_domain_features"]) == 10  # 선언 2 + 내장 8
+    assert len(gold_catalog["cross_domain_features"]) == 22  # 선언 2 + 내장 20(교차 4 · 수급 12 · 달력 4)
     assert {"copper_gold_ratio", "flow_minus_macro_spread"}.issubset(feature_ids)
     expected_gold_tables = {
         "macro": (2, 2, ["job_id", "trade_date"]),
@@ -962,9 +962,10 @@ def test_flow_4_real_repo_ssot_catalog_jobs_and_indicators_contract() -> None:
         assert ind_cfg.left_col in left_cols and ind_cfg.right_col in right_cols
 
     cross_features = gold_snapshot["cross_domain_features"]
-    assert len(cross_features) == 26
+    assert len(cross_features) == 38
     assert {item["feature_id"] for item in cross_features if item["source"] == "indicators.yaml"} == set(cfg.pipeline.indicators)
     assert sum(1 for item in cross_features if item["source"] == "builtin_cross_domain") == 4
+    assert sum(1 for item in cross_features if item["source"] == "builtin_investor_flow") == 12
     assert sum(1 for item in cross_features if item["source"] == "builtin_calendar") == 4
 
     macro_task = next(task for task in cfg.feature.features if task.task_name == "MacroCrossAsset")

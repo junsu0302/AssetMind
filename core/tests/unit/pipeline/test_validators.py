@@ -1,10 +1,15 @@
 """src.pipeline.controls.validators(매니페스트 게이트 · 도메인 완결성 · 룩백 워밍업 순수 검증) 단위 테스트."""
 
 import datetime
+from types import SimpleNamespace
+from typing import Any
 
 import pandas as pd
 
 from src.pipeline.controls.manifest import (
+    MANIFEST_GOLD_EMPTY,
+    MANIFEST_GOLD_FAILED,
+    MANIFEST_GOLD_SUCCESS,
     MANIFEST_JOB_EMPTY,
     MANIFEST_JOB_FAILED,
     MANIFEST_JOB_SUCCESS,
@@ -12,6 +17,7 @@ from src.pipeline.controls.manifest import (
     MANIFEST_SILVER_FAILED,
     MANIFEST_SILVER_SUCCESS,
     BronzeRunManifest,
+    GoldRunManifest,
     JobRunRecord,
     SilverRunManifest,
 )
@@ -19,6 +25,7 @@ from src.pipeline.controls.validators import (
     find_insufficient_lookback_domains,
     validate_silver_domains_completeness,
     validate_upstream_bronze_manifest,
+    validate_upstream_gold_manifest,
     validate_upstream_silver_manifests,
 )
 
@@ -323,6 +330,135 @@ def test_validate_silver_domains_completeness_blocks_missing_and_empty_frames() 
     assert res_partial.error_info["missing_domains"] == ["crypto", "market"]
 
     assert res_empty_expected.is_valid is True
+
+
+def _make_gold_manifest(
+    workflow_id: str,
+    status: str,
+    *,
+    loaded_tables: dict[str, int] | None = None,
+    error: str | None = None,
+) -> GoldRunManifest:
+    """결정론적 GoldRunManifest 소형 픽스처 객체를 생성한다."""
+    return GoldRunManifest(
+        workflow_id=workflow_id,
+        execution_date="20260515",
+        status=status,
+        created_at="2026-05-15T17:00:00+09:00",
+        loaded_tables=loaded_tables if loaded_tables is not None else {},
+        evaluated_days=1 if status == MANIFEST_GOLD_SUCCESS else 0,
+        error=error,
+    )
+
+
+def test_validate_upstream_gold_manifest_handles_four_branches_and_workflow_labels() -> None:
+    # 준비 (Arrange) — Gold 상류 4분기(None, FAILED/미허용 상태, EMPTY_MARKET, SUCCESS) 및 라벨 포맷팅 입력
+    failed_mf = _make_gold_manifest(
+        "  gold_from_manifest  ",
+        MANIFEST_GOLD_FAILED,
+        error="feature store write failed",
+    )
+    disallowed_status_mf: Any = SimpleNamespace(
+        workflow_id="   ",
+        status="RUNNING",
+        error="still running",
+    )
+    empty_mf = _make_gold_manifest("gold_daily_feature_store", MANIFEST_GOLD_EMPTY)
+    success_mf = _make_gold_manifest(
+        "gold_daily_feature_store",
+        MANIFEST_GOLD_SUCCESS,
+        loaded_tables={"macro": 5, "market": 0, "equity": 10, "cross_domain": 3},
+    )
+
+    # 실행 (Act) — 1) manifest is None (필수/라벨명시, 필수/공백라벨, 선택)
+    res_none_labeled = validate_upstream_gold_manifest(
+        None, upstream_workflow="  gold_daily_feature_store  ", require_manifest=True
+    )
+    res_none_blank = validate_upstream_gold_manifest(
+        None, upstream_workflow="   ", require_manifest=True
+    )
+    res_none_optional = validate_upstream_gold_manifest(
+        None, upstream_workflow="gold_daily_feature_store", require_manifest=False
+    )
+
+    # 2) FAILED 및 미허용 상태 — 명시 라벨 vs manifest.workflow_id 폴백 vs 둘 다 공백
+    res_failed_explicit = validate_upstream_gold_manifest(
+        failed_mf, upstream_workflow="explicit_gold_wf"
+    )
+    res_failed_fallback = validate_upstream_gold_manifest(failed_mf, upstream_workflow="   ")
+    res_disallowed_unlabeled = validate_upstream_gold_manifest(
+        disallowed_status_mf, upstream_workflow=""
+    )
+
+    # 3) EMPTY_MARKET 조기 통과
+    res_empty = validate_upstream_gold_manifest(
+        empty_mf,
+        upstream_workflow="gold_daily_feature_store",
+        configured_tables=("macro", "market"),
+    )
+
+    # 4) SUCCESS — configured_tables 교집합(0건·미설정 테이블 제외) vs configured_tables 생략(row_count > 0 전체)
+    res_success_filtered = validate_upstream_gold_manifest(
+        success_mf,
+        upstream_workflow="gold_daily_feature_store",
+        configured_tables=("macro", "market", "cross_domain"),
+    )
+    res_success_all = validate_upstream_gold_manifest(
+        success_mf,
+        upstream_workflow="gold_daily_feature_store",
+    )
+
+    # 검증 (Assert)
+    assert res_none_labeled.is_valid is False
+    assert res_none_labeled.missing_workflows == ("gold_daily_feature_store",)
+    assert res_none_labeled.error_info is not None
+    assert res_none_labeled.error_info["missing_manifest"] is True
+    assert res_none_labeled.error_info["upstream_workflow"] == "gold_daily_feature_store"
+    assert "Gold(gold_daily_feature_store)" in res_none_labeled.error_info["message"]
+
+    assert res_none_blank.is_valid is False
+    assert res_none_blank.missing_workflows == ()
+    assert res_none_blank.error_info is not None
+    assert res_none_blank.error_info["upstream_workflow"] is None
+    assert "Gold 매니페스트" in res_none_blank.error_info["message"]
+
+    assert res_none_optional.is_valid is True
+    assert res_none_optional.all_empty is False
+    assert res_none_optional.expected_tables == frozenset()
+
+    assert res_failed_explicit.is_valid is False
+    assert res_failed_explicit.failed_workflows == ("explicit_gold_wf",)
+    assert res_failed_explicit.error_info is not None
+    assert res_failed_explicit.error_info["upstream_workflow"] == "explicit_gold_wf"
+    assert "Gold(explicit_gold_wf)" in res_failed_explicit.error_info["message"]
+    assert res_failed_explicit.error_info["failed_workflows"] == {
+        "explicit_gold_wf": {"status": MANIFEST_GOLD_FAILED, "error": "feature store write failed"}
+    }
+
+    assert res_failed_fallback.is_valid is False
+    assert res_failed_fallback.failed_workflows == ("gold_from_manifest",)
+    assert res_failed_fallback.error_info is not None
+    assert res_failed_fallback.error_info["upstream_workflow"] == "gold_from_manifest"
+    assert "Gold(gold_from_manifest)" in res_failed_fallback.error_info["message"]
+
+    assert res_disallowed_unlabeled.is_valid is False
+    assert res_disallowed_unlabeled.failed_workflows == ()
+    assert res_disallowed_unlabeled.error_info is not None
+    assert res_disallowed_unlabeled.error_info["upstream_workflow"] is None
+    assert res_disallowed_unlabeled.error_info["failed_workflows"] == {}
+    assert res_disallowed_unlabeled.error_info["status"] == "RUNNING"
+    assert "Gold 매니페스트" in res_disallowed_unlabeled.error_info["message"]
+
+    assert res_empty.is_valid is True
+    assert res_empty.all_empty is True
+    assert res_empty.expected_tables == frozenset()
+    assert res_empty.error_info is None
+
+    assert res_success_filtered.is_valid is True
+    assert res_success_filtered.all_empty is False
+    assert res_success_filtered.expected_tables == frozenset({"macro", "cross_domain"})
+    assert res_success_all.is_valid is True
+    assert res_success_all.expected_tables == frozenset({"macro", "equity", "cross_domain"})
 
 
 def test_find_insufficient_lookback_domains_counts_unique_dates_up_to_eval_start_and_boundaries() -> None:

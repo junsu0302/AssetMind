@@ -142,7 +142,7 @@ def test_pipeline_factory_wires_real_medallion_layers() -> None:
     assert gold_fs._gold_manifest_store._prefix == "gold"
     assert gold_fs._require_upstream_manifests is True
     assert gold_fs._workflow_config.target_subpath == "feature_store"
-    assert gold_fs._workflow_config.max_search_days == 150
+    assert gold_fs._workflow_config.max_search_days == 330
     assert gold_fs._workflow_config.resolve_search_days("macro") == 540
     assert gold_fs._workflow_config.domains == ["macro", "market", "commodity", "crypto"]
     assert gold_fs._partition_cols == ("year", "month")

@@ -98,7 +98,7 @@ def test_load_configs_propagates_runtime_overrides_and_supports_selective_domain
     assert clean_cfg.pipeline is not None
     clean_gold = clean_cfg.pipeline.workflows["gold_daily_feature_store"]
     assert isinstance(clean_gold, GoldWorkflowConfig)
-    assert clean_gold.lookback_trading_days == 70
+    assert clean_gold.lookback_trading_days == 210
 
 
 def test_load_configs_satisfies_pipeline_domain_contracts() -> None:
@@ -171,11 +171,11 @@ def test_load_configs_satisfies_pipeline_domain_contracts() -> None:
         "silver_daily_crypto",
     )
     assert gold.target_subpath == "feature_store"
-    assert gold.lookback_trading_days == 70
-    assert gold.max_search_days == 150
+    assert gold.lookback_trading_days == 210
+    assert gold.max_search_days == 330
     assert gold.domain_search_days == {"macro": 540}
     assert gold.resolve_search_days("macro") == 540
-    assert gold.resolve_search_days("market") == 150
+    assert gold.resolve_search_days("market") == 330
     assert gold.domains == ["macro", "market", "commodity", "crypto"]
     assert not hasattr(gold, "persist_masks")
 
@@ -203,8 +203,11 @@ def test_load_configs_satisfies_pipeline_domain_contracts() -> None:
 def test_runtime_override_violating_real_cross_domain_invariants_propagates_configuration_error() -> None:
     # 준비 (Arrange) — 현행 GoldWorkflowConfig·ConfigManager 교차 불변식을 위반하는 런타임 오버라이드
     invalid_overrides = (
-        {"pipeline.workflows.gold_daily_feature_store.lookback_trading_days": 151},  # max_search_days(150) 초과
-        {"pipeline.workflows.gold_daily_feature_store.target_dataset": "unregistered_layer"},  # 미등록 데이터셋
+        {"pipeline.workflows.gold_daily_feature_store.lookback_trading_days": 331},  # max_search_days(330) 초과
+        {
+            "pipeline.workflows.gold_daily_feature_store.target_dataset": "unregistered_layer",
+            "pipeline.workflows.gold_data_mart_kospi_swing_20d.source_dataset": "unregistered_layer",
+        },  # 미등록 데이터셋
         {"pipeline.workflows.gold_daily_feature_store.persist_masks": True},  # 제거된 필드(extra=forbid)
         {"pipeline.workflows.gold_daily_feature_store.domains": ["derivatives"]},  # 미허용 SilverDomain
     )
@@ -247,7 +250,9 @@ def test_tmp_path_synthetic_yaml_override_fails_fast_without_polluting_real_conf
 
     # 실행 (Act) — 1) 미등록 target_dataset  2) 삭제된 indicator scope  3) 비표준 .yml 오배치
     workflows_yaml.write_text(
-        original_workflows_text.replace('target_dataset: "gold"', 'target_dataset: "ghost_gold"'),
+        original_workflows_text.replace(
+            'target_dataset: "gold"', 'target_dataset: "ghost_gold"'
+        ).replace('source_dataset: "gold"', 'source_dataset: "ghost_gold"'),
         encoding="utf-8",
     )
     with pytest.raises(ConfigurationError) as exc_bad_dataset:

@@ -561,6 +561,7 @@ def test_flow_2_cli_schedules_yaml_real_config_and_kis_ssm_token_sharing(
         ("workflow", "bronze_daily_global", "TODAY", "20261218"),
         ("workflow", "silver_daily_global", "TODAY", "20261218"),
         ("workflow", "gold_daily_feature_store", "TODAY", "20261218"),
+        ("workflow", "gold_data_mart_kospi_swing_20d", "TODAY", "20261218"),
         ("catalog", "all", None, None),
     ]
 
