@@ -1,9 +1,11 @@
 """configs/pipeline/ 도메인 전체 설정을 통합하고 교차 참조를 검증하는 최상위 스키마를 정의한다."""
 
+from collections.abc import Mapping
 from typing import Self
 
 from pydantic import Field, model_validator
 
+from src.common.s3 import normalize_s3_prefix
 from src.config.schemas._validators import validate_non_empty_mapping_keys
 from src.config.schemas.base import BaseConfig
 from src.config.schemas.pipeline.indicators import DomainIndicatorConfig
@@ -12,9 +14,10 @@ from src.config.schemas.pipeline.schemas import SchemaPolicyConfig
 from src.config.schemas.pipeline.sources import SourceEndpointConfig
 from src.config.schemas.pipeline.workflows import (
     BronzeWorkflowConfig,
+    GoldDataMartWorkflowConfig,
     GoldWorkflowConfig,
-    SilverWorkflowConfig,
     WorkflowConfig,
+    _DownstreamWorkflowConfig,
 )
 
 
@@ -68,7 +71,7 @@ class PipelineConfig(BaseConfig):
                 f"소스와 스키마의 공급자(provider)가 일치하지 않습니다: {', '.join(provider_mismatches)}"
             )
 
-        # 3. 워크플로우 계층별 selector.sources 및 다중/단일 상류 DAG 계층·데이터셋 일치 검증
+        # 3. 워크플로우 계층별 selector.sources 및 하류 DAG 계층·데이터셋·서브경로 일치 검증
         for workflow_id, workflow in self.workflows.items():
             if isinstance(workflow, BronzeWorkflowConfig) and workflow.selector.sources is not None:
                 unknown_sources = [s for s in workflow.selector.sources if s not in self.sources]
@@ -76,30 +79,8 @@ class PipelineConfig(BaseConfig):
                     raise ValueError(
                         f"워크플로우 '{workflow_id}'가 미정의 소스를 참조합니다: {unknown_sources}"
                     )
-            elif isinstance(workflow, (SilverWorkflowConfig, GoldWorkflowConfig)):
-                if workflow.source_dataset == workflow.target_dataset:
-                    raise ValueError(
-                        f"워크플로우 '{workflow_id}'의 source_dataset과 target_dataset은 "
-                        f"동일할 수 없습니다: '{workflow.source_dataset}'"
-                    )
-                for upstream_id in workflow.resolved_upstreams():
-                    upstream_wf = self.workflows.get(upstream_id)
-                    if upstream_wf is None:
-                        raise ValueError(
-                            f"워크플로우 '{workflow_id}'의 upstream '{upstream_id}'이 존재하지 않습니다."
-                        )
-                    expected_layer = workflow.expected_upstream_layer
-                    if upstream_wf.layer != expected_layer:
-                        raise ValueError(
-                            f"워크플로우 '{workflow_id}'({workflow.layer})의 upstream '{upstream_id}'은 "
-                            f"'{expected_layer}' 계층이어야 합니다 (실제: '{upstream_wf.layer}')."
-                        )
-                    if workflow.source_dataset != upstream_wf.target_dataset:
-                        raise ValueError(
-                            f"워크플로우 '{workflow_id}'의 source_dataset('{workflow.source_dataset}')은 "
-                            f"upstream '{upstream_id}'의 target_dataset('{upstream_wf.target_dataset}')과 "
-                            f"일치해야 합니다."
-                        )
+            elif isinstance(workflow, _DownstreamWorkflowConfig):
+                _validate_downstream_workflow(workflow_id, workflow, self.workflows)
 
         return self
 
@@ -117,3 +98,60 @@ class PipelineConfig(BaseConfig):
         if updated_preproc is self.preprocessing:
             return self
         return self.model_copy(update={"preprocessing": updated_preproc})
+
+
+# ==============================================================================
+# Internal Helper Functions
+# ==============================================================================
+def _validate_downstream_workflow(
+    workflow_id: str,
+    workflow: _DownstreamWorkflowConfig,
+    workflows: Mapping[str, WorkflowConfig],
+) -> None:
+    """하류 워크플로우의 입출력 데이터셋 분리 및 상류 DAG 계층·데이터셋·서브경로 일치를 검증한다."""
+    # 1. Silver·Gold는 입출력 동일 데이터셋 금지(Gold Data Mart는 동일 버킷 내 서브경로 분리 허용)
+    if (
+        not isinstance(workflow, GoldDataMartWorkflowConfig)
+        and workflow.source_dataset == workflow.target_dataset
+    ):
+        raise ValueError(
+            f"워크플로우 '{workflow_id}'의 source_dataset과 target_dataset은 "
+            f"동일할 수 없습니다: '{workflow.source_dataset}'"
+        )
+
+    # 2. 상류 워크플로우 존재·기대 계층·target_dataset 일치 및 Data Mart 서브경로 일치 검증
+    source_subpath_norm = (
+        normalize_s3_prefix(workflow.source_subpath, allow_empty=True)
+        if isinstance(workflow, GoldDataMartWorkflowConfig)
+        else ""
+    )
+    for upstream_id in workflow.resolved_upstreams():
+        upstream_wf = workflows.get(upstream_id)
+        if upstream_wf is None:
+            raise ValueError(
+                f"워크플로우 '{workflow_id}'의 upstream '{upstream_id}'이 존재하지 않습니다."
+            )
+        expected_layer = workflow.expected_upstream_layer
+        if upstream_wf.layer != expected_layer:
+            raise ValueError(
+                f"워크플로우 '{workflow_id}'({workflow.layer})의 upstream '{upstream_id}'은 "
+                f"'{expected_layer}' 계층이어야 합니다 (실제: '{upstream_wf.layer}')."
+            )
+        if workflow.source_dataset != upstream_wf.target_dataset:
+            raise ValueError(
+                f"워크플로우 '{workflow_id}'의 source_dataset('{workflow.source_dataset}')은 "
+                f"upstream '{upstream_id}'의 target_dataset('{upstream_wf.target_dataset}')과 "
+                f"일치해야 합니다."
+            )
+        if not (
+            isinstance(workflow, GoldDataMartWorkflowConfig)
+            and isinstance(upstream_wf, GoldWorkflowConfig)
+        ):
+            continue
+        upstream_subpath_norm = normalize_s3_prefix(upstream_wf.target_subpath, allow_empty=True)
+        if source_subpath_norm != upstream_subpath_norm:
+            raise ValueError(
+                f"워크플로우 '{workflow_id}'의 source_subpath('{source_subpath_norm}')은 "
+                f"upstream '{upstream_id}'의 target_subpath('{upstream_subpath_norm}')과 "
+                f"일치해야 합니다."
+            )

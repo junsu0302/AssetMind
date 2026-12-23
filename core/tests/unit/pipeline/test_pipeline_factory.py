@@ -1,6 +1,7 @@
 """src.pipeline.pipeline_factory(resolve_workflow_jobs · create_pipeline 3계층 조립) 완전 격리 단위 테스트."""
 
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -9,6 +10,7 @@ from src.config.schemas.config import ConfigManager
 from src.config.schemas.pipeline import (
     BronzeWorkflowConfig,
     DomainIndicatorConfig,
+    GoldDataMartWorkflowConfig,
     GoldWorkflowConfig,
     PipelineConfig,
     PreprocessingConfig,
@@ -22,9 +24,11 @@ from src.config.secrets import KISSettings, S3Settings
 from src.exceptions import ConfigErrorCode, ConfigurationError
 from src.pipeline.bronze_pipeline import BronzePipeline
 from src.pipeline.controls.manifest import S3ManifestStore
+from src.pipeline.gold_data_mart_pipeline import GoldDataMartPipeline
 from src.pipeline.gold_pipeline import GoldPipeline
 from src.pipeline.pipeline_factory import create_pipeline, resolve_workflow_jobs
 from src.pipeline.silver_pipeline import SilverPipeline
+from src.preprocessor.preprocessor_service import PreprocessorService
 
 
 def _make_preprocessing_cfg() -> PreprocessingConfig:
@@ -845,3 +849,118 @@ def test_resolve_workflow_jobs_cross_checks_master_frequency_and_reports_source_
 
     assert list(matched_jobs) == ["kis_sp500_daily_aapl"]
     assert matched_jobs["kis_sp500_daily_aapl"].frequency == "D"
+
+
+def test_create_pipeline_wires_gold_data_mart_preprocessing_toggle_and_errors(
+    tmp_path: Path,
+) -> None:
+    # 준비 (Arrange) — project_root/"data"와 분리된 custom_data 루트 및 전처리 활성화/비활성화 2종 설정
+    custom_data_root = tmp_path / "custom_data"
+    meta_dir = custom_data_root / "metadata"
+    meta_dir.mkdir(parents=True)
+    (meta_dir / "exchanges.csv").write_text("exchange,kis_excd\nNASDAQ,NAS\n", encoding="utf-8")
+    equities_csv = meta_dir / "equities.csv"
+    equities_csv.write_text("ticker,exchange,status\nAAPL,NASDAQ,ACTIVE\n", encoding="utf-8")
+
+    base_pipeline_dict = _make_equity_pipeline_cfg(
+        asset_class="market",
+        instrument_type="index",
+    ).model_dump()
+    base_pipeline_dict["schemas"]["kis_equity"]["columns"]["clos"] = {
+        "name": "close",
+        "type": "float32",
+    }
+    base_pipeline_dict["workflows"]["gold_dm_prep_on"] = GoldDataMartWorkflowConfig(
+        description="data mart with preprocessing",
+        layer="gold_data_mart",
+        upstream="gold_sp500",
+        source_dataset="gold",
+        target_dataset="gold",
+        task_id="kospi_swing_20d",
+        preprocess_enabled=True,
+    ).model_dump()
+    base_pipeline_dict["workflows"]["gold_dm_prep_off"] = GoldDataMartWorkflowConfig(
+        description="data mart without preprocessing",
+        layer="gold_data_mart",
+        upstream="gold_sp500",
+        source_dataset="gold",
+        target_dataset="gold",
+        task_id="kospi_raw_20d",
+        preprocess_enabled=False,
+    ).model_dump()
+
+    cfg = ConfigManager.model_validate(
+        {
+            "env": "dev",
+            "global": {
+                "paths": {"data_root": str(custom_data_root)},
+                "storage": {
+                    "backends": {"s3": {"type": "s3", "region": "ap-northeast-2"}},
+                    "datasets": {
+                        "bronze": {
+                            "backend": "s3",
+                            "bucket_name": "b",
+                            "prefix": "bronze",
+                            "format": "json",
+                            "compression": "zstd",
+                        },
+                        "silver": {
+                            "backend": "s3",
+                            "bucket_name": "s",
+                            "prefix": "silver",
+                            "format": "parquet",
+                            "compression": "snappy",
+                            "partition_cols": ["year", "month"],
+                        },
+                        "gold": {
+                            "backend": "s3",
+                            "bucket_name": "g",
+                            "prefix": "gold",
+                            "format": "parquet",
+                            "compression": "snappy",
+                            "partition_cols": ["year", "month"],
+                        },
+                    },
+                },
+            },
+            "pipeline": base_pipeline_dict,
+        }
+    )
+    s3_settings = S3Settings(AWS_ACCESS_KEY_ID="ak", AWS_SECRET_ACCESS_KEY="sk")
+
+    # 실행 (Act) — 1) preprocess_enabled=True/False 조립 및 resolve_workflow_jobs 빈 맵 반환
+    assert cfg.pipeline is not None
+    dm_jobs = resolve_workflow_jobs(cfg.pipeline, "gold_dm_prep_on", project_root=tmp_path)
+    dm_on = create_pipeline("gold_dm_prep_on", cfg, s3_settings, project_root=tmp_path)
+    dm_off = create_pipeline("gold_dm_prep_off", cfg, s3_settings, project_root=tmp_path)
+
+    # 2) 카탈로그 CSV 누락 시 gold_data_mart 설정 오류 전파 및 미지원 워크플로우 유형 차단
+    equities_csv.unlink()
+    with pytest.raises(ConfigurationError) as exc_missing_csv:
+        create_pipeline("gold_dm_prep_on", cfg, s3_settings, project_root=tmp_path)
+
+    unsupported_pipeline = cfg.pipeline.model_copy(
+        update={"workflows": {**cfg.pipeline.workflows, "bad_wf": SimpleNamespace(layer="platinum")}}
+    )
+    unsupported_cfg = cfg.model_copy(update={"pipeline": unsupported_pipeline})
+    with pytest.raises(ConfigurationError) as exc_unsupported:
+        create_pipeline("bad_wf", unsupported_cfg, s3_settings, project_root=tmp_path)
+
+    # 검증 (Assert)
+    assert dm_jobs == {}
+    assert isinstance(dm_on, GoldDataMartPipeline)
+    assert isinstance(dm_on._preprocessor_service, PreprocessorService)
+    assert dm_on._source_raw_cols == {"kis_sp500_daily": frozenset({"trade_date", "close"})}
+    assert len(dm_on._catalog_entries) == 1
+    assert dm_on._catalog_entries[0]["job_id"] == "kis_sp500_daily_aapl"
+    assert set(dm_on._indicators) == {"global_spread", "cross_spread"}
+    assert isinstance(dm_on._gold_manifest_store, S3ManifestStore)
+    assert (dm_on._gold_manifest_store._bucket_name, dm_on._gold_manifest_store.prefix) == ("g", "gold")
+    assert dm_on._partition_cols == ("year", "month")
+
+    assert isinstance(dm_off, GoldDataMartPipeline)
+    assert dm_off._preprocessor_service is None
+
+    assert exc_missing_csv.value.error_code == ConfigErrorCode.FILE_NOT_FOUND
+    assert exc_unsupported.value.error_code == ConfigErrorCode.SCHEMA_VALIDATION
+    assert "지원하지 않는 파이프라인 워크플로우 유형" in str(exc_unsupported.value)

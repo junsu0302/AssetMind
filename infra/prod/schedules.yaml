@@ -41,7 +41,7 @@ schedules:
       publish_catalog: false
 
   - name: bronze-silver-global-gold-feature-store
-    description: "글로벌 시장(America/New_York 00:00) 일간 bronze_daily_global → silver_daily_global → gold_daily_feature_store → catalog 배치"
+    description: "글로벌 시장(America/New_York 00:00) 일간 bronze_daily_global → silver_daily_global → gold_daily_feature_store → gold_data_mart_kospi_swing_20d → catalog 배치"
     schedule_expression: "cron(0 0 * * ? *)"
     timezone: "America/New_York"
     enabled: true
@@ -51,6 +51,7 @@ schedules:
         - "bronze"
         - "silver"
         - "gold_feature_store"
+        - "gold_data_mart"
       group: "global"
       timezone: "America/New_York"
       publish_catalog: true

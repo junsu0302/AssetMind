@@ -13,7 +13,9 @@
 AssetMind는 오프라인 예측 모델링에서 그치지 않고 **데이터 무결성 → 과적합 통제 → 3단계 거버넌스 의사결정 → 자동 모의투자 운영 및 사후 오차 진단**까지 닫힌 피드백 루프(Feedback Loop)를 구축하는 것을 목표로 합니다.
 
 ### Current Baseline (구현 완료 — `core/`)
-- **Medallion ETL 파이프라인:** 4개 기관(KIS · ECOS · FRED · Upbit) 190개 시계열 수집, Bronze(JSONL+Zstd) · Silver(Parquet) · Gold 마트 적재, Pydantic v2 스키마 검증, 단위·통합 테스트 175건 통과
+- **메달리온(Medallion) ETL (Bronze→Silver):** 4개 기관(KIS·ECOS·FRED·Upbit) **354개 활성 시계열**(21 활성 소스) 수집·정규화 — Bronze 시장 격리 `JSONL+Zstd` → Silver 5대 도메인 롱 원장 `Parquet` · 이원 시점(Bi-temporal) `available_at`
+- **Gold 피처 스토어(Feature Store) · 데이터 마트(Data Mart):** 시세 66·거시 13·교차 38 → `kospi_swing_20d` 마트 — 인과 전처리(Causal Preprocessing), `features` 8,928피처 · `targets` 소급 확정 타겟 · `masks` 경량 진단
+- **AWS 경량 서버리스 배치 & 검증 (4계층 · 8 워크플로우):** EventBridge 3종 · Lambda `arm64` · S3 조건부 락 · 온라인 컬럼 프루닝(Column Pruning) 카탈로그, Pydantic v2 스키마 검증, 테스트 **401건 통과**(단위 372·통합 29)
 - **피처 · 모델링 · XAI 검증:** 10단계 통계 피처 선별, 8종 ML/DL 벤치마크(Walk-Forward CV · 수축 샤프 비율(Deflated Sharpe Ratio, DSR) · Purged 블록 부트스트랩), 샤플리 가산 설명(SHapley Additive exPlanations, SHAP) 가산성 검증 및 방어형 거버넌스 오프라인 백테스트
 
 ### Target Expansion (진행 중 · 예정)
@@ -28,8 +30,8 @@ AssetMind는 오프라인 예측 모델링에서 그치지 않고 **데이터 �
 ```mermaid
 flowchart LR
     subgraph Current["Current Core (Implemented)"]
-        A["External APIs (KIS · ECOS · FRED · Upbit)"] --> B["EventBridge Scheduler · AWS Lambda (arm64)"]
-        B --> B2["Medallion ETL → AWS S3 (Bronze · Silver · Gold)"]
+        A["External APIs (KIS · ECOS · FRED · Upbit · 354 Series)"] --> B["EventBridge (3 Schedules) · AWS Lambda (arm64) · S3 Lock"]
+        B --> B2["4-Layer Medallion ETL → AWS S3 (Bronze · Silver · Feature Store · Data Mart)"]
         B2 --> C["Feature · 8-Model ML/DL · SHAP · Offline Backtest"]
     end
 
@@ -49,6 +51,19 @@ flowchart LR
     E --> H
     G -. "Defensive Override" .-> D
 ```
+
+### Architecture & Design Docs
+
+| 문서 | 구분 | 핵심 범위 |
+| :--- | :---: | :--- |
+| [`docs/architecture/data_pipeline.md`](docs/architecture/data_pipeline.md) | 전체 구조 | 데이터 파이프라인 구조 및 실행 인프라 — CLI · Lambda `arm64` · S3 조건부 락 · EventBridge 3스케줄 |
+| [`docs/architecture/data_flow.md`](docs/architecture/data_flow.md) | 전체 구조 | 종단간 데이터 흐름 · S3 스키마·PK 매트릭스 · 이원 시점·시점 정합성(Point-in-Time, PIT) 선행 편향(Look-ahead Bias) 차단 |
+| [`docs/architecture/bronze.md`](docs/architecture/bronze.md) | 계층 상세 | 4개 API 수집 · 인증 · 청크/오버랩 · 시장 격리 Zstd 번들 · 매니페스트 적재 |
+| [`docs/architecture/silver.md`](docs/architecture/silver.md) | 계층 상세 | Bronze 게이트 · 단건 변환 · 5대 도메인 롱 원장 · 구조 품질 · Silver 카탈로그 |
+| [`docs/architecture/gold.md`](docs/architecture/gold.md) | 계층 상세 | 피처 스토어 66/13/38 · 데이터 마트 `kospi_swing_20d` · 인과 전처리 고속 경로(Fast-Path) · 온라인 프루닝 카탈로그 |
+
+- **의사결정 · 근본 원인 분석(Root Cause Analysis, RCA) 로그 (`docs/decisions/`):** [5대 도메인 아키텍처](docs/decisions/medallion_five_domain_architecture.md) · [이원 시점 무결성](docs/decisions/etl_pit_integrity.md) · [인과 전처리](docs/decisions/preprocess_causality.md) · [4대 API 확장·카탈로그](docs/decisions/four_api_data_enrichment.md) · [AWS 경량 배치](docs/decisions/aws_lightweight_batch.md) · [Gold 데이터 마트](docs/decisions/gold_data_mart.md)
+- **운영 · 메타데이터 가이드:** [인프라 · CLI · AWS 배포 (`infra/README.md`)](infra/README.md) · [제3정규형(Third Normal Form, 3NF) 증권 마스터 · 심볼로지 (`data/metadata/README.md`)](data/metadata/README.md)
 
 ---
 
@@ -99,5 +114,5 @@ poetry run pytest core/tests -m "not slow" --cov=src --cov-report=term-missing
 코드 변경의 근거와 검증 결과를 투명하게 추적하기 위해 아래 흐름으로 문서를 운영합니다.
 
 1. **릴리즈 · 스프린트 등록:** 착수 시 `[Release]` 및 `[Sprint]` Discussion을 등록해 목표와 완료 조건(DoD)을 고정합니다.
-2. **이슈 기반 개발 및 핵심 근거 선별 기록:** 기능(`Task`) 또는 장애(`Incident`) 이슈 단위로 개발하되, 구조적 트레이드오프는 **`[Decision]`(아키텍처 의사결정 기록(Architecture Decision Record, ADR))**, 정량 성능·가설 검증은 **`[Experiment]`**, 장애·누수 해결은 **`[Troubleshooting]`(근본 원인 분석(Root Cause Analysis, RCA))**으로 선별 기록합니다.
+2. **이슈 기반 개발 및 핵심 근거 선별 기록:** 기능(`Task`) 또는 장애(`Incident`) 이슈 단위로 개발하되, 구조적 트레이드오프는 **`[Decision]`(아키텍처 의사결정 기록(Architecture Decision Record, ADR))**, 정량 성능·가설 검증은 **`[Experiment]`**, 장애·누수 해결은 **`[Troubleshooting]`(RCA)**로 선별 기록합니다.
 3. **PR 종합 및 로드맵 연동:** PR 본문에 관련 Discussion 링크와 검증 내역을 종합하고, 병합된 PR 링크를 해당 `[Sprint]` Discussion 댓글과 본 `README.md` 로드맵 표에 연결합니다.

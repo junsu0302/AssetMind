@@ -14,6 +14,7 @@ import pytest
 from src.cli import __main__ as cli_main
 from src.cli import etl as etl_module
 from src.cli.etl import (
+    ETL_LAYERS,
     EtlStep,
     execute_etl_request,
     plan_etl_steps,
@@ -624,3 +625,122 @@ def test_cli_main_isolates_stdout_to_pure_single_line_json_and_masks_errors(
     assert "[ERROR] RuntimeError:" in out_err.err
     assert "***MASKED***" in out_err.err
     assert "plain-secret-abc123" not in out_err.err
+
+
+def test_plan_etl_steps_gold_data_mart_topology_dynamic_expansion_and_timezone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 준비 (Arrange) — 서울(2026-04-16)과 뉴욕(2026-04-15) 날짜가 갈리는 UTC 시각 및 타입 보유 워크플로우 맵
+    split_utc = datetime.datetime(2026, 4, 15, 20, 0, tzinfo=datetime.UTC)
+    typed_workflows_multi = {
+        "bronze_daily_global": SimpleNamespace(layer="bronze"),
+        "silver_daily_global": SimpleNamespace(layer="silver"),
+        "gold_daily_feature_store": SimpleNamespace(layer="gold"),
+        "gold_dm_z_kosdaq_5d": SimpleNamespace(layer="gold_data_mart"),
+        "gold_dm_a_kospi_20d": SimpleNamespace(layer="gold_data_mart"),
+    }
+    typed_workflows_no_dm = {
+        "bronze_daily_global": SimpleNamespace(layer="bronze"),
+        "silver_daily_global": SimpleNamespace(layer="silver"),
+        "gold_daily_feature_store": SimpleNamespace(layer="gold"),
+    }
+
+    # 실행 (Act) — 1) 4계층 역순 입력 위상 정렬(기본 폴백) 및 다중 Data Mart 선언 순서 동적 전개(run · backfill)
+    topo_default = plan_etl_steps(
+        "run",
+        layers="gold_data_mart, gold_feature_store, silver, bronze",
+        group="global",
+        date="20260415",
+    )
+    multi_run = plan_etl_steps(
+        "run",
+        layers="gold_feature_store,gold_data_mart",
+        group="all",
+        available_workflows=typed_workflows_multi,
+        now_utc=split_utc,
+    )
+    multi_backfill = plan_etl_steps(
+        "backfill",
+        layers="gold_data_mart,gold_feature_store",
+        start_date="20260401",
+        end_date="20260410",
+        available_workflows=typed_workflows_multi,
+    )
+
+    # 2) gold_data_mart 단독·결합 America/New_York D-1 vs 비-Gold 혼합 그룹 타임존 해석
+    dm_only_run = plan_etl_steps(
+        "run",
+        layers="gold_data_mart",
+        group="all",
+        now_utc=split_utc,
+    )
+    mixed_asia_run = plan_etl_steps(
+        "run",
+        layers="silver,gold_data_mart",
+        group="asia",
+        now_utc=split_utc,
+    )
+
+    # 3) 등록된 gold_data_mart 워크플로우 0건 시 run · backfill 모두 즉시 Fail-Fast
+    with pytest.raises(ConfigurationError) as exc_zero_run:
+        plan_etl_steps(
+            "run",
+            layers="gold_data_mart",
+            date="20260415",
+            available_workflows=typed_workflows_no_dm,
+        )
+    with pytest.raises(ConfigurationError) as exc_zero_backfill:
+        plan_etl_steps(
+            "backfill",
+            layers="gold_data_mart",
+            start_date="20260401",
+            end_date="20260410",
+            available_workflows=typed_workflows_no_dm,
+        )
+
+    # 4) execute_etl_request dry_run에서 다중 gold_data_mart 동적 전개 연동 확인
+    monkeypatch.setattr(
+        etl_module,
+        "load_config",
+        lambda domains=None: _make_stub_config(workflows=typed_workflows_multi),
+    )
+    dry_dm = execute_etl_request(
+        {"action": "run", "layers": "gold_data_mart", "dry_run": True},
+        now_utc=split_utc,
+    )
+
+    # 검증 (Assert)
+    assert ETL_LAYERS == ("bronze", "silver", "gold_feature_store", "gold_data_mart")
+    assert [s.target for s in topo_default] == [
+        "bronze_daily_global",
+        "silver_daily_global",
+        "gold_daily_feature_store",
+        "gold_data_mart_kospi_swing_20d",
+    ]
+    assert [(s.target, s.execution_date) for s in multi_run] == [
+        ("gold_daily_feature_store", "20260414"),
+        ("gold_dm_z_kosdaq_5d", "20260414"),
+        ("gold_dm_a_kospi_20d", "20260414"),
+    ]
+    assert [(s.target, s.extract_mode, s.start_date, s.end_date) for s in multi_backfill] == [
+        ("gold_daily_feature_store", EXTRACT_MODE_RANGE, "20260401", "20260410"),
+        ("gold_dm_z_kosdaq_5d", EXTRACT_MODE_RANGE, "20260401", "20260410"),
+        ("gold_dm_a_kospi_20d", EXTRACT_MODE_RANGE, "20260401", "20260410"),
+    ]
+    assert dm_only_run == [
+        EtlStep(
+            kind="workflow",
+            target="gold_data_mart_kospi_swing_20d",
+            extract_mode=EXTRACT_MODE_TODAY,
+            execution_date="20260414",
+        )
+    ]
+    assert [(s.target, s.execution_date) for s in mixed_asia_run] == [
+        ("silver_daily_asia", "20260415"),
+        ("gold_data_mart_kospi_swing_20d", "20260415"),
+    ]
+    assert exc_zero_run.value.error_code == ConfigErrorCode.SCHEMA_VALIDATION
+    assert exc_zero_run.value.details.get("key_name") == "layers"
+    assert exc_zero_backfill.value.error_code == ConfigErrorCode.SCHEMA_VALIDATION
+    assert [s["target"] for s in dry_dm["steps"]] == ["gold_dm_z_kosdaq_5d", "gold_dm_a_kospi_20d"]
+    assert all(s["execution_date"] == "20260414" for s in dry_dm["steps"])

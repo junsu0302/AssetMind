@@ -30,9 +30,9 @@ from src.config.schemas.config import ConfigManager
 from src.config.schemas.pipeline import BronzeWorkflowConfig
 from src.feature.store.cross_domain_features import CROSS_DOMAIN_OUTPUT_COLS
 from src.feature.store.panel_features import (
-    MACRO_PANEL_FEATURE_COLS,
+    MACRO_MODEL_FEATURE_COLS,
     MACRO_PANEL_OUTPUT_COLS,
-    OHLCV_PANEL_FEATURE_COLS,
+    OHLCV_MODEL_FEATURE_COLS,
     OHLCV_PANEL_OUTPUT_COLS,
 )
 from src.loader.loader_service import LoaderService
@@ -906,7 +906,7 @@ def test_medallion_bronze_to_silver_to_gold_feature_store_real_wiring(
             assert silver_manifest.status == MANIFEST_SILVER_SUCCESS
             assert silver_manifest.invalid_quality_rows == 0
 
-    derived_feature_names = set(OHLCV_PANEL_FEATURE_COLS) | set(MACRO_PANEL_FEATURE_COLS)
+    derived_feature_names = set(OHLCV_MODEL_FEATURE_COLS) | set(MACRO_MODEL_FEATURE_COLS)
     for key in expected_silver_parquets:
         silver_df = fake_s3.read_parquet(silver_bucket, key)
         assert "available_at" in silver_df.columns
@@ -991,9 +991,9 @@ def test_medallion_bronze_to_silver_to_gold_feature_store_real_wiring(
 
     for ohlcv_domain in ("market", "commodity", "crypto", "equity"):
         assert list(gold_accumulated[ohlcv_domain].columns) == list(OHLCV_PANEL_OUTPUT_COLS)
-        assert len(gold_accumulated[ohlcv_domain].columns) == 23
+        assert len(gold_accumulated[ohlcv_domain].columns) == 66
     assert list(gold_accumulated["macro"].columns) == list(MACRO_PANEL_OUTPUT_COLS)
-    assert len(gold_accumulated["macro"].columns) == 9
+    assert len(gold_accumulated["macro"].columns) == 13
     assert list(gold_accumulated["cross_domain"].columns) == list(CROSS_DOMAIN_OUTPUT_COLS)
     assert len(gold_accumulated["cross_domain"].columns) == 5
 

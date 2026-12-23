@@ -13,6 +13,7 @@ import pytest
 from src.config.schemas.pipeline.indicators import DomainIndicatorConfig
 from src.feature.store.cross_domain_features import (
     CROSS_DOMAIN_OUTPUT_COLS,
+    INVESTOR_FLOW_CUM_SPECS,
     compute_cross_domain_features,
 )
 
@@ -271,13 +272,17 @@ def test_rate_spread_change_and_korea_us_momentum_primary_fallback_and_skip() ->
     fed_primary = 5.0 - 0.05 * idx
     fed_fallback = 4.5 + 0.01 * idx
 
-    # 한국·미국 단독 개장일(비겹침 날짜)을 1일씩 삽입해 공통 거래일 선행 정렬(common_idx) vs outer 차감을 구분
+    # 한국·미국 단독 개장일(비겹침 날짜) 1일씩 + 미국 국채 중간 공휴일 결측(NaN) 1일 삽입(유효 관측치 기준 20일 차분 연속성 검증)
     kr_only_date = pd.Timestamp("2025-01-11")
     us_only_date = pd.Timestamp("2025-01-18")
+    us_holiday_nan_date = pd.Timestamp("2025-01-19")
     macro_primary = pd.DataFrame(
         {
             "trade_date": (
-                list(dates) * 2
+                list(dates)
+                + [us_holiday_nan_date]
+                + list(dates)
+                + [us_holiday_nan_date]
                 + list(dates)
                 + [kr_only_date]
                 + list(dates)
@@ -285,14 +290,14 @@ def test_rate_spread_change_and_korea_us_momentum_primary_fallback_and_skip() ->
                 + list(dates)
             ),
             "job_id": (
-                ["fred_us_treasury_10y_daily"] * 23
-                + ["fred_us_treasury_2y_daily"] * 23
+                ["fred_us_treasury_10y_daily"] * 24
+                + ["fred_us_treasury_2y_daily"] * 24
                 + ["ecos_bok_base_rate_daily"] * 24
                 + ["fred_us_base_rate_daily"] * 24
                 + ["fred_us_base_rate"] * 23
             ),
             "value": np.concatenate(
-                [us_10y, us_2y, bok, [99.0], fed_primary, [99.0], fed_fallback]
+                [us_10y, [np.nan], us_2y, [4.25], bok, [99.0], fed_primary, [99.0], fed_fallback]
             ),
         }
     )
@@ -325,6 +330,7 @@ def test_rate_spread_change_and_korea_us_momentum_primary_fallback_and_skip() ->
     assert set(out_primary.loc[out_primary["feature_id"] == "us_yield_spread_change_20d", "category"]) == {
         "yield_spread"
     }
+    assert us_holiday_nan_date not in us_chg.index  # 중간 공휴일 NaN 제거 후 유효 관측치 기준 20일 차분 연속성 보존
     assert list(us_chg.index) == list(dates[20:])
     np.testing.assert_allclose(us_chg.to_numpy(), us_spread[20:] - us_spread[:3])
 
@@ -690,6 +696,17 @@ def test_cross_domain_causal_asof_alignment_for_cross_timezone_markets_and_zero_
                     "available_at": [pd.Timestamp("2025-01-23 06:00:00")],
                 }
             ),
+            # trade_date 순서(01-16 < 01-17 < 01-20)와 available_at 순서(01-18 < 01-21 < 01-22)가 역전된 지연/수정 공표 우항
+            pd.DataFrame(
+                {
+                    "trade_date": pd.to_datetime(["2025-01-16", "2025-01-17", "2025-01-20"]),
+                    "job_id": ["fred_out_of_order_avail"] * 3,
+                    "value": [10.0, 20.0, 30.0],
+                    "available_at": pd.to_datetime(
+                        ["2025-01-21 06:00:00", "2025-01-18 06:00:00", "2025-01-22 06:00:00"]
+                    ),
+                }
+            ),
             pd.DataFrame(
                 {
                     "trade_date": rate_dates,
@@ -781,6 +798,14 @@ def test_cross_domain_causal_asof_alignment_for_cross_timezone_markets_and_zero_
             right_job="fred_late_only",
             right_col="value",
         ),
+        "kr_vs_out_of_order_avail_us": _make_indicator(
+            category="yield_spread",
+            operation="spread",
+            left_job="ecos_kr_10y",
+            left_col="value",
+            right_job="fred_out_of_order_avail",
+            right_col="value",
+        ),
     }
 
     # 독립 손계산 오라클
@@ -796,6 +821,13 @@ def test_cross_domain_causal_asof_alignment_for_cross_timezone_markets_and_zero_
         3.25 - 2.00,  # 01-20 16:00 == right 01-17(avail 01-20 16:00)
         3.30 - 3.00,  # 01-21 16:00 == right 01-20(avail 01-21 16:00)
         3.35 - 4.00,  # 01-22 16:00 == right 01-21(avail 01-22 16:00)
+    ]
+    # available_at 정렬 후 [(01-18 06:00, 20.0), (01-21 06:00, 10.0), (01-22 06:00, 30.0)] 기준 엄격 인과 매핑
+    exp_ooo_dates = pd.to_datetime(["2025-01-20", "2025-01-21", "2025-01-22"])
+    exp_ooo_vals = [
+        3.25 - 20.0,  # 01-20 16:00 -> avail 01-18 06:00 (20.0)
+        3.30 - 10.0,  # 01-21 16:00 -> avail 01-21 06:00 (10.0, trade_date=01-16 지연 공표)
+        3.35 - 30.0,  # 01-22 16:00 -> avail 01-22 06:00 (30.0)
     ]
     causal_rate_spread = np.array([bok_vals[i] - fed_vals[i - 1] for i in range(1, 24)])
     exp_rate_mom = causal_rate_spread[20:] - causal_rate_spread[:3]
@@ -834,6 +866,13 @@ def test_cross_domain_causal_asof_alignment_for_cross_timezone_markets_and_zero_
     assert shocked_kr_us.loc[pd.Timestamp("2025-01-22")] == pytest.approx(3.35 - 500.0)
     assert "kr_vs_all_nan_us" not in set(out["feature_id"])
     assert "kr_vs_late_us" not in set(out["feature_id"])
+
+    # trade_date vs available_at 역전 우항: np.argsort 기반 값 동반 재배열 인과 매핑 오라클 검증
+    ooo_spread = _extract_feature_series(out, "kr_vs_out_of_order_avail_us")
+    ooo_avail = _extract_feature_avail(out, "kr_vs_out_of_order_avail_us")
+    assert list(ooo_spread.index) == list(exp_ooo_dates)
+    np.testing.assert_allclose(ooo_spread.to_numpy(), exp_ooo_vals)
+    assert list(ooo_avail) == [d + pd.Timedelta(hours=16) for d in exp_ooo_dates]
 
     # 2) korea_us_rate_diff_momentum_20d 엄격 인과 asof 손계산·반사실 불변·available_at 전파
     rate_mom = _extract_feature_series(out, "korea_us_rate_diff_momentum_20d")
@@ -1107,3 +1146,195 @@ def test_cross_domain_calendar_axis_three_tier_priority() -> None:
             cal_df["trade_date"].reset_index(drop=True),
             check_names=False,
         )
+
+
+# ==============================================================================
+# 10. 국내 투자자별 수급 누적 12종(5일·20일) 손계산 · 음수 보존 · 결측 비리셋 · 경계
+# ==============================================================================
+def test_investor_flow_cumulative_12_features_hand_calc_missing_gap_avail_and_edge_cases() -> None:
+    # 준비 (Arrange) — 수급 원천 6종(중간 결측 NaN/Inf 및 음수 순매도 포함) + 길이 미달 경계 2종 + 반사실 충격
+    dates_23 = pd.bdate_range("2025-03-03", periods=23)
+    # 대표 원천(kis_flow_kospi_foreign_daily): 23일 중 idx 3(NaN), idx 11(inf) 결측 -> 유효 관측 21개, 음수 순매도 다수 포함
+    foreign_raw: list[float] = [
+        -120.0,
+        -80.0,
+        50.0,
+        np.nan,
+        -200.0,
+        -50.0,
+        30.0,
+        -40.0,
+        -60.0,
+        10.0,
+        -90.0,
+        np.inf,
+        20.0,
+        -15.0,
+        -25.0,
+        40.0,
+        -35.0,
+        -10.0,
+        -45.0,
+        25.0,
+        -55.0,
+        -30.0,
+        60.0,
+    ]
+    valid_mask = [math.isfinite(x) for x in foreign_raw]
+    valid_dates = [d for d, ok in zip(dates_23, valid_mask, strict=True) if ok]
+    valid_vals = np.array([x for x, ok in zip(foreign_raw, valid_mask, strict=True) if ok], dtype=np.float64)
+
+    # 독립 손계산 오라클: 유효 관측치(21개) 기준 5일·20일 누적합
+    exp_cum5_dates = valid_dates[4:]
+    exp_cum5_vals = np.array([float(np.sum(valid_vals[i - 4 : i + 1])) for i in range(4, len(valid_vals))])
+    exp_cum20_dates = valid_dates[19:]
+    exp_cum20_vals = np.array([float(np.sum(valid_vals[i - 19 : i + 1])) for i in range(19, len(valid_vals))])
+
+    # 나머지 5개 수급 원천(각 21거래일) 구성 — 일부는 available_at 생략해 trade_date 자정 폴백도 동시 검증
+    other_source_specs = (
+        ("kis_flow_kospi_institution_daily", "flow_kospi_institution_cum_5d", "flow_kospi_institution_cum_20d"),
+        ("kis_flow_kospi_individual_daily", "flow_kospi_individual_cum_5d", "flow_kospi_individual_cum_20d"),
+        ("kis_flow_kosdaq_foreign_daily", "flow_kosdaq_foreign_cum_5d", "flow_kosdaq_foreign_cum_20d"),
+        ("kis_flow_kosdaq_institution_daily", "flow_kosdaq_institution_cum_5d", "flow_kosdaq_institution_cum_20d"),
+        ("kis_flow_kosdaq_individual_daily", "flow_kosdaq_individual_cum_5d", "flow_kosdaq_individual_cum_20d"),
+    )
+    flow_parts = [
+        pd.DataFrame(
+            {
+                "trade_date": dates_23,
+                "job_id": ["kis_flow_kospi_foreign_daily"] * len(dates_23),
+                "value": foreign_raw,
+                "available_at": [d + pd.Timedelta(hours=16) for d in dates_23],
+            }
+        )
+    ]
+    other_expected_finals: dict[str, tuple[int, float]] = {}
+    for idx_src, (job_id, feat_5d, feat_20d) in enumerate(other_source_specs, start=1):
+        sign = -1.0 if idx_src % 2 == 1 else 1.0
+        vals = sign * (10.0 * idx_src + np.arange(21, dtype=np.float64))
+        other_expected_finals[feat_5d] = (17, float(np.sum(vals[-5:])))
+        other_expected_finals[feat_20d] = (2, float(np.sum(vals[-20:])))
+        frame_data: dict[str, object] = {
+            "trade_date": dates_23[:21],
+            "job_id": [job_id] * 21,
+            "value": vals,
+        }
+        if idx_src <= 3:
+            frame_data["available_at"] = [d + pd.Timedelta(hours=16) for d in dates_23[:21]]
+        flow_parts.append(pd.DataFrame(frame_data))
+
+    full_market_df = pd.concat(flow_parts, ignore_index=True)
+    backup = full_market_df.copy(deep=True)
+
+    # 경계 4종(len < window 등호 경계 4/5 및 19/20 완전 검증)
+    exact_5_vals = np.array([-10.0, 5.0, -20.0, 15.0, -30.0], dtype=np.float64)
+    exact_5_df = pd.DataFrame(
+        {
+            "trade_date": dates_23[:5],
+            "job_id": ["kis_flow_kospi_foreign_daily"] * 5,
+            "value": exact_5_vals,
+        }
+    )
+    exact_20_vals = -np.arange(1, 21, dtype=np.float64)
+    exact_20_df = pd.DataFrame(
+        {
+            "trade_date": dates_23[:20],
+            "job_id": ["kis_flow_kospi_foreign_daily"] * 20,
+            "value": exact_20_vals,
+        }
+    )
+    short_19_df = pd.DataFrame(
+        {
+            "trade_date": dates_23[:19],
+            "job_id": ["kis_flow_kospi_foreign_daily"] * 19,
+            "value": np.full(19, -10.0),
+        }
+    )
+    too_short_df = pd.DataFrame(
+        {
+            "trade_date": dates_23[:7],
+            "job_id": ["kis_flow_kospi_foreign_daily"] * 7,
+            "value": [10.0, np.nan, -5.0, np.nan, 20.0, np.nan, -15.0],
+        }
+    )
+
+    # 반사실 충격: 마지막 날(dates_23[-1]) 외국인 수급을 극단값으로 변조
+    shocked_df = full_market_df.copy(deep=True)
+    shocked_df.loc[
+        (shocked_df["job_id"] == "kis_flow_kospi_foreign_daily")
+        & (shocked_df["trade_date"] == dates_23[-1]),
+        "value",
+    ] = 1_000_000.0
+
+    # 실행 (Act)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        out = compute_cross_domain_features({"market": full_market_df})
+        exact_5_out = compute_cross_domain_features({"market": exact_5_df})
+        exact_20_out = compute_cross_domain_features({"market": exact_20_df})
+        short_19_out = compute_cross_domain_features({"market": short_19_df})
+        too_short_out = compute_cross_domain_features({"market": too_short_df})
+        shocked_out = compute_cross_domain_features({"market": shocked_df})
+
+    # 검증 (Assert) — 입력 불변, 12종 전체 스키마/카테고리, 손계산·음수 보존·결측 비리셋·available_at·경계·인과성
+    pd.testing.assert_frame_equal(full_market_df, backup)
+    expected_flow_ids = {spec[0] for spec in INVESTOR_FLOW_CUM_SPECS}
+    flow_rows = out.loc[out["category"] == "investor_flow"]
+    assert set(flow_rows["feature_id"]) == expected_flow_ids
+    assert len(expected_flow_ids) == 12
+
+    cum5 = _extract_feature_series(out, "flow_kospi_foreign_cum_5d")
+    cum20 = _extract_feature_series(out, "flow_kospi_foreign_cum_20d")
+    # 중간 결측일(idx 3, 11)은 출력에 미포함되며, 롤링 리셋 없이 유한 관측 기준 누적합 일치
+    assert dates_23[3] not in cum5.index and dates_23[11] not in cum5.index
+    assert list(cum5.index) == list(exp_cum5_dates)
+    np.testing.assert_allclose(cum5.to_numpy(), exp_cum5_vals, rtol=1e-12)
+    assert list(cum20.index) == list(exp_cum20_dates)
+    np.testing.assert_allclose(cum20.to_numpy(), exp_cum20_vals, rtol=1e-12)
+    # 음수 순매도 누적합 보존 검증
+    assert cum5.iloc[0] == pytest.approx(-400.0)
+    assert cum20.iloc[0] < 0.0
+
+    # available_at KST 16:00 전파 및 미보유 원천 trade_date 자정 폴백 검증
+    assert list(_extract_feature_avail(out, "flow_kospi_foreign_cum_5d")) == [
+        d + pd.Timedelta(hours=16) for d in exp_cum5_dates
+    ]
+    assert list(_extract_feature_avail(out, "flow_kospi_foreign_cum_20d")) == [
+        d + pd.Timedelta(hours=16) for d in exp_cum20_dates
+    ]
+    fallback_avail = _extract_feature_avail(out, "flow_kosdaq_individual_cum_5d")
+    assert list(fallback_avail) == list(fallback_avail.index)
+
+    # 나머지 5개 수급 원천(10개 파생 피처) 최종 시점 손계산 누적합·행 수·부호 직접 단언
+    for feat_id, (exp_len, exp_last_val) in other_expected_finals.items():
+        feat_series = _extract_feature_series(out, feat_id)
+        assert len(feat_series) == exp_len, feat_id
+        assert feat_series.iloc[-1] == pytest.approx(exp_last_val, rel=1e-12), feat_id
+        assert (feat_series.iloc[-1] < 0.0) == (exp_last_val < 0.0), feat_id
+
+    # 등호 경계(유효 5행 vs 4행, 유효 20행 vs 19행) 검증
+    exact_5_cum5 = _extract_feature_series(exact_5_out, "flow_kospi_foreign_cum_5d")
+    assert len(exact_5_cum5) == 1
+    assert exact_5_cum5.iloc[0] == pytest.approx(float(np.sum(exact_5_vals)), rel=1e-12)
+    assert "flow_kospi_foreign_cum_20d" not in set(exact_5_out["feature_id"])
+
+    exact_20_cum5 = _extract_feature_series(exact_20_out, "flow_kospi_foreign_cum_5d")
+    exact_20_cum20 = _extract_feature_series(exact_20_out, "flow_kospi_foreign_cum_20d")
+    assert len(exact_20_cum5) == 16
+    assert exact_20_cum5.iloc[-1] == pytest.approx(float(np.sum(exact_20_vals[-5:])), rel=1e-12)
+    assert len(exact_20_cum20) == 1
+    assert exact_20_cum20.iloc[0] == pytest.approx(float(np.sum(exact_20_vals)), rel=1e-12)
+
+    short_19_ids = set(short_19_out["feature_id"])
+    assert "flow_kospi_foreign_cum_5d" in short_19_ids
+    assert "flow_kospi_foreign_cum_20d" not in short_19_ids
+    assert len(_extract_feature_series(short_19_out, "flow_kospi_foreign_cum_5d")) == 15
+    assert set(too_short_out.loc[too_short_out["category"] == "investor_flow", "feature_id"]) == set()
+
+    # 반사실 인과성: 마지막 거래일 충격이 이전 시점 누적합에 전혀 누수되지 않음
+    shocked_cum5 = _extract_feature_series(shocked_out, "flow_kospi_foreign_cum_5d")
+    shocked_cum20 = _extract_feature_series(shocked_out, "flow_kospi_foreign_cum_20d")
+    pd.testing.assert_series_equal(shocked_cum5.iloc[:-1], cum5.iloc[:-1])
+    pd.testing.assert_series_equal(shocked_cum20.iloc[:-1], cum20.iloc[:-1])
+    assert shocked_cum5.iloc[-1] > cum5.iloc[-1]
+    assert shocked_cum20.iloc[-1] > cum20.iloc[-1]

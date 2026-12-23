@@ -8,14 +8,18 @@ import pytest
 from pydantic import ValidationError
 
 from src.config.schemas import (
+    BoundedLevelAllowlistConfig,
     BronzeWorkflowConfig,
     ConfigManager,
     DatasetStorageConfig,
     GapThresholdsConfig,
     GlobalConfig,
+    GoldDataMartWorkflowConfig,
     GoldWorkflowConfig,
     IsolationForestParamsConfig,
     LoggingConfig,
+    MacroBoundedLevelConfig,
+    MarketBoundedLevelConfig,
     PathsConfig,
     PipelineConfig,
     PreprocessingConfig,
@@ -29,6 +33,8 @@ from src.config.schemas import (
     ZScoreParamsConfig,
 )
 from src.config.schemas.pipeline import DomainIndicatorConfig
+from src.config.schemas.pipeline import data_mart as data_mart_facade
+from src.config.schemas.pipeline import workflows as workflows_module
 from src.exceptions import ConfigErrorCode, ConfigurationError
 
 
@@ -1084,3 +1090,169 @@ def test_source_catalog_frequency_lag_columns_and_endpoint_chunk_overlap_contrac
     assert ep_overlap.chunk_overlap_days == 14
     assert exc_neg_overlap.value.errors()[0]["loc"] == ("chunk_overlap_days",)
     assert exc_neg_overlap.value.errors()[0]["type"] == "greater_than_equal"
+
+
+# ==============================================================================
+# 6. GoldDataMartWorkflowConfig · 서브경로 격리 · 유계 화이트리스트 · 파사드 · DAG 검증
+# ==============================================================================
+def test_gold_data_mart_workflow_schema_subpath_isolation_allowlist_and_facade_reexport() -> None:
+    # 준비 (Arrange) — GoldDataMartWorkflowConfig 기본/커스텀 페이로드 및 서브경로·task_id·화이트리스트 경계 입력
+    dm_base: dict[str, Any] = {
+        "description": "KOSPI 20d swing data mart",
+        "layer": "gold_data_mart",
+        "upstream": "gold_asia",
+        "source_dataset": "gold",
+        "target_dataset": "gold",
+        "task_id": "kospi_swing_20d",
+    }
+    gold_base: dict[str, Any] = {
+        "description": "gold feature store",
+        "layer": "gold",
+        "upstream": "silver_asia",
+        "source_dataset": "silver",
+        "target_dataset": "gold",
+    }
+
+    # 실행 (Act) — 1) 기본값·오버라이드·resolve_search_days 및 data_mart 파사드 동일 객체 확인
+    dm_default = GoldDataMartWorkflowConfig.model_validate(dm_base)
+    dm_custom = GoldDataMartWorkflowConfig.model_validate(
+        {
+            **dm_base,
+            "source_subpath": "/feature_store/",
+            "target_subpath": "/data_mart/v2/",
+            "domain_search_days": {"macro": 540, "market": 60},
+            "regime_window_days": 2,
+            "preprocess_enabled": False,
+            "bounded_level_allowlist": {
+                "market": {"canonical_keys": ["VIX", "USDKRW"]},
+                "macro": {
+                    "allowed_units": ["%"],
+                    "allowed_job_prefixes": ["ecos_bok_", "fred_us_treasury_"],
+                },
+            },
+        }
+    )
+
+    # 2) 유계 화이트리스트 공백·중복 차단 (MarketBoundedLevelConfig · MacroBoundedLevelConfig)
+    with pytest.raises(ValidationError, match="canonical_keys"):
+        MarketBoundedLevelConfig(canonical_keys=["VIX", "VIX"])
+    with pytest.raises(ValidationError, match="canonical_keys"):
+        MarketBoundedLevelConfig(canonical_keys=["   "])
+    with pytest.raises(ValidationError, match="allowed_units"):
+        MacroBoundedLevelConfig(allowed_units=["%", "%"])
+    with pytest.raises(ValidationError, match="allowed_job_prefixes"):
+        MacroBoundedLevelConfig(allowed_job_prefixes=["  "])
+
+    # 3) task_id 경로 세그먼트 보안 차단 (구분자/이탈 토큰 대표값 및 단독 '.')
+    for bad_task_id in ("a/b", "..", ".", "a\\b", "a\x00b"):
+        with pytest.raises(ValidationError, match="task_id"):
+            GoldDataMartWorkflowConfig.model_validate({**dm_base, "task_id": bad_task_id})
+
+    # 4) 서브경로 정규화·경로 이탈 차단(Gold 및 Data Mart 공용 _normalize_and_validate_subpath)
+    for bad_subpath in ("bad\\path", "bad\x00path", "///", "fs//sub", "fs/./sub", "fs/../secret"):
+        with pytest.raises(ValidationError):
+            GoldWorkflowConfig.model_validate({**gold_base, "target_subpath": bad_subpath})
+    with pytest.raises(ValidationError, match="source_subpath"):
+        GoldDataMartWorkflowConfig.model_validate({**dm_base, "source_subpath": "fs/../secret"})
+    with pytest.raises(ValidationError, match="target_subpath"):
+        GoldDataMartWorkflowConfig.model_validate({**dm_base, "target_subpath": "dm/../secret"})
+
+    # 5) 동일 서브경로 및 양방향 상호 프리픽스 중첩 차단 · 공통 접두사 형제 경로 양방향 허용
+    dm_sibling_fwd = GoldDataMartWorkflowConfig.model_validate(
+        {**dm_base, "source_subpath": "feature_store", "target_subpath": "feature_store_mart"}
+    )
+    dm_sibling_rev = GoldDataMartWorkflowConfig.model_validate(
+        {**dm_base, "source_subpath": "data_mart_src", "target_subpath": "data_mart"}
+    )
+    with pytest.raises(ValidationError, match="중첩될 수 없습니다"):
+        GoldDataMartWorkflowConfig.model_validate(
+            {**dm_base, "source_subpath": "/feature_store/", "target_subpath": "feature_store"}
+        )
+    with pytest.raises(ValidationError, match="중첩될 수 없습니다"):
+        GoldDataMartWorkflowConfig.model_validate(
+            {**dm_base, "source_subpath": "feature_store", "target_subpath": "feature_store/sub"}
+        )
+    with pytest.raises(ValidationError, match="중첩될 수 없습니다"):
+        GoldDataMartWorkflowConfig.model_validate(
+            {**dm_base, "source_subpath": "feature_store/sub", "target_subpath": "feature_store"}
+        )
+
+    # 6) regime_window_days 하한(ge=2) · lookback/search_days 정책 위반 차단
+    with pytest.raises(ValidationError) as exc_regime:
+        GoldDataMartWorkflowConfig.model_validate({**dm_base, "regime_window_days": 1})
+    with pytest.raises(ValidationError, match="max_search_days"):
+        GoldDataMartWorkflowConfig.model_validate(
+            {**dm_base, "lookback_trading_days": 90, "max_search_days": 89}
+        )
+    with pytest.raises(ValidationError, match="1 이상"):
+        GoldDataMartWorkflowConfig.model_validate({**dm_base, "domain_search_days": {"macro": 0}})
+
+    # 검증 (Assert)
+    assert dm_default.source_subpath == "feature_store"
+    assert dm_default.target_subpath == "data_mart"
+    assert dm_default.preprocess_enabled is True
+    assert dm_default.regime_window_days == 60
+    assert dm_default.resolve_search_days("macro") == 180
+    assert dm_custom.resolve_search_days("macro") == 540
+    assert dm_custom.resolve_search_days("market") == 60
+    assert dm_custom.resolve_search_days("crypto") == 180
+    assert dm_custom.preprocess_enabled is False
+    assert dm_custom.bounded_level_allowlist.market.canonical_keys == ["VIX", "USDKRW"]
+    assert dm_custom.bounded_level_allowlist.macro.allowed_units == ["%"]
+    assert (dm_sibling_fwd.source_subpath, dm_sibling_fwd.target_subpath) == (
+        "feature_store",
+        "feature_store_mart",
+    )
+    assert (dm_sibling_rev.source_subpath, dm_sibling_rev.target_subpath) == (
+        "data_mart_src",
+        "data_mart",
+    )
+    assert exc_regime.value.errors()[0]["loc"] == ("regime_window_days",)
+    assert exc_regime.value.errors()[0]["type"] == "greater_than_equal"
+
+    # data_mart.py 단방향 파사드 동일 객체(SSOT) 재노출 확인
+    assert data_mart_facade.GoldDataMartWorkflowConfig is workflows_module.GoldDataMartWorkflowConfig
+    assert data_mart_facade.BoundedLevelAllowlistConfig is BoundedLevelAllowlistConfig
+    assert data_mart_facade.MarketBoundedLevelConfig is MarketBoundedLevelConfig
+    assert data_mart_facade.MacroBoundedLevelConfig is MacroBoundedLevelConfig
+
+
+def test_pipeline_validates_gold_data_mart_dag_layer_and_subpath_continuity() -> None:
+    # 준비 (Arrange) — 동일 gold 버킷 내 서브경로 분리 정상 DAG + 서브경로 불일치·비-Gold 상류 위반 케이스
+    valid_payload = _make_pipeline_payload()
+    valid_payload["workflows"]["gold_dm_kospi"] = {
+        "description": "KOSPI 20d data mart",
+        "layer": "gold_data_mart",
+        "upstream": "gold_asia",
+        "source_dataset": "gold",
+        "target_dataset": "gold",
+        "task_id": "kospi_swing_20d",
+        "source_subpath": "/feature_store/",
+        "target_subpath": "data_mart",
+    }
+    subpath_mismatch = _make_pipeline_payload()
+    subpath_mismatch["workflows"]["gold_dm_kospi"] = {
+        **valid_payload["workflows"]["gold_dm_kospi"],
+        "source_subpath": "other_feature_store",
+    }
+    non_gold_upstream = _make_pipeline_payload()
+    non_gold_upstream["workflows"]["gold_dm_kospi"] = {
+        **valid_payload["workflows"]["gold_dm_kospi"],
+        "upstream": "silver_asia",
+        "source_dataset": "silver",
+    }
+
+    # 실행 (Act)
+    valid_cfg = PipelineConfig.model_validate(valid_payload)
+    with pytest.raises(ValidationError) as exc_subpath:
+        PipelineConfig.model_validate(subpath_mismatch)
+    with pytest.raises(ValidationError) as exc_layer:
+        PipelineConfig.model_validate(non_gold_upstream)
+
+    # 검증 (Assert)
+    dm_wf = valid_cfg.workflows["gold_dm_kospi"]
+    assert isinstance(dm_wf, GoldDataMartWorkflowConfig)
+    assert (dm_wf.source_dataset, dm_wf.target_dataset) == ("gold", "gold")
+    assert "source_subpath('other_feature_store')" in str(exc_subpath.value)
+    assert "target_subpath('feature_store')" in str(exc_subpath.value)
+    assert "'gold' 계층이어야" in str(exc_layer.value)

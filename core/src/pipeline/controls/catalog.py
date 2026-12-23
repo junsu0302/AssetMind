@@ -2,7 +2,8 @@
 
 정적 마스터·심볼로지 SSOT(``configs/pipeline/sources/*.yaml``, ``data/metadata/*.csv``)와
 S3 Parquet 파일별 컬럼 프루닝 온라인 집계를 결합해 Silver(``_catalog/tables.json``,
-``_catalog/series.csv``) 및 Gold Feature Store(``_catalog/catalog.json``) 카탈로그를 생성한다.
+``_catalog/series.csv``), Gold Feature Store(``feature_store/_catalog/catalog.json``) 및
+Gold Data Mart(``data_mart/{task_id}/_catalog/catalog.json``) 카탈로그를 생성한다.
 Bronze 카탈로그는 생성하지 않는다.
 """
 
@@ -14,6 +15,7 @@ import csv
 import datetime
 import io
 import json
+import math
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -23,15 +25,18 @@ import pyarrow.parquet as pq
 from botocore.exceptions import BotoCoreError, ClientError
 
 from src.builder.feature_store_builder import FEATURE_STORE_TABLE_CROSS_DOMAIN
-from src.builder.silver_table_builder import SILVER_DOMAINS
+from src.builder.silver_table_builder import OHLCV_SILVER_DOMAINS, SILVER_DOMAINS
 from src.common.dates import normalize_trade_date_series
 from src.common.log import KST_TIMEZONE, LogManager
 from src.common.s3 import create_boto3_s3_client, normalize_s3_prefix
 from src.config import ConfigManager, S3Settings, find_project_root, load_config
 from src.config.schemas.pipeline import (
-    GoldWorkflowConfig, PipelineConfig, SourceCatalogConfig, SourceEndpointConfig,
+    GoldDataMartWorkflowConfig, GoldWorkflowConfig, PipelineConfig,
+    SourceCatalogConfig, SourceEndpointConfig,
 )
 from src.exceptions import AriaError, ConfigErrorCode, ConfigurationError, LoaderError, ReaderError
+from src.feature.store.cross_domain_features import INVESTOR_FLOW_CUM_SPECS
+from src.feature.store.panel_features import MACRO_COLUMN_ROLES, OHLCV_COLUMN_ROLES
 from src.pipeline.abstract_pipeline import COL_TRADE_DATE
 
 # ==============================================================================
@@ -47,9 +52,11 @@ _LAYER_GOLD: str = "gold"  # Gold 레이어 및 논리 데이터셋 키
 _GOLD_TABLES: tuple[str, ...] = (*SILVER_DOMAINS, FEATURE_STORE_TABLE_CROSS_DOMAIN)  # Gold 표준 6대 테이블 순서
 _COL_JOB_ID: str = "job_id"  # 시계열 작업 식별자 공통 컬럼명
 _COL_FEATURE_ID: str = "feature_id"  # 교차 도메인 피처 식별자 공통 컬럼명
+_DATA_MART_TABLE_TARGETS: str = "targets"  # Gold Data Mart 타겟 테이블 식별자
+_DATA_MART_TABLE_MASKS: str = "masks"  # Gold Data Mart 마스크 테이블 식별자
 _CsvCache = dict[Path, tuple[list[str], list[dict[str, str]]]]  # CSV 경로별 파싱 결과 재사용 캐시 타입
 
-# Gold 고정 교차 시계열 4종 + 공통 달력 4종 메타 스펙 (cross_domain_features 엔진 계약 반영)
+# Gold 고정 교차 시계열 4종 + 국내 수급 누적 12종(SSOT 동적 결합) + 공통 달력 4종 메타 스펙 (총 20종)
 _BUILTIN_CROSS_DOMAIN_SPECS: tuple[tuple[str, str, str, str, str, tuple[str, ...]], ...] = (  # (feature_id, category, source, operation, description, inputs)
     ("us_yield_spread_change_20d", "yield_spread", "builtin_cross_domain", "spread_change_20d",
      "미국 국채 10년-2년 금리차 20거래일 변화량", ("fred_us_treasury_10y_daily", "fred_us_treasury_2y_daily")),
@@ -59,16 +66,37 @@ _BUILTIN_CROSS_DOMAIN_SPECS: tuple[tuple[str, str, str, str, str, tuple[str, ...
      "직전 가용 NASDAQ - 당일 KOSPI 1일 로그수익률 차이", ("kis_nasdaq_composite_daily", "kis_kospi_daily")),
     ("btc_nasdaq_correlation_20d", "cross_correlation", "builtin_cross_domain", "rolling_corr_20d",
      "BTC-NASDAQ 20거래일 롤링 수익률 상관계수", ("upbit_krw_btc_daily", "kis_nasdaq_composite_daily")),
+    *(
+        (
+            feature_id,
+            "investor_flow",
+            "builtin_investor_flow",
+            f"rolling_sum_{window}d",
+            (
+                f"{market} {actor} 순매수 {window}거래일 누적"
+                if market and actor
+                else f"국내 투자자 수급 {window}거래일 누적 ({source_job_id})"
+            ),
+            (source_job_id,),
+        )
+        for feature_id, source_job_id, window in INVESTOR_FLOW_CUM_SPECS
+        for parts in (feature_id.split("_"),)
+        for market in ({"kospi": "KOSPI", "kosdaq": "KOSDAQ"}.get(parts[1] if len(parts) > 2 else "", ""),)
+        for actor in ({"foreign": "외국인", "institution": "기관", "individual": "개인"}.get(parts[2] if len(parts) > 2 else "", ""),)
+    ),
     ("month_sin", "calendar", "builtin_calendar", "calendar", "월 주기 사인 인코딩", ()),
     ("month_cos", "calendar", "builtin_calendar", "calendar", "월 주기 코사인 인코딩", ()),
     ("is_month_end", "calendar", "builtin_calendar", "calendar", "월말 3일 이내 여부 플래그", ()),
     ("is_quarter_end", "calendar", "builtin_calendar", "calendar", "분기말(3·6·9·12월) 월말 3일 이내 여부 플래그", ()),
 )
 
-# 외부 계약 Public 상수 (S3 상대 서브키 및 series.csv 고정 20컬럼 스키마)
+# 외부 계약 Public 상수 (S3 상대 서브키, Gold Data Mart 표준 테이블 순서 및 series.csv 고정 20컬럼 스키마)
 SILVER_CATALOG_TABLES_SUBKEY: str = f"{_CATALOG_DIR}/tables.json"  # Silver 테이블 요약 카탈로그 상대 키
 SILVER_CATALOG_SERIES_SUBKEY: str = f"{_CATALOG_DIR}/series.csv"  # Silver 지표별 상세 카탈로그 상대 키
 GOLD_CATALOG_SUBKEY: str = f"{_DEFAULT_GOLD_TARGET_SUBPATH}/{_GOLD_CATALOG_TAIL}"  # Gold 기본 카탈로그 상대 키
+DATA_MART_CATALOG_TABLES: tuple[str, ...] = (  # Gold Data Mart 표준 3대 테이블 순서
+    "features", _DATA_MART_TABLE_TARGETS, _DATA_MART_TABLE_MASKS,
+)
 SERIES_CATALOG_COLUMNS: tuple[str, ...] = (  # Silver series.csv 고정 출력 컬럼 순서(20컬럼)
     _COL_JOB_ID, "canonical_key", "name", "domain", "instrument_type",
     "provider", "source_id", "schedule_group", "frequency", "units",
@@ -202,8 +230,10 @@ def build_gold_catalog_snapshot(
     """Gold Feature Store 집계 요약과 교차 도메인 피처 정의로 카탈로그 JSON 스냅샷을 생성한다.
 
     ``primary_key``는 ``cross_domain``이면 ``["feature_id", "trade_date"]``, 그 외는
-    ``["job_id", "trade_date"]``로 지정하며 ``cross_domain_features``에 ``indicators.yaml``
-    선언 지표, 고정 교차 시계열 4종, 공통 달력 4종을 순서대로 포함한다.
+    ``["job_id", "trade_date"]``로 지정하고 각 테이블의 ``columns`` 존재 컬럼 기준
+    ``column_roles``(``key``/``display_level``/``model_feature``)를 포함한다.
+    ``cross_domain_features``에는 ``indicators.yaml`` 선언 지표, 고정 교차 시계열 4종,
+    국내 투자자 수급 누적 12종, 공통 달력 4종을 순서대로 포함한다.
 
     Args:
         table_summaries (Mapping[str, Mapping[str, Any]]): 테이블명별 집계 요약 매핑
@@ -215,15 +245,17 @@ def build_gold_catalog_snapshot(
     Returns:
         dict[str, Any]: ``_catalog/catalog.json`` 직렬화용 Gold 카탈로그 딕셔너리.
     """
-    # 1. 서브경로 정규화 및 Gold 테이블별 메타데이터 조립
+    # 1. 서브경로 정규화 및 Gold 테이블별 메타데이터(column_roles 포함) 조립
     clean_subpath = normalize_s3_prefix(target_subpath, allow_empty=True)
     tables: dict[str, dict[str, Any]] = {}
     for table_name in _order_table_names(table_summaries.keys(), _GOLD_TABLES):
         summary = table_summaries[table_name]
         key_col = _COL_FEATURE_ID if table_name == FEATURE_STORE_TABLE_CROSS_DOMAIN else _COL_JOB_ID
+        columns = dict(summary.get("columns") or {})
         tables[table_name] = {
             "primary_key": [key_col, COL_TRADE_DATE],
-            "columns": dict(summary.get("columns") or {}),
+            "columns": columns,
+            "column_roles": _resolve_gold_column_roles(table_name, columns),
             "row_count": int(summary.get("row_count", 0)),
             "entity_count": int(summary.get("entity_count", 0)),
             "min_trade_date": summary.get("min_trade_date"),
@@ -231,7 +263,7 @@ def build_gold_catalog_snapshot(
             "file_count": int(summary.get("file_count", 0)),
         }
 
-    # 2. indicators.yaml 선언 지표 + 고정 교차 시계열 4종 + 공통 달력 4종 피처 목록 구성
+    # 2. indicators.yaml 선언 지표 + 고정 교차 시계열 4종 + 수급 누적 12종 + 공통 달력 4종 구성
     cross_domain_features = [
         {
             _COL_FEATURE_ID: str(iid), "category": str(cfg.category), "source": "indicators.yaml",
@@ -249,6 +281,76 @@ def build_gold_catalog_snapshot(
     return {
         "generated_at": str(generated_at), "layer": _LAYER_GOLD, "target_subpath": clean_subpath,
         "tables": tables, "cross_domain_features": cross_domain_features,
+    }
+
+
+def build_data_mart_catalog_snapshot(
+    table_summaries: Mapping[str, Mapping[str, Any]],
+    *,
+    task_id: str,
+    entity_id: str,
+    generated_at: str,
+    target_subpath: str = "data_mart",
+) -> dict[str, Any]:
+    """Gold Data Mart(features/targets/masks) 집계 요약으로 태스크 카탈로그 JSON 스냅샷을 생성한다.
+
+    모든 테이블에 복합 기본키 ``["trade_date", "entity_id"]``와 ``column_count``를 부여하며,
+    ``targets`` 테이블에는 ``latest_confirmed_target_date``·``max_target_end_date``를,
+    ``masks`` 테이블에는 ``avg_missing_feature_ratio``·``max_long_missing_feature_count``를 포함한다.
+
+    Args:
+        table_summaries (Mapping[str, Mapping[str, Any]]): 마트 테이블명별 집계 요약 매핑
+            (``columns``, ``row_count``, ``min_trade_date``, ``max_trade_date``, ``file_count`` 및 테이블별 전용 지표).
+        task_id (str): Gold Data Mart 태스크 식별자(예: ``"kospi_swing_20d"``).
+        entity_id (str): 예측 타겟 엔티티 식별자(예: ``"KOSPI"``).
+        generated_at (str): 카탈로그 스냅샷 생성 시각(ISO 8601 문자열).
+        target_subpath (str, optional): Gold 버킷 내 Data Mart 기본 서브경로. 기본값 ``"data_mart"``.
+
+    Returns:
+        dict[str, Any]: ``data_mart/{task_id}/_catalog/catalog.json`` 직렬화용 Data Mart 카탈로그 딕셔너리.
+    """
+    # 1. 태스크·서브경로 정규화 및 표준 순서(features → targets → masks) 테이블 메타 조립
+    clean_task_id = str(task_id).strip().strip("/")
+    resolved_subpath = _join_s3_key(target_subpath, clean_task_id)
+    tables: dict[str, dict[str, Any]] = {}
+    for table_name in _order_table_names(table_summaries.keys(), DATA_MART_CATALOG_TABLES):
+        summary = table_summaries[table_name]
+        columns = dict(summary.get("columns") or {})
+        explicit_col_count = summary.get("column_count")
+        table_meta: dict[str, Any] = {
+            "primary_key": [COL_TRADE_DATE, "entity_id"],
+            "columns": columns,
+            "column_count": int(explicit_col_count) if explicit_col_count is not None else len(columns),
+            "row_count": int(summary.get("row_count", 0)),
+            "min_trade_date": summary.get("min_trade_date"),
+            "max_trade_date": summary.get("max_trade_date"),
+            "file_count": int(summary.get("file_count", 0)),
+        }
+        if table_name == _DATA_MART_TABLE_TARGETS:
+            table_meta["latest_confirmed_target_date"] = summary.get("latest_confirmed_target_date")
+            table_meta["max_target_end_date"] = summary.get("max_target_end_date")
+        elif table_name == _DATA_MART_TABLE_MASKS:
+            raw_avg_ratio = summary.get("avg_missing_feature_ratio")
+            avg_ratio = (
+                round(float(raw_avg_ratio), 6)
+                if raw_avg_ratio is not None and math.isfinite(float(raw_avg_ratio))
+                else None
+            )
+            raw_max_long = summary.get("max_long_missing_feature_count")
+            table_meta["avg_missing_feature_ratio"] = avg_ratio
+            table_meta["max_long_missing_feature_count"] = (
+                int(raw_max_long) if raw_max_long is not None else None
+            )
+        tables[table_name] = table_meta
+
+    # 2. 최상위 Gold Data Mart 카탈로그 스냅샷 반환
+    return {
+        "generated_at": str(generated_at),
+        "layer": "gold_data_mart",
+        "task_id": clean_task_id,
+        "entity_id": str(entity_id).strip(),
+        "target_subpath": resolved_subpath,
+        "tables": tables,
     }
 
 
@@ -316,19 +418,22 @@ def publish_silver_catalog(
     return {"tables_key": tables_key, "series_key": series_key}
 
 
-def publish_gold_catalog(config: ConfigManager, s3_settings: S3Settings) -> dict[str, str]:
-    """Gold Feature Store S3 버킷을 파일 단위 온라인 집계해 카탈로그 JSON을 단일 PUT으로 발행한다.
+def publish_gold_catalog(config: ConfigManager, s3_settings: S3Settings) -> dict[str, Any]:
+    """Gold Feature Store 및 등록된 Gold Data Mart 카탈로그 JSON을 온라인 집계해 S3에 단일 PUT 발행한다.
 
-    ``gold/{target_subpath}/{table}/`` (``*SILVER_DOMAINS``, ``cross_domain``) 하위 ``.parquet``만
-    순회(``_manifests/``, ``_catalog/`` 제외)하며 ``trade_date``와 키 컬럼만 프루닝 판독해
-    파일 간 누적 메모리 O(지표 수)로 ``entity_count``를 포함한 요약을 집계한다.
+    ``gold/{target_subpath}/{table}/`` (``*SILVER_DOMAINS``, ``cross_domain``) 하위 ``.parquet``를
+    프루닝 집계해 ``feature_store/_catalog/catalog.json``을 발행한 뒤, ``pipeline.workflows``에
+    ``GoldDataMartWorkflowConfig``가 등록되어 있으면 각 태스크의 ``features``(``trade_date``만 프루닝),
+    ``targets``(확정일·종료일 프루닝), ``masks``(결측 비율·장기 결측 수 프루닝)를 온라인 집계해
+    ``{target_subpath}/{task_id}/_catalog/catalog.json``을 함께 발행한다.
 
     Args:
         config (ConfigManager): ``pipeline`` 도메인이 로드된 통합 설정 객체.
         s3_settings (S3Settings): S3/MinIO 접속 자격증명·엔드포인트 설정.
 
     Returns:
-        dict[str, str]: 저장된 S3 오브젝트 키 매핑(``{"catalog_key": ...}``).
+        dict[str, Any]: 저장된 S3 오브젝트 키 매핑. 등록된 Data Mart 워크플로우가 없으면
+            ``{"catalog_key": ...}``, 1건 이상이면 ``{"catalog_key": ..., "data_mart_catalog_keys": {task_id: key, ...}}``.
 
     Raises:
         ConfigurationError: ``pipeline`` 미로드, ``gold`` 데이터셋 미등록 또는 S3 초기화 실패 시.
@@ -342,7 +447,7 @@ def publish_gold_catalog(config: ConfigManager, s3_settings: S3Settings) -> dict
         _DEFAULT_GOLD_TARGET_SUBPATH,
     )
 
-    # 2. 6대 Gold 테이블별 Parquet 온라인 프루닝 집계 및 고유 엔티티 수 산출
+    # 2. 6대 Gold Feature Store 테이블별 Parquet 온라인 프루닝 집계 및 고유 엔티티 수 산출
     table_summaries: dict[str, dict[str, Any]] = {}
     for table_name in _GOLD_TABLES:
         key_col = _COL_FEATURE_ID if table_name == FEATURE_STORE_TABLE_CROSS_DOMAIN else _COL_JOB_ID
@@ -354,17 +459,38 @@ def publish_gold_catalog(config: ConfigManager, s3_settings: S3Settings) -> dict
         table_state["entity_count"] = len(entities)
         table_summaries[table_name] = table_state
 
-    # 3. 스냅샷 조립 및 catalog.json 단일 PUT 발행
+    # 3. Feature Store 스냅샷 조립 및 catalog.json 단일 PUT 발행
+    generated_at = datetime.datetime.now(KST_TIMEZONE).isoformat()
     catalog_payload = build_gold_catalog_snapshot(
         table_summaries,
         pipeline_cfg.indicators,
-        generated_at=datetime.datetime.now(KST_TIMEZONE).isoformat(),
+        generated_at=generated_at,
         target_subpath=target_subpath,
     )
     catalog_key = _join_s3_key(base_prefix, target_subpath, _GOLD_CATALOG_TAIL)
     _put_s3_json(s3_client, bucket_name, catalog_key, catalog_payload)
-    LogManager.get_logger(__name__).info(f"Gold 카탈로그 발행 완료: s3://{bucket_name}/{catalog_key}")
-    return {"catalog_key": catalog_key}
+    logger = LogManager.get_logger(__name__)
+    logger.info(f"Gold 카탈로그 발행 완료: s3://{bucket_name}/{catalog_key}")
+
+    # 4. 등록된 Gold Data Mart 워크플로우별 프루닝 온라인 집계 및 태스크 카탈로그 발행
+    data_mart_workflows = [
+        wf for wf in pipeline_cfg.workflows.values() if isinstance(wf, GoldDataMartWorkflowConfig)
+    ]
+    if not data_mart_workflows:
+        return {"catalog_key": catalog_key}
+
+    data_mart_catalog_keys: dict[str, str] = {}
+    for dm_wf in data_mart_workflows:
+        dm_key = _publish_single_data_mart_catalog(
+            s3_client=s3_client,
+            bucket_name=bucket_name,
+            base_prefix=base_prefix,
+            workflow=dm_wf,
+            generated_at=generated_at,
+        )
+        data_mart_catalog_keys[dm_wf.task_id.strip().strip("/")] = dm_key
+        logger.info(f"Gold Data Mart 카탈로그 발행 완료: s3://{bucket_name}/{dm_key}")
+    return {"catalog_key": catalog_key, "data_mart_catalog_keys": data_mart_catalog_keys}
 
 
 def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
@@ -793,6 +919,145 @@ def _merge_gold_parquet_file(
         raise
     except Exception as exc:
         raise _reader_error(f"Gold Parquet 엔티티 집계 실패 ({s3_key}): {exc}", bucket_name, exc, should_retry=False, s3_key=s3_key) from exc
+
+
+def _resolve_gold_column_roles(table_name: str, columns: Mapping[str, Any]) -> dict[str, str]:
+    """Gold Feature Store 테이블 유형별 계약 스키마 기준으로 존재하는 컬럼의 역할을 매핑한다."""
+    # 1. 빈 스키마 조기 반환 및 도메인·교차 도메인별 역할 기준 테이블 선택
+    if not columns:
+        return {}
+    if table_name in OHLCV_SILVER_DOMAINS:
+        role_map = OHLCV_COLUMN_ROLES
+    elif table_name == "macro":
+        role_map = MACRO_COLUMN_ROLES
+    elif table_name == FEATURE_STORE_TABLE_CROSS_DOMAIN:
+        role_map = {
+            COL_TRADE_DATE: "key",
+            _COL_FEATURE_ID: "key",
+            "available_at": "key",
+            "category": "key",
+            "value": "model_feature",
+        }
+    else:
+        return {}
+    return {col: role_map[col] for col in columns if col in role_map}
+
+
+def _publish_single_data_mart_catalog(
+    *,
+    s3_client: Any,
+    bucket_name: str,
+    base_prefix: str,
+    workflow: GoldDataMartWorkflowConfig,
+    generated_at: str,
+) -> str:
+    """단일 Gold Data Mart 워크플로우의 3대 테이블을 프루닝 집계해 태스크 catalog.json을 발행한다."""
+    # 1. features/targets/masks별 최소 프루닝 컬럼셋으로 온라인 집계 실행
+    clean_dm_subpath = normalize_s3_prefix(workflow.target_subpath, allow_empty=True)
+    clean_task_id = workflow.task_id.strip().strip("/")
+    table_summaries: dict[str, dict[str, Any]] = {}
+    for table_name in DATA_MART_CATALOG_TABLES:
+        extra_state: dict[str, Any] = {}
+        if table_name == _DATA_MART_TABLE_TARGETS:
+            extra_state = {"latest_confirmed_target_date": None, "max_target_end_date": None}
+        elif table_name == _DATA_MART_TABLE_MASKS:
+            extra_state = {"avg_missing_feature_ratio": None, "max_long_missing_feature_count": None}
+        table_state = _new_table_state(**extra_state)
+        mask_acc: dict[str, float | int] = {"sum": 0.0, "count": 0}
+
+        scan_prefix = _join_s3_key(base_prefix, clean_dm_subpath, clean_task_id, table_name)
+        for s3_key in _list_parquet_keys(s3_client, bucket_name, scan_prefix, base_prefix):
+            _merge_data_mart_parquet_file(
+                s3_client, bucket_name, s3_key, table_name, table_state, mask_acc
+            )
+        if table_name == _DATA_MART_TABLE_MASKS and mask_acc["count"] > 0:
+            table_state["avg_missing_feature_ratio"] = round(
+                float(mask_acc["sum"]) / int(mask_acc["count"]), 6
+            )
+        table_summaries[table_name] = table_state
+
+    # 2. Data Mart 스냅샷 조립 및 단일 PUT 발행
+    dm_payload = build_data_mart_catalog_snapshot(
+        table_summaries,
+        task_id=clean_task_id,
+        entity_id=workflow.entity_id,
+        generated_at=generated_at,
+        target_subpath=clean_dm_subpath,
+    )
+    dm_key = _join_s3_key(base_prefix, clean_dm_subpath, clean_task_id, _GOLD_CATALOG_TAIL)
+    _put_s3_json(s3_client, bucket_name, dm_key, dm_payload)
+    return dm_key
+
+
+def _merge_data_mart_parquet_file(
+    s3_client: Any,
+    bucket_name: str,
+    s3_key: str,
+    table_name: str,
+    table_state: dict[str, Any],
+    mask_acc: dict[str, float | int],
+) -> None:
+    """단일 Gold Data Mart Parquet 파일의 최소 프루닝 컬럼을 판독해 테이블 상태에 온라인 누적한다."""
+    # 1. 테이블 유형별 최소 프루닝 컬럼 결정(features는 trade_date만 판독해 대용량 Wide 디코딩 차단)
+    if table_name == _DATA_MART_TABLE_TARGETS:
+        desired_cols: tuple[str, ...] = (COL_TRADE_DATE, "target_end_date", "is_confirmed")
+    elif table_name == _DATA_MART_TABLE_MASKS:
+        desired_cols = (COL_TRADE_DATE, "missing_feature_ratio", "long_missing_feature_count")
+    else:
+        desired_cols = (COL_TRADE_DATE,)
+
+    df, trade_dates = _scan_parquet_into_table_state(
+        s3_client, bucket_name, s3_key, desired_cols, table_state
+    )
+    if df is None:
+        return
+
+    # 2. targets·masks 전용 품질/확정 메트릭 온라인 머지(예외 시 ReaderError 래핑)
+    try:
+        if table_name == _DATA_MART_TABLE_TARGETS:
+            if trade_dates is not None and "is_confirmed" in df.columns:
+                confirmed_mask = df["is_confirmed"].eq(True).to_numpy(dtype=bool, na_value=False)
+                if confirmed_mask.any():
+                    confirmed_max = _format_iso_date(trade_dates.loc[confirmed_mask].max())
+                    if confirmed_max is not None and (
+                        table_state["latest_confirmed_target_date"] is None
+                        or confirmed_max > table_state["latest_confirmed_target_date"]
+                    ):
+                        table_state["latest_confirmed_target_date"] = confirmed_max
+            if "target_end_date" in df.columns:
+                end_dates = normalize_trade_date_series(df["target_end_date"]).dropna()
+                if not end_dates.empty:
+                    max_end = _format_iso_date(end_dates.max())
+                    if max_end is not None and (
+                        table_state["max_target_end_date"] is None
+                        or max_end > table_state["max_target_end_date"]
+                    ):
+                        table_state["max_target_end_date"] = max_end
+        elif table_name == _DATA_MART_TABLE_MASKS:
+            if "missing_feature_ratio" in df.columns:
+                ratios = pd.to_numeric(df["missing_feature_ratio"], errors="coerce")
+                valid_ratios = [float(v) for v in ratios.dropna() if math.isfinite(float(v))]
+                if valid_ratios:
+                    mask_acc["sum"] = float(mask_acc["sum"]) + sum(valid_ratios)
+                    mask_acc["count"] = int(mask_acc["count"]) + len(valid_ratios)
+            if "long_missing_feature_count" in df.columns:
+                counts = pd.to_numeric(df["long_missing_feature_count"], errors="coerce")
+                valid_counts = [int(v) for v in counts.dropna() if math.isfinite(float(v))]
+                if valid_counts:
+                    candidate_max = max(valid_counts)
+                    current_max = table_state["max_long_missing_feature_count"]
+                    if current_max is None or candidate_max > current_max:
+                        table_state["max_long_missing_feature_count"] = candidate_max
+    except AriaError:
+        raise
+    except Exception as exc:
+        raise _reader_error(
+            f"Gold Data Mart Parquet 집계 실패 ({s3_key}): {exc}",
+            bucket_name,
+            exc,
+            should_retry=False,
+            s3_key=s3_key,
+        ) from exc
 
 
 def _format_iso_date(value: Any) -> str | None:

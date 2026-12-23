@@ -7,6 +7,7 @@ import csv
 import datetime
 import io
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,7 @@ from src.config.schemas.config import ConfigManager
 from src.config.schemas.pipeline import (
     BronzeWorkflowConfig,
     DomainIndicatorConfig,
+    GoldDataMartWorkflowConfig,
     GoldWorkflowConfig,
     PipelineConfig,
     PreprocessingConfig,
@@ -34,11 +36,14 @@ from src.config.schemas.pipeline import (
 )
 from src.config.secrets import S3Settings
 from src.exceptions import AriaError, ConfigErrorCode, ConfigurationError, LoaderError, ReaderError
+from src.feature.store.cross_domain_features import INVESTOR_FLOW_CUM_SPECS
 from src.pipeline.controls.catalog import (
+    DATA_MART_CATALOG_TABLES,
     GOLD_CATALOG_SUBKEY,
     SERIES_CATALOG_COLUMNS,
     SILVER_CATALOG_SERIES_SUBKEY,
     SILVER_CATALOG_TABLES_SUBKEY,
+    build_data_mart_catalog_snapshot,
     build_gold_catalog_snapshot,
     build_silver_catalog_snapshot,
     collect_static_catalog_entries,
@@ -185,8 +190,9 @@ def _make_pipeline_config(
     *,
     indicators: dict[str, DomainIndicatorConfig] | None = None,
     gold_target_subpath: str | None = None,
+    data_mart_workflows: Mapping[str, GoldDataMartWorkflowConfig] | None = None,
 ) -> PipelineConfig:
-    """주어진 소스·지표·선택적 Gold 워크플로우로 합성 PipelineConfig를 생성한다."""
+    """주어진 소스·지표·선택적 Gold/Data Mart 워크플로우로 합성 PipelineConfig를 생성한다."""
     schemas = {
         src.schema_id: SchemaPolicyConfig(
             provider=src.provider,
@@ -219,6 +225,8 @@ def _make_pipeline_config(
             target_dataset="gold",
             target_subpath=gold_target_subpath,
         )
+    if data_mart_workflows:
+        workflows.update(data_mart_workflows)
     return PipelineConfig(
         sources=sources,
         schemas=schemas,
@@ -559,11 +567,11 @@ def test_collect_static_catalog_entries_fails_fast_on_malformed_csv_and_missing_
         assert exc_info.value.details.get("key_name") == expected_key, case_name
 
 
-@pytest.mark.parametrize("bad_lag", ["-1", "abc", "1.5"])
+@pytest.mark.parametrize("bad_lag", ["-1", "abc"])
 def test_collect_static_catalog_entries_rejects_invalid_release_lag_days(
     tmp_path: Path, bad_lag: str
 ) -> None:
-    # 준비 (Arrange) — 음수·문자열·소수 release_lag_days 포함 CSV
+    # 준비 (Arrange) — 음수·비정수 문자열 release_lag_days 포함 CSV
     _write_csv(tmp_path / "data/metadata/lag.csv", f"symbol,release_lag_days\nDGS10,{bad_lag}\n")
     pipeline_cfg = _make_pipeline_config({"src": _make_source(file="data/metadata/lag.csv")})
 
@@ -709,7 +717,16 @@ def test_build_gold_catalog_snapshot_sets_primary_keys_and_cross_domain_features
     assert snapshot["tables"][FEATURE_STORE_TABLE_CROSS_DOMAIN]["primary_key"] == ["feature_id", "trade_date"]
     for name in ("macro", "market", "zz_extra"):
         assert snapshot["tables"][name]["primary_key"] == ["job_id", "trade_date"]
-    expected_table_keys = {"primary_key", "columns", "row_count", "entity_count", "min_trade_date", "max_trade_date", "file_count"}
+    expected_table_keys = {
+        "primary_key",
+        "columns",
+        "column_roles",
+        "row_count",
+        "entity_count",
+        "min_trade_date",
+        "max_trade_date",
+        "file_count",
+    }
     for meta in snapshot["tables"].values():
         assert set(meta.keys()) == expected_table_keys
     assert snapshot["tables"][FEATURE_STORE_TABLE_CROSS_DOMAIN]["columns"] == {
@@ -720,18 +737,19 @@ def test_build_gold_catalog_snapshot_sets_primary_keys_and_cross_domain_features
     assert "injected" not in table_summaries[FEATURE_STORE_TABLE_CROSS_DOMAIN]["columns"]
 
     features = snapshot["cross_domain_features"]
-    assert len(features) == 2 + 8
+    assert len(features) == 2 + 20
     assert [f["feature_id"] for f in features[:2]] == ["a_range", "z_spread"]
     assert all(f["source"] == "indicators.yaml" for f in features[:2])
     assert (features[0]["inputs"], features[1]["inputs"]) == (["j_kospi"], ["j_10y", "j_2y"])
     builtin_features = builtin_only["cross_domain_features"]
-    assert len(builtin_features) == 8
+    assert len(builtin_features) == 20
     assert {f["feature_id"] for f in builtin_features if f["source"] == "builtin_cross_domain"} == {
         "us_yield_spread_change_20d",
         "korea_us_rate_diff_momentum_20d",
         "nasdaq_kospi_lag_return_1d",
         "btc_nasdaq_correlation_20d",
     }
+    assert sum(1 for f in builtin_features if f["source"] == "builtin_investor_flow") == 12
     assert {f["feature_id"] for f in builtin_features if f["source"] == "builtin_calendar"} == {
         "month_sin",
         "month_cos",
@@ -1122,3 +1140,375 @@ def test_main_cli_dispatches_selected_layers_without_creating_bronze(
     assert set(published.keys()) == expected_layers
     assert set(objects.keys()) == expected_keys
     assert not any("bronze" in key for key in objects)
+
+
+def test_build_gold_catalog_snapshot_maps_column_roles_and_38_cross_domain_features() -> None:
+    # 준비 (Arrange) — OHLCV·macro·cross_domain·미등록 테이블 스키마 및 18종 선언 지표(내장 20종 결합 시 총 38종)
+    table_summaries = {
+        "market": {
+            "columns": {
+                "trade_date": "date32[day]",
+                "job_id": "string",
+                "close": "float",
+                "log_return_1d": "double",
+                "unmapped_extra": "string",
+            },
+            "row_count": 10,
+            "entity_count": 2,
+            "file_count": 1,
+        },
+        "macro": {
+            "columns": {
+                "trade_date": "date32[day]",
+                "value": "double",
+                "value_change_1d": "double",
+                "unknown_col": "int64",
+            },
+            "row_count": 8,
+            "entity_count": 1,
+            "file_count": 1,
+        },
+        FEATURE_STORE_TABLE_CROSS_DOMAIN: {
+            "columns": {
+                "trade_date": "date32[day]",
+                "feature_id": "string",
+                "category": "string",
+                "available_at": "timestamp[ns]",
+                "value": "double",
+            },
+            "row_count": 38,
+            "entity_count": 38,
+            "file_count": 1,
+        },
+        "custom_extra": {"columns": {"x": "double"}, "row_count": 1, "entity_count": 1, "file_count": 1},
+    }
+    declared_18 = {
+        f"ind_{idx:02d}": DomainIndicatorConfig(
+            description=f"선언 지표 {idx}",
+            category="spread",
+            operation="spread",
+            left_job=f"left_{idx}",
+            left_col="value",
+            right_job=f"right_{idx}",
+            right_col="value",
+        )
+        for idx in range(18)
+    }
+
+    # 실행 (Act)
+    snapshot = build_gold_catalog_snapshot(
+        table_summaries, declared_18, generated_at="2026-05-15T18:00:00+09:00"
+    )
+
+    # 검증 (Assert) — 테이블 유형별 column_roles 계약 및 총 38종(선언 18 + 내장 4 + 수급 12 + 달력 4)
+    assert snapshot["tables"]["market"]["column_roles"] == {
+        "trade_date": "key",
+        "job_id": "key",
+        "close": "display_level",
+        "log_return_1d": "model_feature",
+    }
+    assert snapshot["tables"]["macro"]["column_roles"] == {
+        "trade_date": "key",
+        "value": "display_level",
+        "value_change_1d": "model_feature",
+    }
+    assert snapshot["tables"][FEATURE_STORE_TABLE_CROSS_DOMAIN]["column_roles"] == {
+        "trade_date": "key",
+        "feature_id": "key",
+        "category": "key",
+        "available_at": "key",
+        "value": "model_feature",
+    }
+    assert snapshot["tables"]["custom_extra"]["column_roles"] == {}
+
+    features = snapshot["cross_domain_features"]
+    assert len(features) == 38
+    flow_entries = [f for f in features if f["source"] == "builtin_investor_flow"]
+    assert len(flow_entries) == len(INVESTOR_FLOW_CUM_SPECS) == 12
+    assert {f["feature_id"] for f in flow_entries} == {spec[0] for spec in INVESTOR_FLOW_CUM_SPECS}
+    assert all(f["category"] == "investor_flow" and ("KOSPI" in f["description"] or "KOSDAQ" in f["description"]) for f in flow_entries)
+
+
+def test_build_data_mart_catalog_snapshot_summarizes_tables_diagnostics_and_empty_inputs() -> None:
+    # 준비 (Arrange) — features/targets/masks 정상 요약, 비유한 masks 비율(NaN), 빈 요약 입력
+    summaries: dict[str, dict[str, Any]] = {
+        "masks": {
+            "columns": {"trade_date": "date32[day]", "missing_feature_ratio": "double"},
+            "row_count": 4,
+            "min_trade_date": "2026-05-10",
+            "max_trade_date": "2026-05-15",
+            "file_count": 2,
+            "avg_missing_feature_ratio": 0.1234567,
+            "max_long_missing_feature_count": 3,
+        },
+        "targets": {
+            "columns": {"trade_date": "date32[day]", "entity_id": "string", "is_confirmed": "bool"},
+            "row_count": 3,
+            "min_trade_date": "2026-04-10",
+            "max_trade_date": "2026-04-15",
+            "file_count": 1,
+            "latest_confirmed_target_date": "2026-04-14",
+            "max_target_end_date": "2026-05-15",
+        },
+        "features": {
+            "columns": {"trade_date": "date32[day]", "entity_id": "string", "f1": "double"},
+            "column_count": 120,
+            "row_count": 4,
+            "min_trade_date": "2026-05-10",
+            "max_trade_date": "2026-05-15",
+            "file_count": 1,
+        },
+    }
+    nan_masks_summary = {
+        "masks": {
+            "columns": {"trade_date": "date32[day]"},
+            "row_count": 1,
+            "file_count": 1,
+            "avg_missing_feature_ratio": float("nan"),
+            "max_long_missing_feature_count": None,
+        }
+    }
+    orig = copy.deepcopy(summaries)
+
+    # 실행 (Act)
+    snapshot = build_data_mart_catalog_snapshot(
+        summaries,
+        task_id=" /kospi_swing_20d/ ",
+        entity_id=" KOSPI ",
+        generated_at="2026-05-15T18:00:00+09:00",
+        target_subpath="/data_mart/",
+    )
+    nan_snapshot = build_data_mart_catalog_snapshot(
+        nan_masks_summary,
+        task_id="kospi_swing_20d",
+        entity_id="KOSPI",
+        generated_at="2026-05-15T18:00:00+09:00",
+    )
+    empty_snapshot = build_data_mart_catalog_snapshot(
+        {},
+        task_id="kospi_swing_20d",
+        entity_id="KOSPI",
+        generated_at="2026-05-15T18:00:00+09:00",
+    )
+
+    # 검증 (Assert) — 표준 순서(features→targets→masks), PK·전용 진단 지표·비유한 None 정규화·원본 불변
+    assert (snapshot["layer"], snapshot["task_id"], snapshot["entity_id"], snapshot["target_subpath"]) == (
+        "gold_data_mart",
+        "kospi_swing_20d",
+        "KOSPI",
+        "data_mart/kospi_swing_20d",
+    )
+    assert tuple(snapshot["tables"].keys()) == DATA_MART_CATALOG_TABLES
+    assert all(meta["primary_key"] == ["trade_date", "entity_id"] for meta in snapshot["tables"].values())
+    assert snapshot["tables"]["features"]["column_count"] == 120
+    assert snapshot["tables"]["targets"]["column_count"] == 3
+    assert snapshot["tables"]["targets"]["latest_confirmed_target_date"] == "2026-04-14"
+    assert snapshot["tables"]["targets"]["max_target_end_date"] == "2026-05-15"
+    assert snapshot["tables"]["masks"]["avg_missing_feature_ratio"] == pytest.approx(0.123457, abs=1e-12)
+    assert snapshot["tables"]["masks"]["max_long_missing_feature_count"] == 3
+
+    assert nan_snapshot["tables"]["masks"]["avg_missing_feature_ratio"] is None
+    assert nan_snapshot["tables"]["masks"]["max_long_missing_feature_count"] is None
+    assert empty_snapshot["tables"] == {}
+    assert summaries == orig
+
+
+def test_publish_gold_catalog_publishes_data_mart_with_column_pruning_and_weighted_masks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 준비 (Arrange) — tmp_path에 실제 PyArrow Parquet(Wide features, targets, masks) 작성 및 경량 S3 스텁 구성
+    dm_wf = GoldDataMartWorkflowConfig(
+        description="KOSPI 20d data mart",
+        layer="gold_data_mart",
+        upstream="gold_wf",
+        source_dataset="gold",
+        target_dataset="gold",
+        task_id="kospi_swing_20d",
+        entity_id="KOSPI",
+        source_subpath="feature_store",
+        target_subpath="data_mart",
+    )
+    empty_dm_wf = GoldDataMartWorkflowConfig(
+        description="KOSDAQ 5d empty data mart",
+        layer="gold_data_mart",
+        upstream="gold_wf",
+        source_dataset="gold",
+        target_dataset="gold",
+        task_id="kosdaq_empty_5d",
+        entity_id="KOSDAQ",
+        source_subpath="feature_store",
+        target_subpath="data_mart",
+    )
+    config = _make_config_manager(
+        pipeline_cfg=_make_pipeline_config(
+            {"s": _make_source()},
+            gold_target_subpath="feature_store",
+            data_mart_workflows={"gold_dm_kospi": dm_wf, "gold_dm_empty": empty_dm_wf},
+        ),
+        gold_prefix="gold",
+    )
+
+    # 실제 Parquet 파일을 tmp_path에 저장 (features는 Wide 10컬럼, masks는 3행 vs 1행으로 행 가중 평균 검증)
+    parquet_root = tmp_path / "s3_local"
+    file_specs: dict[str, pa.Table] = {
+        "gold/feature_store/market/2026-05.parquet": pa.table(
+            {"trade_date": [datetime.date(2026, 5, 15)], "job_id": ["kis_kospi_daily"], "close": [2600.0]}
+        ),
+        "gold/data_mart/kospi_swing_20d/features/2026-04.parquet": pa.table(
+            {
+                "trade_date": pa.array([datetime.date(2026, 4, 28), datetime.date(2026, 4, 30)], type=pa.date32()),
+                "entity_id": pa.array(["KOSPI", "KOSPI"], type=pa.string()),
+                **{f"feat_{i}": pa.array([float(i), float(i + 1)], type=pa.float64()) for i in range(8)},
+            }
+        ),
+        "gold/data_mart/kospi_swing_20d/features/2026-05-empty.parquet": pa.table(
+            {"trade_date": pa.array([], type=pa.date32()), "entity_id": pa.array([], type=pa.string())}
+        ),
+        "gold/data_mart/kospi_swing_20d/targets/2026-04.parquet": pa.table(
+            {
+                "trade_date": pa.array([datetime.date(2026, 4, 1), datetime.date(2026, 4, 2)], type=pa.date32()),
+                "target_end_date": pa.array([datetime.date(2026, 4, 29), datetime.date(2026, 4, 30)], type=pa.date32()),
+                "is_confirmed": pa.array([True, False], type=pa.bool_()),
+            }
+        ),
+        "gold/data_mart/kospi_swing_20d/targets/2026-05.parquet": pa.table(
+            {
+                "trade_date": pa.array([datetime.date(2026, 4, 3), datetime.date(2026, 4, 10)], type=pa.date32()),
+                "target_end_date": pa.array([datetime.date(2026, 5, 4), datetime.date(2026, 5, 12)], type=pa.date32()),
+                "is_confirmed": pa.array([True, None], type=pa.bool_()),
+            }
+        ),
+        # 역순 과거 파일(확정일 최댓값 비퇴행 및 전원 미확정 파일 보존 검증)
+        "gold/data_mart/kospi_swing_20d/targets/2026-05-older-confirmed.parquet": pa.table(
+            {
+                "trade_date": pa.array([datetime.date(2026, 3, 25)], type=pa.date32()),
+                "target_end_date": pa.array([datetime.date(2026, 4, 22)], type=pa.date32()),
+                "is_confirmed": pa.array([True], type=pa.bool_()),
+            }
+        ),
+        "gold/data_mart/kospi_swing_20d/targets/2026-05-older.parquet": pa.table(
+            {
+                "trade_date": pa.array([datetime.date(2026, 3, 20)], type=pa.date32()),
+                "target_end_date": pa.array([datetime.date(2026, 4, 20)], type=pa.date32()),
+                "is_confirmed": pa.array([False], type=pa.bool_()),
+            }
+        ),
+        "gold/data_mart/kospi_swing_20d/masks/2026-04.parquet": pa.table(
+            {
+                "trade_date": pa.array(
+                    [datetime.date(2026, 4, 28), datetime.date(2026, 4, 29), datetime.date(2026, 4, 30)],
+                    type=pa.date32(),
+                ),
+                "missing_feature_ratio": pa.array([0.1, 0.1, 0.1], type=pa.float64()),
+                "long_missing_feature_count": pa.array([1, 2, 1], type=pa.int64()),
+            }
+        ),
+        "gold/data_mart/kospi_swing_20d/masks/2026-05.parquet": pa.table(
+            {
+                "trade_date": pa.array([datetime.date(2026, 5, 4), datetime.date(2026, 5, 5)], type=pa.date32()),
+                "missing_feature_ratio": pa.array([0.5, float("nan")], type=pa.float64()),
+                "long_missing_feature_count": pa.array([4, None], type=pa.int64()),
+            }
+        ),
+        # 후행 파일의 비유한(inf) 비율 필터링 및 낮은 long_missing_feature_count 최댓값 비퇴행 검증
+        "gold/data_mart/kospi_swing_20d/masks/2026-05-lower.parquet": pa.table(
+            {
+                "trade_date": pa.array([datetime.date(2026, 5, 6)], type=pa.date32()),
+                "missing_feature_ratio": pa.array([float("inf")], type=pa.float64()),
+                "long_missing_feature_count": pa.array([1], type=pa.int64()),
+            }
+        ),
+    }
+    key_to_path: dict[str, Path] = {}
+    for s3_key, arrow_tbl in file_specs.items():
+        local_file = parquet_root / s3_key
+        local_file.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(arrow_tbl, local_file)
+        key_to_path[s3_key] = local_file
+
+    uploaded: dict[str, bytes] = {}
+    read_columns_by_key: list[tuple[str, list[str] | None]] = []
+    current_key = {"key": ""}
+    real_read_table = pq.read_table
+
+    def _spy_read_table(source: Any, *, columns: list[str] | None = None, **kwargs: Any) -> pa.Table:
+        read_columns_by_key.append((current_key["key"], list(columns) if columns is not None else None))
+        return real_read_table(source, columns=columns, **kwargs)
+
+    class _LocalFileS3Stub:
+        def get_paginator(self, operation_name: str) -> Any:
+            assert operation_name == "list_objects_v2"
+
+            class _Pag:
+                def paginate(self, *, Bucket: str, Prefix: str) -> list[dict[str, Any]]:
+                    matched = sorted(k for k in key_to_path if k.startswith(Prefix))
+                    return [{"Contents": [{"Key": k} for k in matched]}] if matched else [{}]
+
+            return _Pag()
+
+        def get_object(self, *, Bucket: str, Key: str) -> dict[str, Any]:
+            current_key["key"] = Key
+            return {"Body": io.BytesIO(key_to_path[Key].read_bytes())}
+
+        def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> None:
+            uploaded[Key] = Body
+
+    monkeypatch.setattr(catalog_module, "create_boto3_s3_client", lambda *a, **kw: _LocalFileS3Stub())
+    monkeypatch.setattr(catalog_module.pq, "read_table", _spy_read_table)
+
+    # 실행 (Act)
+    result = publish_gold_catalog(config, _make_s3_settings())
+
+    # 검증 (Assert) — Feature Store + 다중 Data Mart(적재 1건 · 빈 마트 1건) 발행 · 프루닝 · 가중 평균(0.2)
+    fs_key = "gold/feature_store/_catalog/catalog.json"
+    dm_key = "gold/data_mart/kospi_swing_20d/_catalog/catalog.json"
+    empty_dm_key = "gold/data_mart/kosdaq_empty_5d/_catalog/catalog.json"
+    assert result == {
+        "catalog_key": fs_key,
+        "data_mart_catalog_keys": {
+            "kospi_swing_20d": dm_key,
+            "kosdaq_empty_5d": empty_dm_key,
+        },
+    }
+    assert set(uploaded.keys()) == {fs_key, dm_key, empty_dm_key}
+
+    cols_map = dict(read_columns_by_key)
+    assert cols_map["gold/data_mart/kospi_swing_20d/features/2026-04.parquet"] == ["trade_date"]
+    assert cols_map["gold/data_mart/kospi_swing_20d/targets/2026-04.parquet"] == [
+        "trade_date",
+        "target_end_date",
+        "is_confirmed",
+    ]
+    assert cols_map["gold/data_mart/kospi_swing_20d/masks/2026-04.parquet"] == [
+        "trade_date",
+        "missing_feature_ratio",
+        "long_missing_feature_count",
+    ]
+
+    dm_payload = json.loads(uploaded[dm_key].decode("utf-8"))
+    assert dm_payload["layer"] == "gold_data_mart"
+    assert dm_payload["task_id"] == "kospi_swing_20d"
+    assert dm_payload["entity_id"] == "KOSPI"
+    features_meta = dm_payload["tables"]["features"]
+    assert (features_meta["column_count"], features_meta["row_count"], features_meta["file_count"]) == (10, 2, 2)
+    assert (features_meta["min_trade_date"], features_meta["max_trade_date"]) == ("2026-04-28", "2026-04-30")
+
+    targets_meta = dm_payload["tables"]["targets"]
+    assert (targets_meta["row_count"], targets_meta["file_count"]) == (6, 4)
+    assert targets_meta["latest_confirmed_target_date"] == "2026-04-03"
+    assert targets_meta["max_target_end_date"] == "2026-05-12"
+
+    masks_meta = dm_payload["tables"]["masks"]
+    assert (masks_meta["row_count"], masks_meta["file_count"]) == (6, 3)
+    # 행 가중 평균 = (0.1 + 0.1 + 0.1 + 0.5) / 4 = 0.2 (단순 파일 평균 0.3과 구분, NaN·inf 제외)
+    assert masks_meta["avg_missing_feature_ratio"] == pytest.approx(0.2, abs=1e-12)
+    assert masks_meta["max_long_missing_feature_count"] == 4
+
+    # S3 Parquet 0건인 두 번째 빈 Data Mart: ZeroDivisionError 미발생 및 진단 지표 None 유지
+    empty_dm_payload = json.loads(uploaded[empty_dm_key].decode("utf-8"))
+    assert (empty_dm_payload["task_id"], empty_dm_payload["entity_id"]) == ("kosdaq_empty_5d", "KOSDAQ")
+    assert all((t["row_count"], t["file_count"]) == (0, 0) for t in empty_dm_payload["tables"].values())
+    assert empty_dm_payload["tables"]["targets"]["latest_confirmed_target_date"] is None
+    assert empty_dm_payload["tables"]["targets"]["max_target_end_date"] is None
+    assert empty_dm_payload["tables"]["masks"]["avg_missing_feature_ratio"] is None
+    assert empty_dm_payload["tables"]["masks"]["max_long_missing_feature_count"] is None

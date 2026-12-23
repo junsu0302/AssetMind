@@ -82,8 +82,8 @@ pipeline:
       source_dataset: "silver"
       target_dataset: "gold"
       target_subpath: "feature_store"
-      lookback_trading_days: 70
-      max_search_days: 150
+      lookback_trading_days: 210
+      max_search_days: 330
       domain_search_days:
         macro: 540
       domains:
@@ -91,3 +91,47 @@ pipeline:
         - "market"
         - "commodity"
         - "crypto"
+
+    # --------------------------------------------------------------------------
+    # [Gold Data Mart] Feature Store 인과 As-Of 결합·전처리·타겟 분리 → 태스크 마트 Upsert
+    # --------------------------------------------------------------------------
+    gold_data_mart_kospi_swing_20d:
+      description: "KOSPI 20거래일 스윙 예측용 Gold Data Mart (features/targets/masks) 적재 배치"
+      layer: "gold_data_mart"
+      upstream: "gold_daily_feature_store"
+      source_dataset: "gold"
+      target_dataset: "gold"
+      source_subpath: "feature_store"
+      target_subpath: "data_mart"
+      task_id: "kospi_swing_20d"
+      entity_id: "KOSPI"
+      anchor_job_id: "kis_kospi_daily"
+      forecast_horizon_days: 20
+      regime_window_days: 60
+      clamp_sigma: 3.0
+      lookback_trading_days: 90
+      max_search_days: 180
+      target_retroactive_buffer_days: 45
+      domain_search_days:
+        macro: 450
+      domains:
+        - "macro"
+        - "market"
+        - "commodity"
+        - "crypto"
+      bounded_level_allowlist:
+        market:
+          canonical_keys:
+            - "VIX"
+            - "VKOSPI"
+        macro:
+          allowed_units:
+            - "Percent"
+            - "연%"
+            - "Percent of GDP"
+            - "Index"
+            - "배"
+          allowed_job_prefixes:
+            - "kis_flow_"
+      benchmark_relative_tier: "core"
+      preprocess_enabled: true
