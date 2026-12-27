@@ -39,6 +39,7 @@ TEST_PREDICTIONS_FILENAME: str = "test_predictions.parquet"  # 챔피언 모델 
 # [모델 선택 모드 상수 설정]
 MODEL_SELECT_DEFAULT: str = "champion"  # 대표 단일 모델 단독 로드 모드
 MODEL_SELECT_ALL: str = "all"  # 학습된 8종 단일 모델 전수 로드 모드
+MODEL_SELECT_QUALIFIED: str = "qualified"  # 5대 도메인 게이트 통과 적격 모델 전용 로드 모드
 
 # ==============================================================================
 # Public API Functions
@@ -63,6 +64,7 @@ class LoadedSingleModelArtifacts:
         batch_leaderboard (Optional[pd.DataFrame]): 전 모델 Walk-Forward HPO 마스터 리더보드.
         inflection_policy_summary (Optional[pd.DataFrame]): 리스크 변곡점 컷오프 정책 요약표.
         regime_cohort_audit (Optional[pd.DataFrame]): 5대 시장 국면 코호트 정량 감사표.
+        qualified_model_names (Tuple[str, ...]): 5대 도메인 게이트를 통과한 적격 단일 모델 식별자 튜플.
     """
 
     model: Any
@@ -78,17 +80,19 @@ class LoadedSingleModelArtifacts:
     batch_leaderboard: Optional[pd.DataFrame] = None
     inflection_policy_summary: Optional[pd.DataFrame] = None
     regime_cohort_audit: Optional[pd.DataFrame] = None
+    qualified_model_names: Tuple[str, ...] = ()
 
 
 def load_single_model(
     model: Union[str, List[str]] = MODEL_SELECT_DEFAULT,
     artifact_root: Union[str, Path] = DEFAULT_ARTIFACT_ROOT,
 ) -> LoadedSingleModelArtifacts:
-    """지정된 조건(단일 모델명, 대표 모델, 복수 리스트, 전체)에 맞는 단일 모델과 아티팩트를 복원합니다.
+    """지정된 조건(단일 모델명, 대표 모델, 적격 풀, 복수 리스트, 전체)에 맞는 단일 모델과 아티팩트를 복원합니다.
 
     Args:
         model (Union[str, List[str]]): 로드할 모델 식별자.
             - "champion": 최종 선정된 대표 단일 모델 1개 로드.
+            - "qualified": 5대 도메인 게이트를 통과한 적격 단일 모델만 Fail-Closed 모드로 로드.
             - "xgboost", "tcn" 등: 해당 단일 모델 1개만 로드 (대소문자 무관).
             - ["xgboost", "tcn"] 등: 지정된 복수 모델만 선택 로드.
             - "all": 저장된 8종 최적 단일 모델 전체 로드.
@@ -97,11 +101,12 @@ def load_single_model(
             Defaults to DEFAULT_ARTIFACT_ROOT.
 
     Returns:
-        LoadedSingleModelArtifacts: 선택된 모델 인스턴스(model/models), 메타데이터, SHAP 및 데이터셋 컨테이너.
+        LoadedSingleModelArtifacts: 선택된 모델 인스턴스(model/models), 적격 모델 목록, 메타데이터, SHAP 및 데이터셋 컨테이너.
 
     Raises:
         FileNotFoundError: 필수 디렉터리 또는 요청한 모델·데이터 파일이 디스크에 존재하지 않을 경우 발생.
-        ValueError: 요청한 모델 식별자가 유효하지 않거나 저장된 모델 목록에 존재하지 않을 경우 발생.
+        ValueError: 요청한 모델 식별자가 유효하지 않거나, "qualified" 모드에서 적격 모델 목록이 비어 있거나
+            적격 모델 바이너리가 디스크에 누락된 경우 발생.
     """
     # 1. 아티팩트 루트 및 하위 필수 디렉터리 계층 무결성 검증
     base_path: Path = Path(artifact_root)
@@ -114,12 +119,17 @@ def load_single_model(
     strategy_dir: Path = base_path / STRATEGY_HANDOFF_DIR_NAME
 
     # 3. 요청 조건에 부합하는 단일 모델(또는 모델군) 및 메타데이터 역직렬화
-    primary_model, active_metadata, loaded_models, trained_models_metadata, batch_leaderboard = (
-        _load_single_model_layer(
-            models_dir=models_dir,
-            metadata_dir=metadata_dir,
-            requested_model=model,
-        )
+    (
+        primary_model,
+        active_metadata,
+        loaded_models,
+        trained_models_metadata,
+        batch_leaderboard,
+        qualified_model_names,
+    ) = _load_single_model_layer(
+        models_dir=models_dir,
+        metadata_dir=metadata_dir,
+        requested_model=model,
     )
 
     # 4. 백테스팅 및 앙상블 인계용 피처-타깃 및 예측 데이터셋 역직렬화
@@ -148,6 +158,7 @@ def load_single_model(
         batch_leaderboard=batch_leaderboard,
         inflection_policy_summary=inflection_policy,
         regime_cohort_audit=regime_cohort,
+        qualified_model_names=qualified_model_names,
     )
 
 
@@ -217,22 +228,104 @@ def _match_model_path(
 
     raise ValueError(
         f"요청한 모델('{target_name}')을 찾을 수 없습니다. "
-        f"선택 가능한 모델: {list(available_files.keys())} 또는 '{MODEL_SELECT_DEFAULT}', '{MODEL_SELECT_ALL}'"
+        f"선택 가능한 모델: {list(available_files.keys())} 또는 "
+        f"'{MODEL_SELECT_DEFAULT}', '{MODEL_SELECT_QUALIFIED}', '{MODEL_SELECT_ALL}'"
     )
+
+
+def _extract_qualified_model_names(
+    trained_models_metadata: Dict[str, Any],
+    champion_metadata: Dict[str, Any],
+) -> Optional[Tuple[str, ...]]:
+    """메타데이터에서 적격 모델명 튜플을 추출합니다 (trained_models_metadata 우선, champion_metadata 폴백)."""
+    # 1. 전체 학습 모델 메타데이터 우선 조회 후 키 부재 시 챔피언 메타데이터로 폴백
+    for metadata_source in (trained_models_metadata, champion_metadata):
+        if "qualified_models" not in metadata_source:
+            continue
+        raw_qualified: Any = metadata_source["qualified_models"]
+        if raw_qualified is None:
+            continue
+        if not isinstance(raw_qualified, (list, tuple)):
+            raise ValueError(
+                f"메타데이터의 'qualified_models' 형식이 올바르지 않습니다: {type(raw_qualified).__name__}"
+            )
+        deduplicated_names: List[str] = list(
+            dict.fromkeys(
+                str(name).strip() for name in raw_qualified if str(name).strip()
+            )
+        )
+        return tuple(deduplicated_names)
+
+    # 2. 두 메타데이터 모두에 적격 목록 계약이 부재한 레거시 상태 반환
+    return None
+
+
+def _load_qualified_models(
+    qualified_model_names: Optional[Tuple[str, ...]],
+    available_files: Dict[str, Path],
+) -> Dict[str, Any]:
+    """적격 모델 목록과 디스크 바이너리를 Fail-Closed 원칙으로 검증하고 선택 역직렬화합니다."""
+    # 1. 적격 목록 부재 또는 공집합 시 탈락 모델 대체 없이 즉시 Fail-Closed 차단
+    if not qualified_model_names:
+        raise ValueError(
+            "적격 모델 목록(qualified_models)이 비어 있거나 메타데이터에 존재하지 않습니다. "
+            "Fail-Closed 정책에 따라 탈락 모델로 대체하지 않고 로드를 중단합니다."
+        )
+
+    # 2. 적격 목록에 명시된 모든 모델 바이너리가 디스크에 실재하는지 사전 검증
+    normalized_available: Dict[str, Tuple[str, Path]] = {
+        _normalize_model_identifier(canonical_name): (canonical_name, file_path)
+        for canonical_name, file_path in available_files.items()
+    }
+    resolved_targets: List[Tuple[str, Path]] = []
+    missing_models: List[str] = []
+
+    for qualified_name in qualified_model_names:
+        if qualified_name in available_files and available_files[qualified_name].is_file():
+            resolved_targets.append((qualified_name, available_files[qualified_name]))
+            continue
+
+        normalized_match: Optional[Tuple[str, Path]] = normalized_available.get(
+            _normalize_model_identifier(qualified_name)
+        )
+        if normalized_match is not None and normalized_match[1].is_file():
+            resolved_targets.append(normalized_match)
+        else:
+            missing_models.append(qualified_name)
+
+    if missing_models:
+        raise ValueError(
+            f"적격 모델 바이너리({MODEL_BINARY_EXTENSION})가 디스크에 누락되었습니다: {missing_models} "
+            f"(디스크 보유 모델: {list(available_files.keys())}). "
+            "Fail-Closed 정책에 따라 탈락 모델로 대체하지 않고 로드를 중단합니다."
+        )
+
+    # 3. 검증을 통과한 적격 모델 바이너리만 선택적으로 역직렬화
+    return {
+        canonical_name: joblib.load(file_path)
+        for canonical_name, file_path in resolved_targets
+    }
 
 
 def _load_single_model_layer(
     models_dir: Path,
     metadata_dir: Path,
     requested_model: Union[str, List[str]],
-) -> Tuple[Any, Dict[str, Any], Dict[str, Any], Dict[str, Any], Optional[pd.DataFrame]]:
-    """요청된 조건(champion, 단일 모델명, 리스트, all)에 해당하는 모델과 메타데이터를 역직렬화합니다."""
+) -> Tuple[
+    Any,
+    Dict[str, Any],
+    Dict[str, Any],
+    Dict[str, Any],
+    Optional[pd.DataFrame],
+    Tuple[str, ...],
+]:
+    """요청된 조건(champion, qualified, 단일 모델명, 리스트, all)에 해당하는 모델과 메타데이터를 역직렬화합니다."""
     # 1. 메타데이터 및 마스터 리더보드 파일 경로 정의
     single_metadata_path: Path = metadata_dir / SINGLE_MODEL_METADATA_FILENAME
     trained_metadata_path: Path = metadata_dir / TRAINED_MODELS_METADATA_FILENAME
     leaderboard_path: Path = metadata_dir / BATCH_LEADERBOARD_FILENAME
 
-    # 2. 대표 모델 메타데이터 및 전체 학습 모델 메타데이터/리더보드 로드
+    # 2. 대표 모델 메타데이터, 전체 학습 모델 메타데이터/리더보드 및 적격 모델 목록 추출
     if not single_metadata_path.exists():
         raise FileNotFoundError(f"단일 모델 메타데이터 파일이 누락되었습니다: {single_metadata_path}")
 
@@ -248,6 +341,14 @@ def _load_single_model_layer(
     if leaderboard_path.exists():
         batch_leaderboard = pd.read_parquet(leaderboard_path)
 
+    raw_qualified_names: Optional[Tuple[str, ...]] = _extract_qualified_model_names(
+        trained_models_metadata=trained_models_metadata,
+        champion_metadata=base_metadata,
+    )
+    qualified_model_names: Tuple[str, ...] = (
+        raw_qualified_names if raw_qualified_names is not None else ()
+    )
+
     # 3. 요청 모드(문자열 또는 리스트)에 따른 모델 바이너리 선택적 역직렬화
     available_files: Dict[str, Path] = _resolve_available_model_files(models_dir=models_dir)
     loaded_models: Dict[str, Any] = {}
@@ -257,6 +358,11 @@ def _load_single_model_layer(
         if normalized_req == _normalize_model_identifier(MODEL_SELECT_ALL):
             for canonical_name, file_path in available_files.items():
                 loaded_models[canonical_name] = joblib.load(file_path)
+        elif normalized_req == _normalize_model_identifier(MODEL_SELECT_QUALIFIED):
+            loaded_models = _load_qualified_models(
+                qualified_model_names=raw_qualified_names,
+                available_files=available_files,
+            )
         elif normalized_req == _normalize_model_identifier(MODEL_SELECT_DEFAULT):
             default_path: Path = models_dir / DEFAULT_SINGLE_MODEL_FILENAME
             if not default_path.exists():
@@ -295,7 +401,14 @@ def _load_single_model_layer(
             "hyperparameters", active_metadata.get("hyperparameters", {})
         )
 
-    return primary_model, active_metadata, loaded_models, trained_models_metadata, batch_leaderboard
+    return (
+        primary_model,
+        active_metadata,
+        loaded_models,
+        trained_models_metadata,
+        batch_leaderboard,
+        qualified_model_names,
+    )
 
 
 def _load_strategy_layer(strategy_dir: Path) -> Tuple[pd.DataFrame, pd.DataFrame]:

@@ -18,6 +18,7 @@ from src.model.evaluation.schema import (
 DEFAULT_ANONYMOUS_MODEL_NAME: str = "AnonymousRegressor"      # 모델 객체 없이 예측값만 평가할 때 사용할 기본 식별 명칭
 PREDICTION_SERIES_SUFFIX: str = "_prediction"                 # 배열 형태의 예측값을 Series로 변환할 때 부여할 접미사
 FROZEN_PRED_STD_ATTR: str = "pred_std_"                       # 학습 단계에서 동결된 예측값 표준편차 속성명
+DEFAULT_HOLDING_PERIOD: int = 20                              # 중첩 타깃 예측 호라이즌 및 비중첩 위상 보폭 기본값(영업일)
 
 # [타겟 표준편차 정규화 및 안전 방어 설정]
 DEFAULT_FALLBACK_STD: float = 1.0                             # 표본 부족 또는 분산 0 발생 시 적용할 안전한 기본 표준편차
@@ -36,16 +37,42 @@ class ModelEvaluator:
 
     Attributes:
         weights (Weights): 핵심 평가 계층(ML, Factor) 복합 스코어링 가중치 DTO.
+        holding_period (int): 타깃 예측 호라이즌 및 중첩 시계열 보정 보유 기간(영업일).
+        beta_neutral_tstat (bool): Newey-West HAC 단일 알파 t-통계량 산출 시 베타 중립 가중치 중심화 적용 여부.
     """
 
-    def __init__(self, weights: Optional[Weights] = None) -> None:
+    def __init__(
+        self,
+        weights: Optional[Weights] = None,
+        holding_period: int = DEFAULT_HOLDING_PERIOD,
+        beta_neutral_tstat: bool = True,
+    ) -> None:
         """ModelEvaluator 인스턴스를 초기화합니다.
 
         Args:
             weights (Optional[Weights]): 복합 스코어링 가중치 DTO. 기본값은 None(기본 가중치 적용).
+            holding_period (int): 타깃 예측 호라이즌 및 HAC/위상 보정 보유 기간(영업일).
+                기본값은 DEFAULT_HOLDING_PERIOD(20).
+            beta_neutral_tstat (bool): Newey-West HAC 단일 알파 유의성 산출 시 포지션 가중치 평균 중심화
+                (베타 중립) 적용 여부. 기본값은 True.
+
+        Raises:
+            ValueError: holding_period가 1 이상의 정수가 아닌 경우 발생.
         """
-        # 1. 외부 주입 가중치가 없을 경우 기본 Weights 인스턴스로 상태 초기화
+        # 1. 보유 기간 파라미터 무결성 검증
+        if (
+            isinstance(holding_period, bool)
+            or not isinstance(holding_period, int)
+            or holding_period < 1
+        ):
+            raise ValueError(
+                f"holding_period must be an integer >= 1, got {holding_period!r}."
+            )
+
+        # 2. 외부 주입 가중치, 보유 기간 및 베타 중립 통계 검정 설정 초기화
         self.weights: Weights = weights or Weights()
+        self.holding_period: int = holding_period
+        self.beta_neutral_tstat: bool = bool(beta_neutral_tstat)
 
     def evaluate(
         self,
@@ -72,12 +99,14 @@ class ModelEvaluator:
         y_true_array: np.ndarray = _to_flattened_float_array(data=y_test)
         y_pred_array: np.ndarray = _to_flattened_float_array(data=predictions)
 
-        # 3. 학습 단계에서 동결된 예측 표준편차를 추출하여 10대 평가지표 일괄 산출
+        # 3. 학습 단계에서 동결된 예측 표준편차, 보유 기간 및 베타 중립 옵션을 주입하여 10대 평가지표 일괄 산출
         effective_pred_std: Optional[float] = getattr(model, FROZEN_PRED_STD_ATTR, None)
         metric_dict: Dict[EvaluationMetric, float] = _calculate_metrics(
             y_true=y_true_array,
             y_pred=y_pred_array,
             pred_std=effective_pred_std,
+            holding_period=self.holding_period,
+            beta_neutral=self.beta_neutral_tstat,
         )
 
         # 4. 정규화용 타겟 표준편차 및 가중 복합 스코어 산출 후 결과 DTO 반환
@@ -124,10 +153,12 @@ class ModelEvaluator:
         y_true_array: np.ndarray = _to_flattened_float_array(data=y_true)
         y_pred_array: np.ndarray = _to_flattened_float_array(data=predictions_series)
 
-        # 2. 10대 원자적 평가지표 및 정규화용 타겟 표준편차 산출
+        # 2. 10대 원자적 평가지표(보유 기간 및 베타 중립 옵션 반영) 및 정규화용 타겟 표준편차 산출
         metric_dict: Dict[EvaluationMetric, float] = _calculate_metrics(
             y_true=y_true_array,
             y_pred=y_pred_array,
+            holding_period=self.holding_period,
+            beta_neutral=self.beta_neutral_tstat,
         )
         effective_target_std: float = _calculate_std(
             y_true=y_true_array,
@@ -182,12 +213,17 @@ def _calculate_metrics(
     y_true: np.ndarray,
     y_pred: np.ndarray,
     pred_std: Optional[float] = None,
+    holding_period: int = DEFAULT_HOLDING_PERIOD,
+    beta_neutral: bool = True,
 ) -> Dict[EvaluationMetric, float]:
     """10대 원자적 금융 및 통계 평가 지표를 일괄 연산하여 딕셔너리로 반환합니다."""
-    # 1. 팩터 신호(Rank IC)의 순위 단조성 통계 유의성(t-stat, p-val) 산출
-    factor_t_statistic, factor_p_value = metrics.rank_ic_tstat(
+    # 1. 중첩 호라이즌 자기상관 및 베타 중립 옵션을 보정한 Newey-West HAC 단일 알파 통계 유의성 산출
+    factor_t_statistic, factor_p_value = metrics.newey_west_tstat(
         y_true=y_true,
         y_pred=y_pred,
+        holding_period=holding_period,
+        pred_std=pred_std,
+        beta_neutral=beta_neutral,
     )
 
     # 2. 4대 평가 계층(예측 오차, 팩터 품질, 금융 성과, 통계 유의성) 10대 지표 매핑 및 반환
@@ -195,16 +231,33 @@ def _calculate_metrics(
         EvaluationMetric.MDA: metrics.mda(y_true=y_true, y_pred=y_pred),
         EvaluationMetric.RMSE: metrics.rmse(y_true=y_true, y_pred=y_pred),
         EvaluationMetric.MAE: metrics.mae(y_true=y_true, y_pred=y_pred),
-        EvaluationMetric.RANK_IC: metrics.rank_ic(y_true=y_true, y_pred=y_pred),
-        EvaluationMetric.ICIR: metrics.icir(y_true=y_true, y_pred=y_pred),
+        EvaluationMetric.RANK_IC: metrics.rank_ic(
+            y_true=y_true,
+            y_pred=y_pred,
+            holding_period=holding_period,
+        ),
+        EvaluationMetric.ICIR: metrics.icir(
+            y_true=y_true,
+            y_pred=y_pred,
+            holding_period=holding_period,
+        ),
         EvaluationMetric.SIGNAL_SHARPE: metrics.signal_sharpe(
-            y_true=y_true, y_pred=y_pred, pred_std=pred_std
+            y_true=y_true,
+            y_pred=y_pred,
+            holding_period=holding_period,
+            pred_std=pred_std,
         ),
         EvaluationMetric.SORTINO_RATIO: metrics.sortino_ratio(
-            y_true=y_true, y_pred=y_pred, pred_std=pred_std
+            y_true=y_true,
+            y_pred=y_pred,
+            holding_period=holding_period,
+            pred_std=pred_std,
         ),
         EvaluationMetric.MDD: metrics.mdd(
-            y_true=y_true, y_pred=y_pred, pred_std=pred_std
+            y_true=y_true,
+            y_pred=y_pred,
+            holding_period=holding_period,
+            pred_std=pred_std,
         ),
         EvaluationMetric.FACTOR_T_STAT: factor_t_statistic,
         EvaluationMetric.FACTOR_P_VAL: factor_p_value,

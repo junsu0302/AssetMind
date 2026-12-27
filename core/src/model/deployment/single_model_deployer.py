@@ -1,6 +1,6 @@
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import joblib
 import matplotlib.pyplot as plt
@@ -25,6 +25,9 @@ DEFAULT_CHAMPION_MODEL_NAME: str = "champion_regressor"  # 챔피언 모델명 �
 FEATURE_NAME_COL: str = "Feature Name"  # 중요도 감사표 피처명 표준 컬럼명
 MEAN_ABS_SHAP_COL: str = "Mean |SHAP|"  # 중요도 감사표 평균 절대 SHAP 표준 컬럼명
 SIGNAL_CORR_COL: str = "Signal Corr"  # 중요도 감사표 신호 상관계수 표준 컬럼명
+FINAL_VERDICT_COL: str = "final_verdict"  # 게이트 감사 리포트 최종 적격 판정 컬럼명
+VERDICT_QUALIFIED: str = "QUALIFIED"  # 5대 도메인 게이트 전수 통과 적격 판정 식별자
+VERDICT_DISQUALIFIED: str = "DISQUALIFIED"  # 5대 도메인 게이트 미통과 탈락 판정 식별자
 
 # ==============================================================================
 # Public API Functions
@@ -83,6 +86,7 @@ def deploy_single_model(
             feature_names=feature_names,
             models_directory=target_directories[MODELS_DIR_NAME],
             metadata_directory=target_directories[MODEL_METADATA_DIR_NAME],
+            champion_result=champion_result,
         )
 
     # 5. 모델 평가 시각화 플롯 영속화
@@ -309,23 +313,134 @@ def _resolve_or_compute_importance_report(
     return report_dataframe
 
 
+def _extract_qualification_status(
+    champion_result: Any,
+    candidate_names: Sequence[str],
+) -> Tuple[List[str], List[str], Dict[str, str]]:
+    """챔피언 선별 결과의 감사 리포트 또는 적격 모델 목록에서 적격·탈락 모델군과 판정 맵을 추출합니다."""
+    # 1. 후보 모델 목록의 순서를 보존하며 중복 제거
+    ordered_candidates: List[str] = list(
+        dict.fromkeys(str(name) for name in candidate_names)
+    )
+
+    # 2. audit_report의 final_verdict 컬럼이 유효한 경우 최우선으로 판정 추출
+    audit_report: Any = getattr(champion_result, "audit_report", None)
+    if (
+        isinstance(audit_report, pd.DataFrame)
+        and not audit_report.empty
+        and FINAL_VERDICT_COL in audit_report.columns
+    ):
+        if "model_name" in audit_report.columns:
+            raw_pairs = zip(
+                audit_report["model_name"],
+                audit_report[FINAL_VERDICT_COL],
+            )
+        else:
+            raw_pairs = audit_report[FINAL_VERDICT_COL].items()
+
+        audit_verdicts: Dict[str, str] = {
+            str(name): (
+                VERDICT_DISQUALIFIED
+                if pd.isna(verdict)
+                else str(verdict).strip().upper()
+            )
+            for name, verdict in raw_pairs
+        }
+        target_names: List[str] = (
+            ordered_candidates if ordered_candidates else list(audit_verdicts.keys())
+        )
+        verdict_map: Dict[str, str] = {
+            name: audit_verdicts.get(name, VERDICT_DISQUALIFIED)
+            for name in target_names
+        }
+        qualified_models: List[str] = [
+            name for name in target_names if verdict_map[name] == VERDICT_QUALIFIED
+        ]
+        disqualified_models: List[str] = [
+            name for name in target_names if verdict_map[name] != VERDICT_QUALIFIED
+        ]
+        return qualified_models, disqualified_models, verdict_map
+
+    # 3. audit_report 부재 시 champion_result.qualified_model_names 속성으로 폴백 추출
+    raw_qualified: Any = getattr(champion_result, "qualified_model_names", None)
+    if isinstance(raw_qualified, (tuple, list, set, frozenset)):
+        qualified_from_attr: List[str] = list(
+            dict.fromkeys(str(name) for name in raw_qualified)
+        )
+        qualified_set = set(qualified_from_attr)
+        target_names = (
+            ordered_candidates if ordered_candidates else qualified_from_attr
+        )
+        verdict_map = {
+            name: (
+                VERDICT_QUALIFIED if name in qualified_set else VERDICT_DISQUALIFIED
+            )
+            for name in target_names
+        }
+        qualified_models = [name for name in target_names if name in qualified_set]
+        disqualified_models = [
+            name for name in target_names if name not in qualified_set
+        ]
+        return qualified_models, disqualified_models, verdict_map
+
+    # 4. 두 정보 모두 부재한 레거시·모의 객체에 대해서는 전체 후보를 적격으로 안전 폴백
+    fallback_verdict_map: Dict[str, str] = {
+        name: VERDICT_QUALIFIED for name in ordered_candidates
+    }
+    return list(ordered_candidates), [], fallback_verdict_map
+
+
 def _extract_champion_metadata(
     champion_result: Any, feature_names: List[str]
 ) -> Dict[str, Any]:
     """챔피언 선별 결과로부터 피처 목록, 하이퍼파라미터 및 게이트 리포트를 추출합니다."""
-    # 1. 기본 모델 식별 정보 및 하이퍼파라미터 구성
+    # 1. 챔피언 모델 식별명 및 적격성 감사 대상 후보 목록 도출
+    champion_model_name: str = str(
+        getattr(champion_result, "champion_model_name", DEFAULT_CHAMPION_MODEL_NAME)
+    )
+    evaluation_results: Any = getattr(champion_result, "evaluation_results", None)
+    if isinstance(evaluation_results, dict) and evaluation_results:
+        candidate_names: List[str] = list(evaluation_results.keys())
+    else:
+        audit_report_obj: Any = getattr(champion_result, "audit_report", None)
+        raw_qualified_attr: Any = getattr(
+            champion_result, "qualified_model_names", None
+        )
+        if (
+            isinstance(audit_report_obj, pd.DataFrame)
+            and not audit_report_obj.empty
+            and FINAL_VERDICT_COL in audit_report_obj.columns
+        ):
+            candidate_names = []
+        elif isinstance(raw_qualified_attr, (tuple, list, set, frozenset)):
+            candidate_names = list(
+                dict.fromkeys(
+                    [*(str(name) for name in raw_qualified_attr), champion_model_name]
+                )
+            )
+        else:
+            candidate_names = [champion_model_name]
+
+    qualified_models, disqualified_models, _ = _extract_qualification_status(
+        champion_result=champion_result,
+        candidate_names=candidate_names,
+    )
+
+    # 2. 기본 모델 식별 정보, 폴백 여부, 적격 풀 요약 및 하이퍼파라미터 구성
     metadata: Dict[str, Any] = {
-        "model_name": str(
-            getattr(champion_result, "champion_model_name", DEFAULT_CHAMPION_MODEL_NAME)
-        ),
+        "model_name": champion_model_name,
         "feature_names": feature_names,
         "feature_count": len(feature_names),
+        "is_fallback": bool(getattr(champion_result, "is_fallback", False)),
+        "qualified_models": qualified_models,
+        "disqualified_models": disqualified_models,
+        "qualified_count": len(qualified_models),
         "hyperparameters": _extract_model_hyperparameters(
             champion_result.champion_model
         ),
     }
 
-    # 2. 요약 리포트 및 감사 리포트 데이터프레임이 존재할 경우 레코드 리스트로 병합
+    # 3. 요약 리포트 및 감사 리포트 데이터프레임이 존재할 경우 레코드 리스트로 병합
     for report_attr in ["champion_summary_report", "audit_report"]:
         report_obj: Any = getattr(champion_result, report_attr, None)
         if isinstance(report_obj, pd.DataFrame):
@@ -435,22 +550,34 @@ def _extract_batch_models_metadata(
     best_models: Dict[str, Any],
     feature_names: List[str],
     total_elapsed_seconds: Optional[float] = None,
+    champion_result: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """일괄 학습된 전체 최적 모델의 파일명, 클래스 타입 및 하이퍼파라미터 명세를 추출합니다."""
-    # 1. 개별 후보 모델별 클래스명, 파일명, 하이퍼파라미터 레지스트리 구성
+    """일괄 학습된 전체 최적 모델의 파일명, 클래스 타입, 적격 판정 및 하이퍼파라미터 명세를 추출합니다."""
+    # 1. 챔피언 선별 결과로부터 후보별 적격·탈락 목록 및 최종 판정 맵 추출
+    model_names: List[str] = list(best_models.keys())
+    qualified_models, disqualified_models, verdict_map = _extract_qualification_status(
+        champion_result=champion_result,
+        candidate_names=model_names,
+    )
+
+    # 2. 개별 후보 모델별 클래스명, 파일명, 최종 판정, 하이퍼파라미터 레지스트리 구성
     models_registry_metadata: Dict[str, Dict[str, Any]] = {}
     for model_name, model_instance in best_models.items():
         models_registry_metadata[model_name] = {
             "model_name": model_name,
             "model_class": type(model_instance).__name__,
             "artifact_filename": f"{model_name}{MODEL_BINARY_EXTENSION}",
+            FINAL_VERDICT_COL: verdict_map.get(model_name, VERDICT_DISQUALIFIED),
             "hyperparameters": _extract_model_hyperparameters(model_instance),
         }
 
-    # 2. 전체 학습 모델 종합 메타데이터 반환
+    # 3. 전체 학습 모델 종합 메타데이터 반환
     return {
         "model_count": len(best_models),
-        "model_names": list(best_models.keys()),
+        "model_names": model_names,
+        "qualified_models": qualified_models,
+        "disqualified_models": disqualified_models,
+        "qualified_count": len(qualified_models),
         "feature_names": feature_names,
         "feature_count": len(feature_names),
         "total_elapsed_seconds": total_elapsed_seconds,
@@ -463,6 +590,7 @@ def _persist_batch_models_layer(
     feature_names: List[str],
     models_directory: Path,
     metadata_directory: Path,
+    champion_result: Optional[Any] = None,
 ) -> None:
     """후보 최적 모델 바이너리는 models 폴더에, 메타데이터와 리더보드는 metadata 폴더에 영속화합니다."""
     # 1. 후보 최적 모델 인스턴스별 바이너리 일괄 저장
@@ -485,6 +613,7 @@ def _persist_batch_models_layer(
             best_models=best_models,
             feature_names=feature_names,
             total_elapsed_seconds=total_elapsed_seconds,
+            champion_result=champion_result,
         )
         _save_json(
             payload=batch_metadata_payload,

@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import Dict, List
+from typing import Dict, List, Optional
 import pandas as pd
 
 
@@ -53,6 +53,7 @@ class OverfittingAuditResult:
         dsr (float): HPO 시도 횟수 보정 샤프 신뢰확률 ([0.0, 1.0]).
         is_passed (bool): 과적합 통제 게이트 전수 통과 여부.
         violations (List[str]): 과적합 임계치 위반 사유 리스트.
+        pbo (Optional[float]): CSCV 기반 백테스트 과적합 확률 ([0.0, 1.0], 미산출 시 None).
     """
     model_name: str
     gdr_score: float
@@ -61,6 +62,7 @@ class OverfittingAuditResult:
     dsr: float
     is_passed: bool
     violations: List[str]
+    pbo: Optional[float] = None
 
 
 # ==============================================================================

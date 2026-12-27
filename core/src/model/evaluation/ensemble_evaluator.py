@@ -80,7 +80,7 @@ from src.model.evaluation.schema import (
     EvaluationMetric,
     EvaluationResult,
 )
-from src.model.optimization.overfit.overfit_oof_dsr import (
+from src.model.optimization.overfit import (
     ANNUAL_TRADING_DAYS,
     MIN_PHASE_OBSERVATIONS,
     evaluate_oof_dsr_overfit,
@@ -164,7 +164,7 @@ def evaluate_ensemble(
             - "oof_leaderboard" (pd.DataFrame): OOF 적격 후보들의 계층 점수, `composite_score` 및 `rank` 리더보드.
             - "test_leaderboard" (Optional[pd.DataFrame]): Test 5대 전수 게이트 통과 후보들의 최종 리더보드.
             - "full_comparison_table" (pd.DataFrame): 탈락 모델 포함 전체 후보의 OOF·Test 전수 지표 비교표.
-            - "overfit_diagnostics_table" (Optional[pd.DataFrame]): Test 제공 시 GDR·RIR·DSR 일반화 열화 진단표.
+            - "overfit_diagnostics_table" (Optional[pd.DataFrame]): Test 제공 시 GDR·RIR·DSR·PBO 일반화 열화 진단표.
             - "superiority_table" (pd.DataFrame): 단일 1위 및 균등 기준선 대비 DM·Newey-West 우월성 검정표.
             - "ablation_waterfall_table" (pd.DataFrame): 단일 1위 -> 균등 -> 가지치기 전 -> 최종 4단계 성능 추적표.
             - "diversification_summary" (Dict[str, Any]): 정예 모델 잔차 상관행렬 및 RMSE·MDD 절감률 요약.
@@ -243,7 +243,8 @@ def evaluate_ensemble(
         ),
     )
 
-    # [설계 의도] 4~5. OOF 4대 절대 도메인 게이트 감사 리포트와 적격 후보 리더보드를 일관된 게이트로 산출함
+    # [설계 의도] 4~5. OOF(전구간 양측 HAC 검정, is_holdout=False) 4대 절대 도메인 게이트 감사 리포트와
+    # 적격 후보 리더보드를 일관된 게이트로 산출함
     oof_metrics_by_model: Dict[str, Dict[EvaluationMetric, float]] = {
         candidate_name: dict(result.metrics)
         for candidate_name, result in oof_results.items()
@@ -257,6 +258,7 @@ def evaluate_ensemble(
         overfit_gate=effective_overfit_gate,
         cv_context=None,
         target_std=cv_target_std,
+        is_holdout=False,
     )
     oof_leaderboard: pd.DataFrame = get_score(
         candidates_metrics=oof_metrics_by_model,
@@ -320,6 +322,11 @@ def evaluate_ensemble(
             overfit_gate=effective_overfit_gate,
             cv_context=overfit_context,
             target_std=test_target_std,
+            is_holdout=True,
+        )
+        holdout_stat_gate: StatisticalGate = StatisticalGate(
+            min_factor_tstat=effective_stat_gate.min_holdout_factor_tstat,
+            min_holdout_factor_tstat=effective_stat_gate.min_holdout_factor_tstat,
         )
         overfit_passed_test_metrics: Dict[str, Dict[EvaluationMetric, float]] = {
             candidate_name: metric_map
@@ -331,7 +338,7 @@ def evaluate_ensemble(
             ml_gate=effective_ml_gate,
             factor_gate=effective_factor_gate,
             finance_gate=effective_finance_gate,
-            stat_gate=effective_stat_gate,
+            stat_gate=holdout_stat_gate,
             weights=effective_weights,
             target_std=test_target_std,
         )
@@ -1065,10 +1072,11 @@ def _evaluate_partition_candidates(
             candidate_name
         )
 
-        factor_t_statistic, factor_p_value = metrics.rank_ic_tstat(
+        factor_t_statistic, factor_p_value = metrics.newey_west_tstat(
             y_true=y_true_values,
             y_pred=y_pred_values,
             holding_period=forecast_horizon,
+            pred_std=candidate_pred_std,
         )
         candidate_metrics: Dict[EvaluationMetric, float] = {
             EvaluationMetric.MDA: float(
@@ -1154,7 +1162,7 @@ def _build_overfit_cv_context(
     metric_weights: Optional[Weights] = None,
     dsr_overrides: Optional[Mapping[str, float]] = None,
 ) -> Tuple[Dict[str, Dict[str, Any]], pd.DataFrame]:
-    """CV Fold별 점수 편차와 다중검정 보정 DSR을 집계하여 OverfitGate 컨텍스트와 일반화 열화 진단표를 조립합니다."""
+    """CV Fold별 점수 편차, 다중검정 보정 DSR 및 선택적 PBO를 집계하여 OverfitGate 컨텍스트와 일반화 열화 진단표를 조립합니다."""
     y_oof_values: np.ndarray = y_oof.to_numpy(dtype=np.float64, copy=True)
 
     # [설계 의도] 1. oof_fold_ids가 제공된 경우 Student-t 동적 신뢰 하한 검증을 위해 Fold별 복합 점수 표준편차를 산출함
@@ -1261,7 +1269,9 @@ def _build_overfit_cv_context(
         OPTIMIZED_ENSEMBLE_NAME: full_trial_sharpes,
     }
 
-    # [설계 의도] 3. 후보별 DSR·Fold 표준편차·레짐 타깃 표준편차를 결합하여 check_overfit_gate 정량 진단을 수행함
+    # [설계 의도] 3. 최적화 패키지의 PBO 진단값(pbo_report 또는 metadata["pbo"])을 추출하고
+    # 후보별 DSR·PBO·Fold 표준편차·레짐 타깃 표준편차를 결합하여 check_overfit_gate 정량 진단을 수행함
+    ensemble_pbo: Optional[float] = _extract_ensemble_pbo(optimization_package)
     overfit_context: Dict[str, Dict[str, Any]] = {}
     diagnostics_records: List[Dict[str, Any]] = []
 
@@ -1289,6 +1299,12 @@ def _build_overfit_cv_context(
         else:
             candidate_dsr = 1.0
 
+        candidate_pbo: Optional[float] = (
+            ensemble_pbo
+            if candidate_name
+            in (OPTIMIZED_ENSEMBLE_NAME, PRE_PRUNING_ENSEMBLE_NAME)
+            else None
+        )
         candidate_cv_score_std: Optional[float] = fold_score_stds[
             candidate_name
         ]
@@ -1302,6 +1318,7 @@ def _build_overfit_cv_context(
             cv_target_std=cv_target_std,
             test_target_std=test_target_std,
             cv_score_std=candidate_cv_score_std,
+            pbo=candidate_pbo,
         )
 
         overfit_context[candidate_name] = {
@@ -1309,6 +1326,7 @@ def _build_overfit_cv_context(
             "cv_score": float(oof_result.composite_score),
             "test_score": float(test_result.composite_score),
             "dsr": candidate_dsr,
+            "pbo": candidate_pbo,
             "cv_target_std": float(cv_target_std),
             "cv_score_std": candidate_cv_score_std,
         }
@@ -1326,6 +1344,11 @@ def _build_overfit_cv_context(
                 "gdr_mdd": float(gdr_mdd),
                 "rir": float(rir),
                 "dsr": candidate_dsr,
+                "pbo": (
+                    float(candidate_pbo)
+                    if candidate_pbo is not None
+                    else float("nan")
+                ),
                 "overfit_gate_pass": bool(is_passed),
                 "key_violations": (
                     " | ".join(violations) if violations else "None"
@@ -1337,6 +1360,63 @@ def _build_overfit_cv_context(
         diagnostics_records
     ).set_index("model_name")
     return overfit_context, overfit_diagnostics_table
+
+
+def _extract_ensemble_pbo(
+    optimization_package: Mapping[str, Any],
+) -> Optional[float]:
+    """최적화 패키지의 pbo_report 또는 metadata에서 앙상블 PBO 확률을 안전하게 추출합니다."""
+    # 1. 최상위 pbo_report 존재 시 컨테이너 구조 무결성을 선제 검증하고 비정상 구조는 Fail-Closed(NaN) 차단
+    source_name: Optional[str] = None
+    raw_pbo: Any = None
+
+    pbo_report: Any = optimization_package.get("pbo_report")
+    if pbo_report is not None:
+        if not isinstance(pbo_report, Mapping):
+            logger.warning(
+                "Invalid non-mapping pbo_report in optimization_package (%r); "
+                "converting to NaN to fail OverfitGate safely.",
+                pbo_report,
+            )
+            return float("nan")
+        if len(pbo_report) > 0 and "pbo" not in pbo_report:
+            logger.warning(
+                "Malformed pbo_report missing 'pbo' key in optimization_package (keys=%s); "
+                "converting to NaN to fail OverfitGate safely.",
+                sorted(str(k) for k in pbo_report.keys()),
+            )
+            return float("nan")
+        if pbo_report.get("pbo") is not None:
+            source_name = "pbo_report['pbo']"
+            raw_pbo = pbo_report["pbo"]
+
+    # 2. pbo_report가 미제공·None·빈 매핑 또는 {"pbo": None}인 경우에만 metadata["pbo"] 보조 조회
+    if source_name is None:
+        package_metadata: Any = optimization_package.get("metadata")
+        if (
+            isinstance(package_metadata, Mapping)
+            and package_metadata.get("pbo") is not None
+        ):
+            source_name = "metadata['pbo']"
+            raw_pbo = package_metadata["pbo"]
+
+    # 3. PBO가 미제공 또는 명시적 None이면 기존 호환성 유지를 위해 None 반환
+    if source_name is None:
+        return None
+
+    # 4. bool·np.bool_ 제외 파이썬·NumPy 수치 스칼라는 float 변환, 비수치 오염 값은 경고 후 NaN 반환
+    if not isinstance(raw_pbo, (bool, np.bool_)) and isinstance(
+        raw_pbo, (int, float, np.integer, np.floating)
+    ):
+        return float(raw_pbo)
+
+    logger.warning(
+        "Invalid non-numeric PBO value in optimization_package.%s (%r); "
+        "converting to NaN to fail OverfitGate safely.",
+        source_name,
+        raw_pbo,
+    )
+    return float("nan")
 
 
 def _evaluate_statistical_superiority(
