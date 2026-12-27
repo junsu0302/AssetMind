@@ -4,16 +4,18 @@ import time
 from typing import Any, Dict, List, Optional, Tuple, Type
 import pandas as pd
 
+from src.config.schemas.model import ModelConfig
 from src.dataset.walk_forward_splitter import WalkForwardSplitter
 from src.model.core.base.abstract_regressor import AbstractRegressor
+# [macOS ARM64 OpenMP 충돌 방지] XGBoost(libomp)를 PyTorch(DL)보다 선행 로드해 SIGSEGV를 차단함
+from src.model.core.ml.xgboost_regressor import XGBoostRegressor
+from src.model.core.ml.catboost_regressor import CatBoostRegressor
+from src.model.core.ml.elasticnet_regressor import ElasticNetRegressor
+from src.model.core.ml.random_forest_regressor import RandomForestRegressor
 from src.model.core.dl.dcn_v2_regressor import DCNv2Regressor
 from src.model.core.dl.ft_transformer_regressor import FTTransformerRegressor
 from src.model.core.dl.tabular_resnet_regressor import TabularResNetRegressor
 from src.model.core.dl.tcn_regressor import TCNRegressor
-from src.model.core.ml.catboost_regressor import CatBoostRegressor
-from src.model.core.ml.elasticnet_regressor import ElasticNetRegressor
-from src.model.core.ml.random_forest_regressor import RandomForestRegressor
-from src.model.core.ml.xgboost_regressor import XGBoostRegressor
 from src.model.evaluation.criteria import Weights
 from src.model.evaluation.model_evaluator import ModelEvaluator
 from src.model.evaluation.schema import EvaluationMetric
@@ -22,6 +24,7 @@ from src.model.optimization.search_space import (
     get_search_spaces,
 )
 from src.model.optimization.walk_forward_optimizer import (
+    SELECTION_SOURCE_AUTO_RETRY_TRIAL,
     SingleOptimizationResult,
     WalkForwardOptimizer,
 )
@@ -55,6 +58,7 @@ DEFAULT_N_TRIALS: int = 50                                         # 모델별 O
 DEFAULT_PATIENCE: int = 20                                         # Optuna 조기 종료 허용 연속 미개선 Trial 수
 DEFAULT_RANDOM_STATE: int = 42                                     # 실험 재현성 보장을 위한 기본 난수 시드
 DEFAULT_N_JOBS: int = 1                                            # Optuna 기본 병렬 실행 워커 수
+_UNSET: Any = object()                                             # 명시 인자 미전달과 None 전달을 구분하는 내부 센티널 객체
 
 # [마스터 리더보드 정산 및 수치 포맷팅 설정]
 RAW_SCORE_SORT_COLUMN: str = "_raw_score"                          # 리더보드 내림차순 정렬용 임시 스코어 컬럼명
@@ -105,10 +109,11 @@ class ModelOptimizer:
         weights (Weights): 핵심 계층(ML, Factor) 복합 스코어 가중치 DTO.
         evaluator (ModelEvaluator): 10대 지표 및 복합 스코어 산출 평가 엔진.
         n_trials (int): 각 모델별 Optuna 최대 탐색 횟수.
-        patience (int): Optuna 조기 종료 기준 연속 미개선 Trial 수.
+        patience (Optional[int]): Optuna 조기 종료 기준 연속 미개선 Trial 수.
         random_state (int): 재현성 확보용 난수 시드값.
         timeout (Optional[float]): 모델별 최적화 최대 허용 시간(초).
         n_jobs (int): Optuna 병렬 실행 워커 수.
+        model_config (Optional[ModelConfig]): 하위 WalkForwardOptimizer에 일관 주입할 모델 통합 설정.
     """
 
     def __init__(
@@ -117,45 +122,158 @@ class ModelOptimizer:
         splitter: Optional[WalkForwardSplitter] = None,
         weights: Optional[Weights] = None,
         evaluator: Optional[ModelEvaluator] = None,
-        n_trials: int = DEFAULT_N_TRIALS,
-        patience: int = DEFAULT_PATIENCE,
-        random_state: int = DEFAULT_RANDOM_STATE,
+        n_trials: int = _UNSET,
+        patience: Optional[int] = _UNSET,
+        random_state: int = _UNSET,
         timeout: Optional[float] = None,
-        n_jobs: int = DEFAULT_N_JOBS,
+        n_jobs: int = _UNSET,
+        model_config: Optional[ModelConfig] = None,
     ) -> None:
         """ModelOptimizer 인스턴스와 HPO 실행 제어 설정을 초기화합니다.
+
+        명시 인자가 전달되면 최우선 적용하며, 생략된 항목은 `model_config`가 제공된 경우
+        `model_config`에서 상속하고 미제공 시 기본 상수를 사용합니다.
 
         Args:
             search_spaces (Optional[Dict[str, Dict[str, Dict[str, Any]]]]): 모델별 탐색 공간 맵. 기본값은 None.
             splitter (Optional[WalkForwardSplitter]): 시계열 교차검증 분할기. 기본값은 None.
             weights (Optional[Weights]): 복합 스코어 가중치 DTO. 기본값은 None.
             evaluator (Optional[ModelEvaluator]): 10대 지표 산출 평가 엔진. 기본값은 None.
-            n_trials (int): 각 모델별 Optuna 시도 횟수. 기본값은 DEFAULT_N_TRIALS.
-            patience (int): Optuna 조기 종료 기준 연속 Trial 수. 기본값은 DEFAULT_PATIENCE.
-            random_state (int): 재현성 확보용 난수 시드값. 기본값은 DEFAULT_RANDOM_STATE.
+            n_trials (int): 각 모델별 Optuna 시도 횟수. 기본값은 ModelConfig 또는 DEFAULT_N_TRIALS.
+            patience (Optional[int]): Optuna 조기 종료 기준 연속 Trial 수. 기본값은 ModelConfig 또는 DEFAULT_PATIENCE.
+            random_state (int): 재현성 확보용 난수 시드값. 기본값은 ModelConfig 또는 DEFAULT_RANDOM_STATE.
             timeout (Optional[float]): 모델별 최적화 최대 허용 시간(초). 기본값은 None.
-            n_jobs (int): Optuna 병렬 실행 워커 수. 기본값은 DEFAULT_N_JOBS.
+            n_jobs (int): Optuna 병렬 실행 워커 수. 기본값은 ModelConfig 또는 DEFAULT_N_JOBS.
+            model_config (Optional[ModelConfig]): CV·가중치·HPO·소프트 페널티(NRMSE 포함)·
+                과적합 검증(PBO n_subblocks 및 Auto-Retry 포함) SSOT 통합 설정. 기본값은 None.
+
+        Raises:
+            TypeError: `model_config`가 `ModelConfig` 인스턴스나 `None`이 아닌 경우.
         """
-        # 1. 탐색 공간, 시계열 분할기, 가중치 및 평가 엔진 의존성 초기화
+        # 1. ModelConfig 타입 검증 후 탐색 공간·분할기·가중치·평가 엔진 의존성 초기화
+        if model_config is not None and not isinstance(model_config, ModelConfig):
+            raise TypeError(
+                f"model_config must be a ModelConfig instance or None, got {type(model_config).__name__}."
+            )
+        self.model_config: Optional[ModelConfig] = model_config
+
         self.search_spaces: Dict[str, Dict[str, Dict[str, Any]]] = (
             search_spaces if search_spaces is not None else get_search_spaces()
         )
-        self.splitter: WalkForwardSplitter = splitter or WalkForwardSplitter(
-            n_splits=DEFAULT_N_SPLITS,
-            forecast_horizon=DEFAULT_FORECAST_HORIZON,
-            min_train_ratio=DEFAULT_MIN_TRAIN_RATIO,
-        )
-        self.weights: Weights = weights or Weights()
+        if splitter is not None:
+            self.splitter: WalkForwardSplitter = splitter
+        elif model_config is not None:
+            cv_cfg = model_config.optimization.cv
+            self.splitter = WalkForwardSplitter(
+                n_splits=cv_cfg.n_splits,
+                forecast_horizon=cv_cfg.forecast_horizon,
+                min_train_ratio=cv_cfg.min_train_ratio,
+            )
+        else:
+            self.splitter = WalkForwardSplitter(
+                n_splits=DEFAULT_N_SPLITS,
+                forecast_horizon=DEFAULT_FORECAST_HORIZON,
+                min_train_ratio=DEFAULT_MIN_TRAIN_RATIO,
+            )
+
+        if weights is not None:
+            self.weights: Weights = weights
+        elif model_config is not None:
+            eval_w = model_config.evaluation.weights
+            self.weights = Weights(
+                layer_1_ml=eval_w.layer_1_ml,
+                layer_2_factor=eval_w.layer_2_factor,
+            )
+        else:
+            self.weights = Weights()
+
         self.evaluator: ModelEvaluator = evaluator or ModelEvaluator(
-            weights=self.weights
+            weights=self.weights,
+            holding_period=max(
+                1,
+                int(
+                    getattr(
+                        self.splitter,
+                        "forecast_horizon",
+                        DEFAULT_FORECAST_HORIZON,
+                    )
+                ),
+            ),
         )
 
-        # 2. Optuna HPO 탐색 제어 파라미터 상태 저장
-        self.n_trials: int = n_trials
-        self.patience: int = patience
-        self.random_state: int = random_state
+        # 2. Optuna HPO 탐색 제어 파라미터 해석 (명시 인자 > ModelConfig > 기본 상수)
+        hpo_cfg = model_config.optimization.hpo if model_config is not None else None
+        self.n_trials: int = int(
+            _resolve_config_param(
+                n_trials,
+                hpo_cfg.n_trials if hpo_cfg is not None else None,
+                DEFAULT_N_TRIALS,
+            )
+        )
+        if patience is not _UNSET:
+            self.patience: Optional[int] = patience
+        elif hpo_cfg is not None:
+            self.patience = hpo_cfg.patience
+        else:
+            self.patience = DEFAULT_PATIENCE
+
+        self.random_state: int = int(
+            _resolve_config_param(
+                random_state,
+                hpo_cfg.random_state if hpo_cfg is not None else None,
+                DEFAULT_RANDOM_STATE,
+            )
+        )
         self.timeout: Optional[float] = timeout
-        self.n_jobs: int = n_jobs
+        self.n_jobs: int = int(
+            _resolve_config_param(
+                n_jobs,
+                hpo_cfg.n_jobs if hpo_cfg is not None else None,
+                DEFAULT_N_JOBS,
+            )
+        )
+
+    @classmethod
+    def from_config(
+        cls,
+        model_config: ModelConfig,
+        search_spaces: Optional[Dict[str, Dict[str, Dict[str, Any]]]] = None,
+        splitter: Optional[WalkForwardSplitter] = None,
+        weights: Optional[Weights] = None,
+        evaluator: Optional[ModelEvaluator] = None,
+        **overrides: Any,
+    ) -> "ModelOptimizer":
+        """ModelConfig SSOT로부터 ModelOptimizer 인스턴스를 일괄 생성합니다.
+
+        Args:
+            model_config (ModelConfig): 검증 완료된 모델 도메인 통합 설정 스키마.
+            search_spaces (Optional[Dict[str, Dict[str, Dict[str, Any]]]]): 모델별 탐색 공간 맵.
+            splitter (Optional[WalkForwardSplitter]): 명시 분할기(`None`이면 `model_config.optimization.cv` 사용).
+            weights (Optional[Weights]): 명시 가중치(`None`이면 `model_config.evaluation.weights` 사용).
+            evaluator (Optional[ModelEvaluator]): 명시 평가 엔진.
+            **overrides (Any): `__init__`에 전달해 `model_config` 값을 덮어쓸 선택 키워드 인자.
+
+        Returns:
+            ModelOptimizer: `ModelConfig` 정책이 바인딩된 배치 최적화 오케스트레이터.
+
+        Raises:
+            TypeError: `model_config`가 `ModelConfig` 인스턴스가 아닌 경우.
+        """
+        # 1. ModelConfig 인스턴스 정합성 선제 검증
+        if not isinstance(model_config, ModelConfig):
+            raise TypeError(
+                f"model_config must be a ModelConfig instance, got {type(model_config).__name__}."
+            )
+
+        # 2. 명시 인자 우선 규칙으로 ModelOptimizer 생성 위임
+        return cls(
+            search_spaces=search_spaces,
+            splitter=splitter,
+            weights=weights,
+            evaluator=evaluator,
+            model_config=model_config,
+            **overrides,
+        )
 
     def optimize_all(
         self,
@@ -206,6 +324,7 @@ class ModelOptimizer:
                 random_state=self.random_state,
                 timeout=self.timeout,
                 n_jobs=self.n_jobs,
+                model_config=self.model_config,
                 X_train=X_train,
                 y_train=y_train,
             )
@@ -235,6 +354,20 @@ class ModelOptimizer:
 # ==============================================================================
 # Internal Helper Functions
 # ==============================================================================
+def _resolve_config_param(
+    explicit_value: Any,
+    config_value: Any,
+    default_value: Any,
+) -> Any:
+    """명시 인자 > ModelConfig 설정값 > 기본 상수 순으로 파라미터 값을 확정합니다."""
+    # 1. 명시 인자가 전달되면 즉시 채택하고, 미전달 시 ModelConfig 또는 기본 상수로 폴백
+    if explicit_value is not _UNSET:
+        return explicit_value
+    if config_value is not None:
+        return config_value
+    return default_value
+
+
 def _validate_optimization_inputs(
     X_train: pd.DataFrame,
     y_train: pd.Series,
@@ -305,16 +438,17 @@ def _execute_single_model_hpo(
     weights: Weights,
     evaluator: ModelEvaluator,
     n_trials: int,
-    patience: int,
+    patience: Optional[int],
     random_state: int,
     timeout: Optional[float],
     n_jobs: int,
+    model_config: Optional[ModelConfig],
     X_train: pd.DataFrame,
     y_train: pd.Series,
 ) -> SingleOptimizationResult:
     """단일 모델에 대한 탐색 공간 검증, WalkForwardOptimizer 구동 및 진행 상태 로깅을 수행합니다."""
     # 1. 대상 모델의 하이퍼파라미터 탐색 공간 명세 존재 여부 확인
-    model_search_space: Dict[str, Dict[str, Dict[str, Any]]] = search_spaces.get(model_key, {})
+    model_search_space: Dict[str, Dict[str, Any]] = search_spaces.get(model_key, {})
     if not model_search_space:
         raise KeyError(
             f"[{model_key}] 모델에 대한 Search Space 명세가 존재하지 않습니다."
@@ -346,19 +480,20 @@ def _execute_single_model_hpo(
         timeout=timeout,
         n_jobs=n_jobs,
         progress_prefix=log_prefix,
+        model_config=model_config,
     )
     single_result: SingleOptimizationResult = optimizer.optimize(
         X_train=X_train,
         y_train=y_train,
     )
 
-    # 3. 조기 종료 여부 판정 및 실시간 진행 표시줄을 덮어쓰는 최종 완료 요약 로그 출력
-    is_early_stopped: bool = single_result.trials_executed < n_trials
-    run_status: str = (
-        f"{single_result.trials_executed} Trials (Early Stopped)"
-        if is_early_stopped
-        else f"{single_result.trials_executed} Trials (Full Run)"
-    )
+    # 3. 선택 출처·조기 종료 여부 판정 및 실시간 진행 표시줄을 덮어쓰는 최종 완료 요약 로그 출력
+    if single_result.selection_source == SELECTION_SOURCE_AUTO_RETRY_TRIAL:
+        run_status: str = f"{single_result.trials_executed} Trials (Auto-Retry)"
+    elif single_result.trials_executed < n_trials:
+        run_status = f"{single_result.trials_executed} Trials (Early Stopped)"
+    else:
+        run_status = f"{single_result.trials_executed} Trials (Full Run)"
     done_label: str = f"{'Done':<{STATUS_LABEL_WIDTH}s}"
     elapsed_str: str = f"{f'{single_result.elapsed_seconds:.2f}s':<{ELAPSED_TIME_WIDTH}s}"
     status_str: str = f"{run_status:<{TRIAL_STATUS_WIDTH}s}"
@@ -415,6 +550,7 @@ def _create_leaderboard_row(
     return {
         "Algorithm": model_key,
         "Trials": f"{result.trials_executed}/{max_trials}",
+        "Selection": result.selection_source,
         "Composite Score": _format_metric_comparison(
             val_def=result.default_score,
             val_tuned=result.best_score,
@@ -470,17 +606,23 @@ def _create_leaderboard_row(
 
 
 def _format_best_parameters(best_params: Dict[str, Any]) -> str:
-    """난수 시드 키를 제외한 최적 하이퍼파라미터 딕셔너리를 가독성 높은 문자열로 변환합니다."""
-    # 1. 제외 대상 키(random_state)를 필터링한 후 실수형은 소수점 4자리로 정제하여 결합 반환
+    """난수 시드 키를 제외한 최적·안전 기준 하이퍼파라미터 딕셔너리를 가독성 높은 문자열로 변환합니다."""
+    # 1. 제외 대상 키(random_state)를 필터링하고 극소 실수(학습률·정규화 등)는 지수 표기로 정밀도 손실 방지
     clean_params: Dict[str, Any] = {
         key: value
         for key, value in best_params.items()
         if key != EXCLUDED_PARAM_KEY
     }
-    return ", ".join(
-        f"{key}={value:.4f}" if isinstance(value, float) else f"{key}={value}"
-        for key, value in clean_params.items()
-    )
+    formatted_parts: List[str] = []
+    for key, value in clean_params.items():
+        if isinstance(value, float):
+            if 0.0 < abs(value) < 1e-3:
+                formatted_parts.append(f"{key}={value:.2e}")
+            else:
+                formatted_parts.append(f"{key}={value:.4f}")
+        else:
+            formatted_parts.append(f"{key}={value}")
+    return ", ".join(formatted_parts)
 
 
 def _format_metric_comparison(
