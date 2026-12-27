@@ -1,4 +1,4 @@
-"""OverfitService 무상태 파사드, 과적합 패키지 공개 API, SSOT 및 공용 수식 API 단위 테스트."""
+"""OverfitValidator 무상태 파사드, 과적합 패키지 공개 API, SSOT 및 공용 수식 API 단위 테스트."""
 
 from dataclasses import FrozenInstanceError
 import math
@@ -54,7 +54,7 @@ from src.model.optimization.overfit import (
     DEFAULT_SUBBLOCK_NRMSE_THRESHOLD,
     DEFAULT_SUBBLOCK_NRMSE_WEIGHT,
     MIN_OOB_METRICS_SAMPLES,
-    OverfitService,
+    OverfitValidator,
     evaluate_bootstrap_overfit,
     evaluate_cscv_pbo_overfit,
     evaluate_oof_dsr_overfit,
@@ -128,14 +128,14 @@ def _make_boundary_perturbed_pbo_matrix(
 
 
 # ==============================================================================
-# A. OverfitService 불변성 · __post_init__ 정규화 및 경계값 Fail-Fast
+# A. OverfitValidator 불변성 · __post_init__ 정규화 및 경계값 Fail-Fast
 # ==============================================================================
-def test_overfit_service_defaults_normalization_and_frozen_immutability() -> None:
+def test_overfit_validator_defaults_normalization_and_frozen_immutability() -> None:
     # 준비 (Arrange) — SSOT 기본 생성과 공백·대문자·NumPy 스칼라·포함 경계값 입력
-    default_service = OverfitService()
+    default_service = OverfitValidator()
 
     # 실행 (Act)
-    normalized_service = OverfitService(
+    normalized_service = OverfitValidator(
         min_dsr_probability=np.float64(0.85),
         max_pbo=np.float64(0.60),
         warning_pbo=np.float64(0.25),
@@ -215,35 +215,35 @@ def test_overfit_service_defaults_normalization_and_frozen_immutability() -> Non
         pytest.param({"deduplicate_tol": 0.0}, id="non_positive_deduplicate_tol"),
     ],
 )
-def test_overfit_service_post_init_rejects_invalid_boundaries_and_types(
+def test_overfit_validator_post_init_rejects_invalid_boundaries_and_types(
     invalid_kwargs: dict,
 ) -> None:
     # 준비 (Arrange) — 동등 분할·경계값 분석 기반 각 필드별 대표 무효 파라미터
 
     # 실행 & 검증 (Act & Assert)
     with pytest.raises(ValueError):
-        OverfitService(**invalid_kwargs)
+        OverfitValidator(**invalid_kwargs)
 
 
-def test_overfit_service_rejects_invalid_metric_weights_type() -> None:
+def test_overfit_validator_rejects_invalid_metric_weights_type() -> None:
     # 준비 (Arrange) — Weights 인스턴스가 아닌 딕셔너리 가중치
     invalid_weights = {"layer_1_ml": 0.30, "layer_2_factor": 0.70}
 
     # 실행 & 검증 (Act & Assert)
     with pytest.raises(TypeError, match="metric_weights"):
-        OverfitService(metric_weights=invalid_weights)  # type: ignore[arg-type]
+        OverfitValidator(metric_weights=invalid_weights)  # type: ignore[arg-type]
 
 
 # ==============================================================================
-# B. OverfitService.from_config 상속 · 우선순위 · Falsy 보존 · 타입 검증
+# B. OverfitValidator.from_config 상속 · 우선순위 · Falsy 보존 · 타입 검증
 # ==============================================================================
 def test_from_config_none_defaults_and_explicit_falsy_overrides() -> None:
     # 준비 (Arrange) — model_config=None 기본 조립과 falsy(0, 0.0, None) 오버라이드 비교
     custom_weights = Weights(layer_1_ml=0.25, layer_2_factor=0.75)
 
     # 실행 (Act)
-    default_svc = OverfitService.from_config(None)
-    overridden_svc = OverfitService.from_config(
+    default_svc = OverfitValidator.from_config(None)
+    overridden_svc = OverfitValidator.from_config(
         None,
         forecast_horizon=7,
         metric_weights=custom_weights,
@@ -254,7 +254,7 @@ def test_from_config_none_defaults_and_explicit_falsy_overrides() -> None:
     )
 
     # 검증 (Assert)
-    assert default_svc == OverfitService()
+    assert default_svc == OverfitValidator()
     assert overridden_svc.forecast_horizon == 7
     assert overridden_svc.metric_weights == custom_weights
     assert overridden_svc.nrmse_weight == pytest.approx(0.0)
@@ -303,9 +303,9 @@ def test_from_config_model_config_inheritance_nrmse_fallback_and_overrides() -> 
     )
 
     # 실행 (Act)
-    svc_from_soft = OverfitService.from_config(cfg_explicit_soft)
-    svc_from_gate_fallback = OverfitService.from_config(cfg_unvalidated_fallback)
-    svc_overridden = OverfitService.from_config(
+    svc_from_soft = OverfitValidator.from_config(cfg_explicit_soft)
+    svc_from_gate_fallback = OverfitValidator.from_config(cfg_unvalidated_fallback)
+    svc_overridden = OverfitValidator.from_config(
         cfg_explicit_soft,
         forecast_horizon=5,
         metric_weights=Weights(layer_1_ml=0.20, layer_2_factor=0.80),
@@ -370,10 +370,10 @@ def test_from_config_random_state_priority_preserves_zero_across_all_tiers() -> 
     )
 
     # 실행 (Act)
-    svc_explicit_zero = OverfitService.from_config(cfg_hpo_and_ens, random_state=0)
-    svc_hpo_zero = OverfitService.from_config(cfg_hpo_zero)
-    svc_ens_zero = OverfitService.from_config(cfg_ens_zero)
-    svc_default = OverfitService.from_config(cfg_both_none)
+    svc_explicit_zero = OverfitValidator.from_config(cfg_hpo_and_ens, random_state=0)
+    svc_hpo_zero = OverfitValidator.from_config(cfg_hpo_zero)
+    svc_ens_zero = OverfitValidator.from_config(cfg_ens_zero)
+    svc_default = OverfitValidator.from_config(cfg_both_none)
 
     # 검증 (Assert)
     assert svc_explicit_zero.random_state == 0
@@ -388,10 +388,10 @@ def test_from_config_rejects_invalid_model_config_and_metric_weights_types() -> 
 
     # 실행 & 검증 (Act & Assert)
     with pytest.raises(TypeError, match="model_config"):
-        OverfitService.from_config({"validation": {}})  # type: ignore[arg-type]
+        OverfitValidator.from_config({"validation": {}})  # type: ignore[arg-type]
 
     with pytest.raises(TypeError, match="metric_weights"):
-        OverfitService.from_config(valid_cfg, metric_weights={"layer_1_ml": 0.5})  # type: ignore[arg-type]
+        OverfitValidator.from_config(valid_cfg, metric_weights={"layer_1_ml": 0.5})  # type: ignore[arg-type]
 
 
 # ==============================================================================
@@ -399,9 +399,9 @@ def test_from_config_rejects_invalid_model_config_and_metric_weights_types() -> 
 # ==============================================================================
 def test_resolve_min_oob_samples_horizon_boundary() -> None:
     # 준비 (Arrange) — h=1(하한 40 적용), h=20(동일 경계 40), h=25(2h=50 적용)
-    svc_h1 = OverfitService(forecast_horizon=1)
-    svc_h20 = OverfitService(forecast_horizon=20)
-    svc_h25 = OverfitService(forecast_horizon=25)
+    svc_h1 = OverfitValidator(forecast_horizon=1)
+    svc_h20 = OverfitValidator(forecast_horizon=20)
+    svc_h25 = OverfitValidator(forecast_horizon=25)
 
     # 실행 (Act)
     min_h1 = svc_h1.resolve_min_oob_samples()
@@ -416,7 +416,7 @@ def test_resolve_min_oob_samples_horizon_boundary() -> None:
 
 def test_prepare_bootstrap_splits_mode_count_and_determinism() -> None:
     # 준비 (Arrange) — 비기본 cbb·block_size·forecast_horizon·random_state 및 탐색(3회)/Post-HPO(5회) 파사드
-    svc = OverfitService(
+    svc = OverfitValidator(
         block_size=4,
         forecast_horizon=2,
         n_bootstraps=3,
@@ -462,13 +462,13 @@ def test_prepare_bootstrap_splits_mode_count_and_determinism() -> None:
 def test_prepare_bootstrap_splits_safe_skip_branches_for_small_sample_and_purge_failure() -> None:
     # 준비 (Arrange) — 하한 경계 소표본(N=0 < 40), 퍼지 후 OOB 불가(N=50, block=20, h=10),
     # 및 동적 최소 OOB(h=25 -> 2*h=50 > 40) 바인딩(N=300 성공 vs 경계 미달 N=49 스킵/예외)
-    svc_small = OverfitService(block_size=4, forecast_horizon=1, n_bootstraps=2)
-    svc_purge_infeasible = OverfitService(
+    svc_small = OverfitValidator(block_size=4, forecast_horizon=1, n_bootstraps=2)
+    svc_purge_infeasible = OverfitValidator(
         block_size=20,
         forecast_horizon=10,
         n_bootstraps=2,
     )
-    svc_dynamic_oob = OverfitService(
+    svc_dynamic_oob = OverfitValidator(
         block_size=60,
         forecast_horizon=25,
         n_bootstraps=2,
@@ -514,7 +514,7 @@ def test_prepare_bootstrap_splits_invalid_inputs_always_fail_fast_even_with_safe
     kwargs: dict,
 ) -> None:
     # 준비 (Arrange)
-    svc = OverfitService(block_size=4, forecast_horizon=1, n_bootstraps=2)
+    svc = OverfitValidator(block_size=4, forecast_horizon=1, n_bootstraps=2)
 
     # 실행 & 검증 (Act & Assert)
     with pytest.raises(ValueError):
@@ -522,7 +522,7 @@ def test_prepare_bootstrap_splits_invalid_inputs_always_fail_fast_even_with_safe
 
 
 # ==============================================================================
-# D. OverfitService.evaluate_pbo (자동 Purge 갭 · 중복 제거 · 소표본 완화 · Fail-Fast)
+# D. OverfitValidator.evaluate_pbo (자동 Purge 갭 · 중복 제거 · 소표본 완화 · Fail-Fast)
 # ==============================================================================
 def test_evaluate_pbo_exact_purge_threshold_n16_vs_n15_and_deduplicate_tol() -> None:
     # 준비 (Arrange) — h=3(후보 purge_gap=2), S=4, 커스텀 스코어러(min_subblock=2):
@@ -534,12 +534,12 @@ def test_evaluate_pbo_exact_purge_threshold_n16_vs_n15_and_deduplicate_tol() -> 
     y_15, pred_15 = _make_boundary_perturbed_pbo_matrix(
         n_samples=15, perturbed_offset_from_block_end=1
     )
-    svc_dedup = OverfitService(
+    svc_dedup = OverfitValidator(
         pbo_n_subblocks=4,
         forecast_horizon=3,
         deduplicate_tol=1e-10,
     )
-    svc_no_dedup = OverfitService(
+    svc_no_dedup = OverfitValidator(
         pbo_n_subblocks=4,
         forecast_horizon=3,
         deduplicate_tol=None,
@@ -598,10 +598,10 @@ def test_evaluate_pbo_binds_custom_thresholds_and_nrmse_policy_into_report() -> 
             np.zeros(8, dtype=np.float64),
         ]
     )
-    svc_strict_pbo = OverfitService(
+    svc_strict_pbo = OverfitValidator(
         pbo_n_subblocks=4, forecast_horizon=1, warning_pbo=0.10, max_pbo=0.30
     )
-    svc_loose_pbo = OverfitService(
+    svc_loose_pbo = OverfitValidator(
         pbo_n_subblocks=4, forecast_horizon=1, warning_pbo=0.40, max_pbo=0.70
     )
 
@@ -618,13 +618,13 @@ def test_evaluate_pbo_binds_custom_thresholds_and_nrmse_policy_into_report() -> 
     t1_nrmse = np.full(12, 0.5, dtype=np.float64)
     pred_nrmse = np.column_stack([t0_nrmse, t1_nrmse])
 
-    svc_nrmse_zero_w = OverfitService(
+    svc_nrmse_zero_w = OverfitValidator(
         pbo_n_subblocks=4, forecast_horizon=1, nrmse_weight=0.0, nrmse_threshold=1.0
     )
-    svc_nrmse_active = OverfitService(
+    svc_nrmse_active = OverfitValidator(
         pbo_n_subblocks=4, forecast_horizon=1, nrmse_weight=2.0, nrmse_threshold=1.0
     )
-    svc_nrmse_high_th = OverfitService(
+    svc_nrmse_high_th = OverfitValidator(
         pbo_n_subblocks=4, forecast_horizon=1, nrmse_weight=2.0, nrmse_threshold=10.0
     )
 
@@ -636,19 +636,19 @@ def test_evaluate_pbo_binds_custom_thresholds_and_nrmse_policy_into_report() -> 
     trial_a = np.concatenate([pos_block[::-1], pos_block[::-1], pos_block, pos_block])
     trial_b = np.concatenate([-pos_block[::-1], -pos_block[::-1], -pos_block, -pos_block])
     pred_weights = np.column_stack([trial_a, trial_b])
-    svc_l1_only = OverfitService(
+    svc_l1_only = OverfitValidator(
         pbo_n_subblocks=4,
         forecast_horizon=1,
         metric_weights=Weights(layer_1_ml=1.0, layer_2_factor=0.0),
         nrmse_weight=0.0,
     )
-    svc_default_weights = OverfitService(
+    svc_default_weights = OverfitValidator(
         pbo_n_subblocks=4,
         forecast_horizon=1,
         metric_weights=Weights(layer_1_ml=0.30, layer_2_factor=0.70),
         nrmse_weight=0.0,
     )
-    svc_l2_only = OverfitService(
+    svc_l2_only = OverfitValidator(
         pbo_n_subblocks=4,
         forecast_horizon=1,
         metric_weights=Weights(layer_1_ml=0.0, layer_2_factor=1.0),
@@ -704,8 +704,8 @@ def test_evaluate_pbo_binds_custom_thresholds_and_nrmse_policy_into_report() -> 
 
 def test_evaluate_pbo_safe_skip_valid_insufficient_trials_or_samples() -> None:
     # 준비 (Arrange) — 미달(K=1, 커스텀 N=6, 기본 h=2 N=20)과 정확 최소 경계(K=2, 커스텀 N=8, 기본 h=2 N=24) 대조
-    svc_h1 = OverfitService(pbo_n_subblocks=4, forecast_horizon=1)
-    svc_h2 = OverfitService(pbo_n_subblocks=4, forecast_horizon=2)
+    svc_h1 = OverfitValidator(pbo_n_subblocks=4, forecast_horizon=1)
+    svc_h2 = OverfitValidator(pbo_n_subblocks=4, forecast_horizon=2)
     y_valid = np.ones(16, dtype=np.float64)
     single_trial = np.ones((16, 1), dtype=np.float64)
     y_short = np.ones(6, dtype=np.float64)
@@ -765,7 +765,7 @@ def test_evaluate_pbo_safe_skip_valid_insufficient_trials_or_samples() -> None:
 
 def test_evaluate_pbo_corrupted_inputs_and_scorer_error_fail_fast_even_with_safe_skip() -> None:
     # 준비 (Arrange) — safe_skip=True에서도 절대 침묵하면 안 되는 정합성 위반·커스텀 스코어러 오류 케이스
-    svc = OverfitService(pbo_n_subblocks=4, forecast_horizon=1)
+    svc = OverfitValidator(pbo_n_subblocks=4, forecast_horizon=1)
     dates_a = pd.date_range("2025-01-01", periods=16, freq="B")
     dates_b = pd.date_range("2025-02-01", periods=16, freq="B")
     y_series = pd.Series(np.ones(16, dtype=np.float64), index=dates_a)
@@ -810,7 +810,7 @@ def test_evaluate_pbo_corrupted_inputs_and_scorer_error_fail_fast_even_with_safe
 
 
 # ==============================================================================
-# E. OverfitService.evaluate_dsr 설정 바인딩 및 pred_std 주입 정합성
+# E. OverfitValidator.evaluate_dsr 설정 바인딩 및 pred_std 주입 정합성
 # ==============================================================================
 def test_evaluate_dsr_binds_config_thresholds_and_pred_std_consistently() -> None:
     # 준비 (Arrange) — h=1, N=5 결정론적 시계열과 서로 다른 min_dsr_probability·외부 동결 pred_std
@@ -819,8 +819,8 @@ def test_evaluate_dsr_binds_config_thresholds_and_pred_std_consistently() -> Non
     trial_sharpes = [1.0, 2.5, 4.0]
     frozen_std = 0.02
 
-    svc_lenient = OverfitService(forecast_horizon=1, min_dsr_probability=0.50)
-    svc_strict = OverfitService(forecast_horizon=1, min_dsr_probability=0.999)
+    svc_lenient = OverfitValidator(forecast_horizon=1, min_dsr_probability=0.50)
+    svc_strict = OverfitValidator(forecast_horizon=1, min_dsr_probability=0.999)
 
     # 실행 (Act)
     rep_lenient = svc_lenient.evaluate_dsr(y_true, y_pred, trial_sharpes, pred_std=frozen_std)
@@ -844,12 +844,12 @@ def test_evaluate_dsr_binds_config_thresholds_and_pred_std_consistently() -> Non
 
 
 # ==============================================================================
-# F. OverfitService.evaluate_candidate_dual_guard 단락 · Fail-Closed · 캐시 정규화
+# F. OverfitValidator.evaluate_candidate_dual_guard 단락 · Fail-Closed · 캐시 정규화
 # ==============================================================================
 def test_dual_guard_default_fail_closed_blocks_corrupted_masks_and_invalid_flags() -> None:
     # 준비 (Arrange) — 손상된 정수형 마스크와 소표본(OOB < 40) 마스크 구성
     y_true, candidate, baseline = _make_directional_toy_series(n_samples=120, seed=13)
-    svc = OverfitService(block_size=4, forecast_horizon=1, n_bootstraps=3, random_state=3)
+    svc = OverfitValidator(block_size=4, forecast_horizon=1, n_bootstraps=3, random_state=3)
 
     int_dtype_splits = {
         "purged_oob_masks": np.ones((2, 120), dtype=np.int64),
@@ -924,7 +924,7 @@ def test_dual_guard_short_circuits_bootstrap_when_dsr_detects_overfit() -> None:
     # 준비 (Arrange) — 높은 min_dsr_probability와 극단적 시행 샤프 분산으로 DSR 과적합 유도;
     # baseline_predictions·baseline_oob_scores를 모두 None으로 두어 부트스트랩 실행 시 ValueError가 나도록 배치
     y_true, candidate, _ = _make_directional_toy_series(n_samples=120, seed=17)
-    svc = OverfitService(
+    svc = OverfitValidator(
         min_dsr_probability=0.9999,
         block_size=4,
         forecast_horizon=1,
@@ -958,7 +958,7 @@ def test_dual_guard_short_circuits_bootstrap_when_dsr_detects_overfit() -> None:
 def test_dual_guard_runs_bootstrap_lazy_caches_baseline_and_normalizes_list_cache() -> None:
     # 준비 (Arrange) — 비기본 forecast_horizon=2 DSR 통과 후보 + 유효 Purged 분할 + 직접 코어 오라클 대조
     y_true, candidate, baseline = _make_directional_toy_series(n_samples=120, seed=23)
-    svc = OverfitService(
+    svc = OverfitValidator(
         min_dsr_probability=0.50,
         block_size=4,
         forecast_horizon=2,
@@ -1109,7 +1109,7 @@ def test_dual_guard_trial_sharpes_contract_and_bootstrap_only_overfit_verdict() 
     # 준비 (Arrange) — DSR 통과 후 Bootstrap만 과적합(높은 min_oob_ci_lower) +
     # pred_std·ci_alpha·max_oob_loss_ratio·metric_weights 비기본 바인딩 전달 대조
     y_true, candidate, baseline = _make_directional_toy_series(n_samples=120, seed=29)
-    strict_boot_svc = OverfitService(
+    strict_boot_svc = OverfitValidator(
         min_dsr_probability=0.50,
         block_size=4,
         forecast_horizon=1,
@@ -1118,7 +1118,7 @@ def test_dual_guard_trial_sharpes_contract_and_bootstrap_only_overfit_verdict() 
         min_oob_ci_lower=10.0,
         random_state=9,
     )
-    svc_l1_boot = OverfitService(
+    svc_l1_boot = OverfitValidator(
         block_size=4,
         forecast_horizon=1,
         n_bootstraps=4,
@@ -1128,7 +1128,7 @@ def test_dual_guard_trial_sharpes_contract_and_bootstrap_only_overfit_verdict() 
         metric_weights=Weights(layer_1_ml=1.0, layer_2_factor=0.0),
         random_state=9,
     )
-    svc_l2_boot = OverfitService(
+    svc_l2_boot = OverfitValidator(
         block_size=4,
         forecast_horizon=1,
         n_bootstraps=4,
@@ -1138,7 +1138,7 @@ def test_dual_guard_trial_sharpes_contract_and_bootstrap_only_overfit_verdict() 
         metric_weights=Weights(layer_1_ml=0.0, layer_2_factor=1.0),
         random_state=9,
     )
-    svc_loss_strict = OverfitService(
+    svc_loss_strict = OverfitValidator(
         block_size=4,
         forecast_horizon=1,
         n_bootstraps=4,
@@ -1147,7 +1147,7 @@ def test_dual_guard_trial_sharpes_contract_and_bootstrap_only_overfit_verdict() 
         max_oob_loss_ratio=0.10,
         random_state=9,
     )
-    svc_loss_loose = OverfitService(
+    svc_loss_loose = OverfitValidator(
         block_size=4,
         forecast_horizon=1,
         n_bootstraps=4,
@@ -1287,11 +1287,11 @@ def test_public_overfit_apis_convert_huge_integer_overflow_to_value_error() -> N
 
     # 실행 & 검증 (Act & Assert) — validate_finite_float 및 validate_pbo_thresholds 경로 모두 OverflowError 원인 보존
     with pytest.raises(ValueError) as svc_float_exc:
-        OverfitService(min_dsr_probability=huge_int)  # type: ignore[arg-type]
+        OverfitValidator(min_dsr_probability=huge_int)  # type: ignore[arg-type]
     assert isinstance(svc_float_exc.value.__cause__, OverflowError)
 
     with pytest.raises(ValueError) as svc_pbo_exc:
-        OverfitService(max_pbo=huge_int)  # type: ignore[arg-type]
+        OverfitValidator(max_pbo=huge_int)  # type: ignore[arg-type]
     assert isinstance(svc_pbo_exc.value.__cause__, OverflowError)
 
     with pytest.raises(ValueError) as pbo_exc:
@@ -1405,7 +1405,7 @@ def test_validation_schema_lightweight_import_and_criteria_overfit_acyclic_in_su
         "assert 'src.model.optimization.overfit' not in sys.modules\n"
         "assert gate.min_dsr == validation.DEFAULT_MIN_DSR_PROBABILITY\n"
         "import src.model.optimization.overfit as overfit\n"
-        "assert overfit.OverfitService().max_pbo == validation.DEFAULT_MAX_PBO\n"
+        "assert overfit.OverfitValidator().max_pbo == validation.DEFAULT_MAX_PBO\n"
     )
     subprocess_env = {**os.environ, "PYTHONPATH": str(core_dir)}
 

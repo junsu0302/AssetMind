@@ -1,4 +1,4 @@
-"""OverfitService 무상태 파사드 및 전 계층 호출부 실제 연결(Real Wiring) 핵심 흐름 통합 테스트."""
+"""OverfitValidator 무상태 파사드 및 전 계층 호출부 실제 연결(Real Wiring) 핵심 흐름 통합 테스트."""
 
 from __future__ import annotations
 
@@ -242,7 +242,7 @@ def test_flow1_yaml_ssot_single_deploy_decay_oof_ensemble_and_5gate_e2e(
     )
     from src.model.optimization.ensemble_optimizer import optimize_ensemble
     from src.model.optimization.model_optimizer import ModelOptimizer
-    from src.model.optimization.overfit import OverfitService
+    from src.model.optimization.overfit import OverfitValidator
     from src.model.optimization.walk_forward_optimizer import WalkForwardOptimizer
 
     expected_min_dsr = 0.76
@@ -424,12 +424,12 @@ def test_flow1_yaml_ssot_single_deploy_decay_oof_ensemble_and_5gate_e2e(
         overfit_gate=gates["overfit_gate"],
     )
 
-    # 검증 (Assert) — 비기본 YAML SSOT 전파, OverfitService 바인딩, 적격 풀 복원, 앙상블 PBO·가지치기 및 5대 게이트 정합성
+    # 검증 (Assert) — 비기본 YAML SSOT 전파, OverfitValidator 바인딩, 적격 풀 복원, 앙상블 PBO·가지치기 및 5대 게이트 정합성
     assert model_config.evaluation.overfit_gate.min_dsr == pytest.approx(expected_min_dsr)
     assert model_config.evaluation.overfit_gate.max_pbo == pytest.approx(expected_max_pbo)
     assert gates["overfit_gate"].min_dsr == pytest.approx(expected_min_dsr)
     assert gates["overfit_gate"].max_pbo == pytest.approx(expected_max_pbo)
-    assert wfo_probe.overfit_service == OverfitService.from_config(model_config)
+    assert wfo_probe.overfit_validator == OverfitValidator.from_config(model_config)
 
     for model_name, single_res in batch_result.results.items():
         assert single_res.oof_predictions is not None
@@ -542,7 +542,7 @@ def test_flow2_ssot_isolation_and_fail_fast_fail_closed_boundary_propagation() -
         ValidationConfig,
     )
     from src.model.evaluation import metrics
-    from src.model.optimization.overfit import OverfitService
+    from src.model.optimization.overfit import OverfitValidator
 
     core_dir = Path(__file__).resolve().parents[3]
     subprocess_env = {**os.environ, "PYTHONPATH": str(core_dir)}
@@ -559,7 +559,7 @@ def test_flow2_ssot_isolation_and_fail_fast_fail_closed_boundary_propagation() -
         "overfit_pulled_by_criteria = 'src.model.optimization.overfit' in sys.modules\n"
         "gate = criteria.OverfitGate()\n"
         "import src.model.optimization.overfit as overfit\n"
-        "service = overfit.OverfitService()\n"
+        "service = overfit.OverfitValidator()\n"
         "print(json.dumps({\n"
         "    'loaded_heavy': loaded_heavy,\n"
         "    'overfit_pulled_by_criteria': overfit_pulled_by_criteria,\n"
@@ -573,8 +573,8 @@ def test_flow2_ssot_isolation_and_fail_fast_fail_closed_boundary_propagation() -
         "import src.model.optimization.overfit as overfit\n"
         "import src.model.evaluation.criteria as criteria\n"
         "print(json.dumps({\n"
-        "    'dsr_match': overfit.OverfitService().min_dsr_probability == criteria.OverfitGate().min_dsr,\n"
-        "    'pbo_match': overfit.OverfitService().max_pbo == criteria.OverfitGate().max_pbo,\n"
+        "    'dsr_match': overfit.OverfitValidator().min_dsr_probability == criteria.OverfitGate().min_dsr,\n"
+        "    'pbo_match': overfit.OverfitValidator().max_pbo == criteria.OverfitGate().max_pbo,\n"
         "}))\n"
     )
 
@@ -597,7 +597,7 @@ def test_flow2_ssot_isolation_and_fail_fast_fail_closed_boundary_propagation() -
             ensemble=EnsembleSearchConfig(random_state=42),
         ),
     )
-    service = OverfitService.from_config(valid_cfg)
+    service = OverfitValidator.from_config(valid_cfg)
 
     rng = np.random.default_rng(202)
     n_obs = 120
@@ -655,7 +655,7 @@ def test_flow2_ssot_isolation_and_fail_fast_fail_closed_boundary_propagation() -
     )
 
     with pytest.raises(ValueError):
-        OverfitService.from_config(valid_cfg, random_state=-1)
+        OverfitValidator.from_config(valid_cfg, random_state=-1)
 
     with pytest.raises(ValidationError):
         PboConfig(warning_pbo=0.50, max_pbo=0.50)
@@ -673,7 +673,7 @@ def test_flow2_ssot_isolation_and_fail_fast_fail_closed_boundary_propagation() -
         }
     )
     with pytest.raises(ValueError):
-        OverfitService.from_config(bypassed_model_cfg)
+        OverfitValidator.from_config(bypassed_model_cfg)
 
     with pytest.raises(ValueError):
         service.evaluate_pbo(
@@ -759,7 +759,7 @@ def test_flow2_ssot_isolation_and_fail_fast_fail_closed_boundary_propagation() -
 @pytest.mark.slow
 @pytest.mark.usefixtures("_isolate_optuna_logging_verbosity")
 def test_flow3_single_and_ensemble_overfit_policy_parity_and_evaluator_dsr_oracle() -> None:
-    # 준비 (Arrange) — 비기본 커스텀 정책 ModelConfig, 오라클 OverfitService, 합성 시계열 및 3종 경량 베이스 모델 구성
+    # 준비 (Arrange) — 비기본 커스텀 정책 ModelConfig, 오라클 OverfitValidator, 합성 시계열 및 3종 경량 베이스 모델 구성
     import numpy as np
     import pandas as pd
 
@@ -796,7 +796,7 @@ def test_flow3_single_and_ensemble_overfit_policy_parity_and_evaluator_dsr_oracl
     from src.model.optimization.ensemble_pruner import prune_ensemble_weights
     from src.model.optimization.overfit import (
         DEFAULT_PBO_DEDUPLICATE_TOL,
-        OverfitService,
+        OverfitValidator,
         evaluate_cscv_pbo_overfit,
         evaluate_oof_dsr_overfit,
     )
@@ -855,7 +855,7 @@ def test_flow3_single_and_ensemble_overfit_policy_parity_and_evaluator_dsr_oracl
             ),
         ),
     )
-    oracle_service = OverfitService.from_config(custom_model_config)
+    oracle_service = OverfitValidator.from_config(custom_model_config)
     X_train, y_train, X_test, y_test = _build_compact_signal_panel(
         seed=303,
         n_train=216,
@@ -1068,7 +1068,7 @@ def test_flow3_single_and_ensemble_overfit_policy_parity_and_evaluator_dsr_oracl
         model_config=custom_model_config,
     )
 
-    # evaluate_ensemble(dsr_overrides=None) 배럴 연동 DSR vs OverfitService.evaluate_dsr 오라클 대조
+    # evaluate_ensemble(dsr_overrides=None) 배럴 연동 DSR vs OverfitValidator.evaluate_dsr 오라클 대조
     gates = build_evaluation_gates(custom_model_config.evaluation)
     eval_report = evaluate_ensemble(
         optimization_package=opt_pkg,
@@ -1118,7 +1118,7 @@ def test_flow3_single_and_ensemble_overfit_policy_parity_and_evaluator_dsr_oracl
     )
 
     # 검증 (Assert) — 단일·앙상블 PBO 동일 정책(purge=h-1, dedup=1e-10, nrmse) 오라클 일치, 비퇴화 가지치기·라운드 OOB 일치, Evaluator DSR 일치
-    assert wfo.overfit_service == oracle_service
+    assert wfo.overfit_validator == oracle_service
     assert oracle_service.deduplicate_tol == pytest.approx(1e-10)
     assert oracle_service.nrmse_weight == pytest.approx(0.85)
     assert oracle_service.nrmse_threshold == pytest.approx(0.75)

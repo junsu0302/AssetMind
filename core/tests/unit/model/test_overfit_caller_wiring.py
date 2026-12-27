@@ -1,4 +1,4 @@
-"""과적합 검증 파사드(OverfitService) 호출부 4종 연동 계약 및 회귀 방지 단위 테스트.
+"""과적합 검증 파사드(OverfitValidator) 호출부 4종 연동 계약 및 회귀 방지 단위 테스트.
 
 대상 호출부:
 - WalkForwardOptimizer (walk_forward_optimizer.py)
@@ -57,7 +57,7 @@ from src.model.optimization.ensemble_optimizer import optimize_ensemble
 from src.model.optimization.ensemble_pruner import prune_ensemble_weights
 from src.model.optimization.overfit import (
     DEFAULT_PBO_DEDUPLICATE_TOL,
-    OverfitService,
+    OverfitValidator,
     evaluate_bootstrap_overfit,
     evaluate_cscv_pbo_overfit,
 )
@@ -320,10 +320,10 @@ def _reconstruct_ensemble_trial_matrix(
 
 
 # ==============================================================================
-# 1. WalkForwardOptimizer <-> OverfitService Wiring Tests
+# 1. WalkForwardOptimizer <-> OverfitValidator Wiring Tests
 # ==============================================================================
-def test_wfo_overfit_service_binding_from_config_overrides_and_readonly_properties() -> None:
-    """WalkForwardOptimizer의 OverfitService 1:1 바인딩과 10개 위임 @property 읽기 전용 불변식을 검증한다."""
+def test_wfo_overfit_validator_binding_from_config_overrides_and_readonly_properties() -> None:
+    """WalkForwardOptimizer의 OverfitValidator 1:1 바인딩과 10개 위임 @property 읽기 전용 불변식을 검증한다."""
     # 1. 준비(Arrange): 비기본 ModelConfig(MLValidityGate max_rmse_ratio 상속 포함) 및 명시 오버라이드 구성
     custom_config = ModelConfig(
         validation=ValidationConfig(
@@ -389,8 +389,8 @@ def test_wfo_overfit_service_binding_from_config_overrides_and_readonly_properti
         random_state=0,
     )
 
-    # 3. 검증(Assert): from_config -> OverfitService 1:1 일치 및 10개 위임 @property 읽기·변조 차단 확인
-    svc = opt_from_cfg.overfit_service
+    # 3. 검증(Assert): from_config -> OverfitValidator 1:1 일치 및 10개 위임 @property 읽기·변조 차단 확인
+    svc = opt_from_cfg.overfit_validator
     assert svc.min_dsr_probability == pytest.approx(0.73)
     assert svc.max_pbo == pytest.approx(0.44)
     assert svc.warning_pbo == pytest.approx(0.22)
@@ -429,8 +429,8 @@ def test_wfo_overfit_service_binding_from_config_overrides_and_readonly_properti
             setattr(opt_from_cfg, prop_name, mutated_val)
         assert getattr(opt_from_cfg, prop_name) == expected_val
 
-    # 명시 오버라이드가 OverfitService와 위임 프로퍼티에 정확히 반영되고 random_state=0이 보존됨을 확인
-    svc_ov = opt_overridden.overfit_service
+    # 명시 오버라이드가 OverfitValidator와 위임 프로퍼티에 정확히 반영되고 random_state=0이 보존됨을 확인
+    svc_ov = opt_overridden.overfit_validator
     assert svc_ov.min_dsr_probability == pytest.approx(0.61)
     assert svc_ov.max_pbo == pytest.approx(0.20)
     assert svc_ov.warning_pbo == pytest.approx(0.12)
@@ -451,8 +451,8 @@ def test_wfo_overfit_service_binding_from_config_overrides_and_readonly_properti
     assert opt_overridden.bootstrap_method == "mbb"
 
 
-def test_wfo_overfit_service_pbo_filters_nonfinite_applies_purge_dedup_and_post_hpo_splits() -> None:
-    """WalkForwardOptimizer가 OverfitService를 통해 비유한 OOF 필터링·중복제거·경계 퍼지·Post-HPO 분할을 일관 호출함을 검증한다."""
+def test_wfo_overfit_validator_pbo_filters_nonfinite_applies_purge_dedup_and_post_hpo_splits() -> None:
+    """WalkForwardOptimizer가 OverfitValidator를 통해 비유한 OOF 필터링·중복제거·경계 퍼지·Post-HPO 분할을 일관 호출함을 검증한다."""
     # 1. 준비(Arrange): OOF=160행, h=8(purge_gap=7, min_block=24, with_purge=31), S=6 요청으로
     # purge_gap=7이면 4블록(160//31=5->4), purge_gap=0이면 6블록(160//24=6)으로 분기되도록 구성
     horizon = 8
@@ -529,7 +529,7 @@ def test_wfo_overfit_service_pbo_filters_nonfinite_applies_purge_dedup_and_post_
     assert result.selection_source == SELECTION_SOURCE_BEST_TRIAL
     assert result.best_params["variant"] in ("good_a", "good_a_dup")
 
-    # 독립 OverfitService.evaluate_pbo 오라클과 비트 수준 정합성 확인 (purge_gap=0 대조군과 분기 확인)
+    # 독립 OverfitValidator.evaluate_pbo 오라클과 비트 수준 정합성 확인 (purge_gap=0 대조군과 분기 확인)
     y_oof_values = result.y_oof.to_numpy(dtype=np.float64)
     oof_X = X_train.loc[result.y_oof.index]
     sig_oof = oof_X["signal"].to_numpy(dtype=np.float64)
@@ -548,7 +548,7 @@ def test_wfo_overfit_service_pbo_filters_nonfinite_applies_purge_dedup_and_post_
     finite_matrix = np.column_stack(finite_oof_columns)
     target_std = float(np.std(y_train.to_numpy(dtype=np.float64), ddof=1))
 
-    oracle_pbo = optimizer.overfit_service.evaluate_pbo(
+    oracle_pbo = optimizer.overfit_validator.evaluate_pbo(
         y_true=y_oof_values,
         trial_predictions=finite_matrix,
         target_std=target_std,
@@ -669,7 +669,7 @@ def test_wfo_elasticnet_dual_guard_and_fallback_k1_dsr_consistency() -> None:
             annual_days=252.0,
         )
     )
-    oracle_reg_dsr = opt_reg_fallback.overfit_service.evaluate_dsr(
+    oracle_reg_dsr = opt_reg_fallback.overfit_validator.evaluate_dsr(
         y_true=res_reg.y_oof,
         y_pred=res_reg.oof_predictions,
         trial_sharpes=[reg_sharpe],
@@ -691,7 +691,7 @@ def test_wfo_elasticnet_dual_guard_and_fallback_k1_dsr_consistency() -> None:
             annual_days=252.0,
         )
     )
-    oracle_def_dsr = opt_default_fallback.overfit_service.evaluate_dsr(
+    oracle_def_dsr = opt_default_fallback.overfit_validator.evaluate_dsr(
         y_true=res_def.y_oof,
         y_pred=res_def.oof_predictions,
         trial_sharpes=[def_sharpe],
@@ -762,14 +762,14 @@ def test_wfo_topk_dual_guard_reuses_single_post_hpo_split_and_selects_rank2_fall
     # 실제 실행 로직을 변경하지 않는 투명 호출 기록 스파이로 분할 1회 생성 및 기준선 캐시 재사용 관찰
     split_calls: List[bool] = []
     dual_guard_baseline_flags: List[Tuple[bool, bool]] = []
-    orig_prepare = OverfitService.prepare_bootstrap_splits
-    orig_dual_guard = OverfitService.evaluate_candidate_dual_guard
+    orig_prepare = OverfitValidator.prepare_bootstrap_splits
+    orig_dual_guard = OverfitValidator.evaluate_candidate_dual_guard
 
-    def _record_prepare(self: OverfitService, *args: Any, **kwargs: Any) -> Any:
+    def _record_prepare(self: OverfitValidator, *args: Any, **kwargs: Any) -> Any:
         split_calls.append(bool(kwargs.get("for_post_hpo", False)))
         return orig_prepare(self, *args, **kwargs)
 
-    def _record_dual_guard(self: OverfitService, *args: Any, **kwargs: Any) -> Any:
+    def _record_dual_guard(self: OverfitValidator, *args: Any, **kwargs: Any) -> Any:
         dual_guard_baseline_flags.append(
             (
                 kwargs.get("baseline_predictions") is not None,
@@ -778,9 +778,9 @@ def test_wfo_topk_dual_guard_reuses_single_post_hpo_split_and_selects_rank2_fall
         )
         return orig_dual_guard(self, *args, **kwargs)
 
-    monkeypatch.setattr(OverfitService, "prepare_bootstrap_splits", _record_prepare)
+    monkeypatch.setattr(OverfitValidator, "prepare_bootstrap_splits", _record_prepare)
     monkeypatch.setattr(
-        OverfitService, "evaluate_candidate_dual_guard", _record_dual_guard
+        OverfitValidator, "evaluate_candidate_dual_guard", _record_dual_guard
     )
 
     # 2. 실행(Act): Walk-Forward HPO 및 Top-K 이중 가드레일 실행
@@ -799,7 +799,7 @@ def test_wfo_topk_dual_guard_reuses_single_post_hpo_split_and_selects_rank2_fall
     assert all(flag == (False, True) for flag in dual_guard_baseline_flags[1:])
 
 
-def test_wfo_short_oof_safely_skips_dsr_pbo_and_bootstrap_via_overfit_service(
+def test_wfo_short_oof_safely_skips_dsr_pbo_and_bootstrap_via_overfit_validator(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """단기 OOF(N_oof=20 < h*5=25)에서 WalkForwardOptimizer가 run_dsr=False·trial_sharpes=None으로 안전 스킵함을 검증한다."""
@@ -846,9 +846,9 @@ def test_wfo_short_oof_safely_skips_dsr_pbo_and_bootstrap_via_overfit_service(
     )
 
     recorded_dual_guards: List[Tuple[Any, Any, Any]] = []
-    orig_dual_guard = OverfitService.evaluate_candidate_dual_guard
+    orig_dual_guard = OverfitValidator.evaluate_candidate_dual_guard
 
-    def _record_dual_guard(self: OverfitService, *args: Any, **kwargs: Any) -> Any:
+    def _record_dual_guard(self: OverfitValidator, *args: Any, **kwargs: Any) -> Any:
         recorded_dual_guards.append(
             (
                 kwargs.get("run_dsr"),
@@ -859,7 +859,7 @@ def test_wfo_short_oof_safely_skips_dsr_pbo_and_bootstrap_via_overfit_service(
         return orig_dual_guard(self, *args, **kwargs)
 
     monkeypatch.setattr(
-        OverfitService, "evaluate_candidate_dual_guard", _record_dual_guard
+        OverfitValidator, "evaluate_candidate_dual_guard", _record_dual_guard
     )
 
     # 2. 실행(Act): 단기 OOF 조건에서 전체 Walk-Forward HPO 실행
@@ -877,7 +877,7 @@ def test_wfo_short_oof_safely_skips_dsr_pbo_and_bootstrap_via_overfit_service(
 
 
 # ==============================================================================
-# 2. ensemble_optimizer <-> OverfitService Wiring & Regression Tests
+# 2. ensemble_optimizer <-> OverfitValidator Wiring & Regression Tests
 # ==============================================================================
 def test_ensemble_optimizer_propagates_soft_penalty_nrmse_and_ml_gate_fallback_to_pbo() -> None:
     """optimize_ensemble이 soft_penalty.nrmse_weight/nrmse_threshold 및 max_rmse_ratio 상속값을 PBO에 일관 전파함을 검증한다."""
@@ -986,14 +986,14 @@ def test_ensemble_optimizer_propagates_soft_penalty_nrmse_and_ml_gate_fallback_t
         pkg_inherited["pbo_report"]["logits"],
     )
 
-    # 독립 OverfitService.from_config 오라클과 일치하며 nrmse_weight=0.0과 실질적으로 다른 로짓을 산출(뮤테이션 민감)
-    oracle_inherited = OverfitService.from_config(cfg_inherited).evaluate_pbo(
+    # 독립 OverfitValidator.from_config 오라클과 일치하며 nrmse_weight=0.0과 실질적으로 다른 로짓을 산출(뮤테이션 민감)
+    oracle_inherited = OverfitValidator.from_config(cfg_inherited).evaluate_pbo(
         y_true=y_oof,
         trial_predictions=trial_matrix,
         target_std=1.0,
         safe_skip=True,
     )
-    oracle_zero = OverfitService.from_config(cfg_zero_penalty).evaluate_pbo(
+    oracle_zero = OverfitValidator.from_config(cfg_zero_penalty).evaluate_pbo(
         y_true=y_oof,
         trial_predictions=trial_matrix,
         target_std=1.0,
@@ -1013,7 +1013,7 @@ def test_ensemble_optimizer_propagates_soft_penalty_nrmse_and_ml_gate_fallback_t
 
 
 def test_ensemble_optimizer_pbo_applies_purge_gap_and_matches_single_model_boundaries() -> None:
-    """앙상블 PBO 감사가 h>1 경계 퍼지(purge_gap=h-1)와 표본 경계를 단일 모델 OverfitService와 정확히 일치시킴을 검증한다."""
+    """앙상블 PBO 감사가 h>1 경계 퍼지(purge_gap=h-1)와 표본 경계를 단일 모델 OverfitValidator와 정확히 일치시킴을 검증한다."""
     # 1. 준비(Arrange): h=14(purge_gap=13, min_block=42, with_purge=55), S=6 기준 3개 경계 표본 수(160, 260, 330) 구성
     horizon = 14
 
@@ -1087,7 +1087,7 @@ def test_ensemble_optimizer_pbo_applies_purge_gap_and_matches_single_model_bound
 
     # 3. 검증(Assert): 표본 부족 스킵, 퍼지 경계 서브블록 축소(6->4), 6블록 퍼지 로짓이 단일 모델 오라클과 정확히 일치
     trial_mat_160 = _reconstruct_ensemble_trial_matrix(oof_160, pkg_160)
-    oracle_160 = OverfitService.from_config(cfg_160).evaluate_pbo(
+    oracle_160 = OverfitValidator.from_config(cfg_160).evaluate_pbo(
         y_true=y_160, trial_predictions=trial_mat_160, target_std=1.0, safe_skip=True
     )
     assert oracle_160 is None
@@ -1095,7 +1095,7 @@ def test_ensemble_optimizer_pbo_applies_purge_gap_and_matches_single_model_bound
     assert pkg_160["metadata"]["pbo"] is None
 
     trial_mat_260 = _reconstruct_ensemble_trial_matrix(oof_260, pkg_260)
-    oracle_260 = OverfitService.from_config(cfg_260).evaluate_pbo(
+    oracle_260 = OverfitValidator.from_config(cfg_260).evaluate_pbo(
         y_true=y_260, trial_predictions=trial_mat_260, target_std=1.0, safe_skip=True
     )
     assert pkg_260["pbo_report"] is not None and oracle_260 is not None
@@ -1108,7 +1108,7 @@ def test_ensemble_optimizer_pbo_applies_purge_gap_and_matches_single_model_bound
     )
 
     trial_mat_330 = _reconstruct_ensemble_trial_matrix(oof_330, pkg_330)
-    oracle_330 = OverfitService.from_config(cfg_330).evaluate_pbo(
+    oracle_330 = OverfitValidator.from_config(cfg_330).evaluate_pbo(
         y_true=y_330, trial_predictions=trial_mat_330, target_std=1.0, safe_skip=True
     )
     unpurged_330 = evaluate_cscv_pbo_overfit(
@@ -1177,21 +1177,21 @@ def test_ensemble_optimizer_pbo_deduplicates_identical_candidate_columns_like_si
         model_config=cfg,
     )
 
-    # 3. 검증(Assert): deduplicate_tol=1e-10 중복 축소 및 단일 모델 OverfitService 오라클 일치 확인
+    # 3. 검증(Assert): deduplicate_tol=1e-10 중복 축소 및 단일 모델 OverfitValidator 오라클 일치 확인
     assert pkg["metadata"]["has_valid_improvement"] is True
     assert pkg["pbo_report"] is not None
     raw_trial_matrix = _reconstruct_ensemble_trial_matrix(oof_df, pkg)
     assert raw_trial_matrix.shape[1] == 8  # 초기 기준선 1 + 탐색 반복 7
     assert pkg["pbo_report"]["n_trials"] < raw_trial_matrix.shape[1]
 
-    overfit_svc = OverfitService.from_config(cfg)
+    overfit_svc = OverfitValidator.from_config(cfg)
     oracle_pub_dedup = overfit_svc.evaluate_pbo(
         y_true=y_oof_values,
         trial_predictions=raw_trial_matrix,
         target_std=1.0,
         safe_skip=True,
     )
-    oracle_pub_no_dedup = OverfitService.from_config(
+    oracle_pub_no_dedup = OverfitValidator.from_config(
         cfg, deduplicate_tol=None
     ).evaluate_pbo(
         y_true=y_oof_values,
@@ -1284,11 +1284,11 @@ def test_ensemble_optimizer_forwards_model_config_pruning_and_bootstrap_to_prune
 
     handoff_split_calls: List[Tuple[bool, bool]] = []
     handoff_bootstrap_calls: List[Tuple[bool, Optional[np.ndarray], np.ndarray]] = []
-    orig_prepare = OverfitService.prepare_bootstrap_splits
-    orig_dual_guard = OverfitService.evaluate_candidate_dual_guard
+    orig_prepare = OverfitValidator.prepare_bootstrap_splits
+    orig_dual_guard = OverfitValidator.evaluate_candidate_dual_guard
 
     def _record_handoff_prepare(
-        self: OverfitService, *args: Any, **kwargs: Any
+        self: OverfitValidator, *args: Any, **kwargs: Any
     ) -> Any:
         handoff_split_calls.append(
             (
@@ -1299,7 +1299,7 @@ def test_ensemble_optimizer_forwards_model_config_pruning_and_bootstrap_to_prune
         return orig_prepare(self, *args, **kwargs)
 
     def _record_handoff_dual_guard(
-        self: OverfitService, *args: Any, **kwargs: Any
+        self: OverfitValidator, *args: Any, **kwargs: Any
     ) -> Any:
         result = orig_dual_guard(self, *args, **kwargs)
         if result["bootstrap_report"] is not None:
@@ -1315,10 +1315,10 @@ def test_ensemble_optimizer_forwards_model_config_pruning_and_bootstrap_to_prune
 
     with monkeypatch.context() as spy_ctx:
         spy_ctx.setattr(
-            OverfitService, "prepare_bootstrap_splits", _record_handoff_prepare
+            OverfitValidator, "prepare_bootstrap_splits", _record_handoff_prepare
         )
         spy_ctx.setattr(
-            OverfitService,
+            OverfitValidator,
             "evaluate_candidate_dual_guard",
             _record_handoff_dual_guard,
         )
@@ -1425,9 +1425,9 @@ def test_ensemble_optimizer_forwards_model_config_pruning_and_bootstrap_to_prune
 
 
 # ==============================================================================
-# 3. ensemble_pruner <-> OverfitService Wiring & Cache Lifecycle Tests
+# 3. ensemble_pruner <-> OverfitValidator Wiring & Cache Lifecycle Tests
 # ==============================================================================
-def test_ensemble_pruner_auto_splits_matches_overfit_service_non_post_hpo_splits() -> None:
+def test_ensemble_pruner_auto_splits_matches_overfit_validator_non_post_hpo_splits() -> None:
     """prune_ensemble_weights가 bootstrap_splits=None 시 for_post_hpo=False 분할을 자동 생성함을 OOB 통계량으로 검증한다."""
     # 1. 준비(Arrange): n_bootstraps(11) != post_hpo_n_bootstraps(23)인 ModelConfig 및 두 모드 분할 준비
     _, oof_3, y_oof = _make_ensemble_oof_bundle(n_samples=120, seed=601)
@@ -1462,7 +1462,7 @@ def test_ensemble_pruner_auto_splits_matches_overfit_service_non_post_hpo_splits
             ),
         ),
     )
-    service = OverfitService.from_config(cfg)
+    service = OverfitValidator.from_config(cfg)
     ref_splits = service.prepare_bootstrap_splits(
         n_observations=len(y_oof),
         for_post_hpo=False,
@@ -1573,7 +1573,7 @@ def test_ensemble_pruner_fail_fast_rejects_corrupted_external_splits_and_infeasi
             ensemble=EnsembleSearchConfig(random_state=9),
         ),
     )
-    ref_splits = OverfitService.from_config(valid_cfg).prepare_bootstrap_splits(
+    ref_splits = OverfitValidator.from_config(valid_cfg).prepare_bootstrap_splits(
         n_observations=len(y_oof),
         for_post_hpo=False,
         safe_skip=False,
@@ -1681,7 +1681,7 @@ def test_ensemble_pruner_computes_baseline_oob_cache_once_across_stage1_and_stag
             ),
         ),
     )
-    service = OverfitService.from_config(cfg)
+    service = OverfitValidator.from_config(cfg)
     splits = service.prepare_bootstrap_splits(
         n_observations=len(y_oof), for_post_hpo=False, safe_skip=False
     )
@@ -1709,9 +1709,9 @@ def test_ensemble_pruner_computes_baseline_oob_cache_once_across_stage1_and_stag
 
     # 투명 패스스루 기록기로 Stage 1 -> Stage 2 전 호출의 baseline_predictions / baseline_oob_scores 전파 관찰
     observed_calls: List[Tuple[bool, Optional[np.ndarray]]] = []
-    orig_dual_guard = OverfitService.evaluate_candidate_dual_guard
+    orig_dual_guard = OverfitValidator.evaluate_candidate_dual_guard
 
-    def _recording_dual_guard(self: OverfitService, *args: Any, **kwargs: Any) -> Any:
+    def _recording_dual_guard(self: OverfitValidator, *args: Any, **kwargs: Any) -> Any:
         result = orig_dual_guard(self, *args, **kwargs)
         if kwargs.get("run_bootstrap", True):
             cached_in = kwargs.get("baseline_oob_scores")
@@ -1724,7 +1724,7 @@ def test_ensemble_pruner_computes_baseline_oob_cache_once_across_stage1_and_stag
         return result
 
     monkeypatch.setattr(
-        OverfitService, "evaluate_candidate_dual_guard", _recording_dual_guard
+        OverfitValidator, "evaluate_candidate_dual_guard", _recording_dual_guard
     )
 
     # 2. 실행(Act): 콜드 캐시(None), 사전 계산 캐시 주입, 고의 오염 캐시(전 분할 열위 유도) 순차 실행
@@ -2078,7 +2078,7 @@ def test_ensemble_evaluator_verdict_matches_build_evaluation_gates_and_pbo_repor
     )
 
     # dsr_overrides=None 실경로(evaluate_oof_dsr_overfit)의 WeightedEnsemble·PrePruningEnsemble DSR 오라클 일치 검증
-    overfit_svc = OverfitService.from_config(model_config)
+    overfit_svc = OverfitValidator.from_config(model_config)
     oracle_opt_dsr = overfit_svc.evaluate_dsr(
         y_true=y_oof,
         y_pred=report_real["oof_results"][OPTIMIZED_ENSEMBLE_NAME].predictions,
