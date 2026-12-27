@@ -70,7 +70,7 @@ from src.model.optimization.overfit import (
     MIN_PBO_TRIALS,
     MIN_PHASE_OBSERVATIONS,
     MIN_SUBBLOCKS,
-    OverfitService,
+    OverfitValidator,
 )
 from src.model.optimization.search_space import (
     build_conservative_search_space,
@@ -248,7 +248,7 @@ class WalkForwardOptimizer:
         evaluator (ModelEvaluator): 10대 지표 산출 전담 평가 엔진.
         model_name (str): 모델 식별 명칭.
         model_config (ModelConfig): SSOT 기준이 해소된 모델 통합 설정 객체.
-        overfit_service (OverfitService): Post-HPO PBO·DSR·Purged Bootstrap 무상태 검증 파사드.
+        overfit_validator (OverfitValidator): Post-HPO PBO·DSR·Purged Bootstrap 무상태 검증 파사드.
     """
 
     def __init__(
@@ -608,7 +608,7 @@ class WalkForwardOptimizer:
         self.enable_pbo_auto_retry: bool = bool(raw_enable_pbo_auto_retry)
         self.retry_n_trials_ratio: float = float(raw_retry_n_trials_ratio)
 
-        # 7. 불변 무상태 과적합 검증 파사드(OverfitService) 생성 및 단일 진실 원천(SSOT) 바인딩
+        # 7. 불변 무상태 과적합 검증 파사드(OverfitValidator) 생성 및 단일 진실 원천(SSOT) 바인딩
         effective_horizon: int = max(
             1,
             int(
@@ -619,7 +619,7 @@ class WalkForwardOptimizer:
                 )
             ),
         )
-        self.overfit_service: OverfitService = OverfitService(
+        self.overfit_validator: OverfitValidator = OverfitValidator(
             min_dsr_probability=float(raw_min_dsr),
             max_pbo=float(raw_max_pbo),
             warning_pbo=float(raw_warning_pbo),
@@ -644,63 +644,63 @@ class WalkForwardOptimizer:
 
     @property
     def min_dsr_probability(self) -> float:
-        """OverfitService SSOT에 바인딩된 최소 요구 DSR 확률 임계치를 반환합니다."""
+        """OverfitValidator SSOT에 바인딩된 최소 요구 DSR 확률 임계치를 반환합니다."""
         # 1. 이중 상태 분기(Silent Divergence) 방지를 위해 불변 파사드 속성 위임
-        return self.overfit_service.min_dsr_probability
+        return self.overfit_validator.min_dsr_probability
 
     @property
     def max_pbo(self) -> float:
-        """OverfitService SSOT에 바인딩된 최대 허용 PBO 확률 임계치를 반환합니다."""
+        """OverfitValidator SSOT에 바인딩된 최대 허용 PBO 확률 임계치를 반환합니다."""
         # 1. 불변 파사드 max_pbo 위임 반환
-        return self.overfit_service.max_pbo
+        return self.overfit_validator.max_pbo
 
     @property
     def warning_pbo(self) -> float:
-        """OverfitService SSOT에 바인딩된 경고 발령 PBO 확률 임계치를 반환합니다."""
+        """OverfitValidator SSOT에 바인딩된 경고 발령 PBO 확률 임계치를 반환합니다."""
         # 1. 불변 파사드 warning_pbo 위임 반환
-        return self.overfit_service.warning_pbo
+        return self.overfit_validator.warning_pbo
 
     @property
     def pbo_n_subblocks(self) -> int:
-        """OverfitService SSOT에 바인딩된 CSCV 시계열 서브블록 개수를 반환합니다."""
+        """OverfitValidator SSOT에 바인딩된 CSCV 시계열 서브블록 개수를 반환합니다."""
         # 1. 불변 파사드 pbo_n_subblocks 위임 반환
-        return self.overfit_service.pbo_n_subblocks
+        return self.overfit_validator.pbo_n_subblocks
 
     @property
     def bootstrap_block_size(self) -> int:
-        """OverfitService SSOT에 바인딩된 Purged 블록 부트스트랩 블록 크기를 반환합니다."""
+        """OverfitValidator SSOT에 바인딩된 Purged 블록 부트스트랩 블록 크기를 반환합니다."""
         # 1. 불변 파사드 block_size 위임 반환
-        return self.overfit_service.block_size
+        return self.overfit_validator.block_size
 
     @property
     def post_hpo_n_bootstraps(self) -> int:
-        """OverfitService SSOT에 바인딩된 Post-HPO 부트스트랩 반복 횟수를 반환합니다."""
+        """OverfitValidator SSOT에 바인딩된 Post-HPO 부트스트랩 반복 횟수를 반환합니다."""
         # 1. 불변 파사드 post_hpo_n_bootstraps 위임 반환
-        return self.overfit_service.post_hpo_n_bootstraps
+        return self.overfit_validator.post_hpo_n_bootstraps
 
     @property
     def bootstrap_method(self) -> str:
-        """OverfitService SSOT에 바인딩된 블록 부트스트랩 알고리즘 식별자를 반환합니다."""
+        """OverfitValidator SSOT에 바인딩된 블록 부트스트랩 알고리즘 식별자를 반환합니다."""
         # 1. 불변 파사드 bootstrap_method 위임 반환
-        return self.overfit_service.bootstrap_method
+        return self.overfit_validator.bootstrap_method
 
     @property
     def ci_alpha(self) -> float:
-        """OverfitService SSOT에 바인딩된 Purged OOB 하위 신뢰구간 유의수준을 반환합니다."""
+        """OverfitValidator SSOT에 바인딩된 Purged OOB 하위 신뢰구간 유의수준을 반환합니다."""
         # 1. 불변 파사드 ci_alpha 위임 반환
-        return self.overfit_service.ci_alpha
+        return self.overfit_validator.ci_alpha
 
     @property
     def min_oob_ci_lower(self) -> float:
-        """OverfitService SSOT에 바인딩된 Purged OOB 신뢰구간 최소 하한을 반환합니다."""
+        """OverfitValidator SSOT에 바인딩된 Purged OOB 신뢰구간 최소 하한을 반환합니다."""
         # 1. 불변 파사드 min_oob_ci_lower 위임 반환
-        return self.overfit_service.min_oob_ci_lower
+        return self.overfit_validator.min_oob_ci_lower
 
     @property
     def max_oob_loss_ratio(self) -> float:
-        """OverfitService SSOT에 바인딩된 기준선 대비 OOB 최대 허용 열위 비율을 반환합니다."""
+        """OverfitValidator SSOT에 바인딩된 기준선 대비 OOB 최대 허용 열위 비율을 반환합니다."""
         # 1. 불변 파사드 max_oob_loss_ratio 위임 반환
-        return self.overfit_service.max_oob_loss_ratio
+        return self.overfit_validator.max_oob_loss_ratio
 
     @classmethod
     def from_config(
@@ -1769,7 +1769,7 @@ class WalkForwardOptimizer:
     ]:
         """상위 Top-K 완료 Trial에 대해 고정 K_total OOF DSR 및 Purged OOB 강건성 검증을 순차 적용합니다."""
         # 1. 선행 탐색 이력(Auto-Retry 시 1차 Study)을 누적한 결정론적 샤프 이력 및 부트스트랩 분할 준비
-        service_horizon: int = self.overfit_service.forecast_horizon
+        validator_horizon: int = self.overfit_validator.forecast_horizon
         current_trial_sharpes: Tuple[float, ...] = _collect_ordered_trial_sharpes(
             completed_trials=completed_trials,
             trial_sharpe_map=trial_sharpe_map,
@@ -1797,14 +1797,14 @@ class WalkForwardOptimizer:
         y_oof_valid: bool = expected_len > 0 and bool(np.all(np.isfinite(y_oof_values)))
         can_run_dsr: bool = (
             y_oof_valid
-            and expected_len >= service_horizon * MIN_PHASE_OBSERVATIONS
+            and expected_len >= validator_horizon * MIN_PHASE_OBSERVATIONS
         )
         if not can_run_dsr:
             logger.warning(
                 "[%s] OOF 표본 길이(%d)가 DSR 최소 요건(%d) 미만이어서 OOF DSR 검증을 안전 스킵합니다.",
                 self.model_name,
                 expected_len,
-                service_horizon * MIN_PHASE_OBSERVATIONS,
+                validator_horizon * MIN_PHASE_OBSERVATIONS,
             )
 
         best_trial_dsr_report: Optional[Dict[str, Any]] = None
@@ -1827,7 +1827,7 @@ class WalkForwardOptimizer:
                 )
                 continue
 
-            dual_guard = self.overfit_service.evaluate_candidate_dual_guard(
+            dual_guard = self.overfit_validator.evaluate_candidate_dual_guard(
                 y_true=y_oof_values,
                 candidate_predictions=cand_oof,
                 trial_sharpes=accumulated_trial_sharpes if can_run_dsr else None,
@@ -1927,9 +1927,9 @@ class WalkForwardOptimizer:
             )
             return None
 
-        # 3. OverfitService로 경계 Purge 갭·중복 제거·NRMSE 정책이 일원화된 CSCV PBO 감사 실행
+        # 3. OverfitValidator로 경계 Purge 갭·중복 제거·NRMSE 정책이 일원화된 CSCV PBO 감사 실행
         trial_pred_matrix: np.ndarray = np.column_stack(valid_oof_columns)
-        return self.overfit_service.evaluate_pbo(
+        return self.overfit_validator.evaluate_pbo(
             y_true=y_oof_values,
             trial_predictions=trial_pred_matrix,
             target_std=target_std,
@@ -1955,8 +1955,8 @@ class WalkForwardOptimizer:
             )
             return None
 
-        # 2. OverfitService로 Post-HPO 분할 1회 생성(표본·퍼지 요건 미달 시 안전 스킵)
-        return self.overfit_service.prepare_bootstrap_splits(
+        # 2. OverfitValidator로 Post-HPO 분할 1회 생성(표본·퍼지 요건 미달 시 안전 스킵)
+        return self.overfit_validator.prepare_bootstrap_splits(
             n_observations=sample_count,
             for_post_hpo=True,
             safe_skip=True,
@@ -2081,14 +2081,14 @@ class WalkForwardOptimizer:
         candidate_metrics: Dict[EvaluationMetric, float],
     ) -> Optional[Dict[str, Any]]:
         """단일 고정 파라미터 후보(K=1)에 대한 OOF DSR 리포트를 표본 요건 충족 시 산출합니다."""
-        # 1. OverfitService 단일 호라이즌 기준 OOF 정합성 및 최소 위상 표본 요건 확인 후 K=1 DSR 계산
-        service_horizon: int = self.overfit_service.forecast_horizon
+        # 1. OverfitValidator 단일 호라이즌 기준 OOF 정합성 및 최소 위상 표본 요건 확인 후 K=1 DSR 계산
+        validator_horizon: int = self.overfit_validator.forecast_horizon
         y_oof_values: np.ndarray = y_oof.to_numpy(dtype=np.float64)
         cand_oof_values: np.ndarray = candidate_oof_predictions.to_numpy(
             dtype=np.float64
         )
         if not (
-            y_oof_values.shape[0] >= service_horizon * MIN_PHASE_OBSERVATIONS
+            y_oof_values.shape[0] >= validator_horizon * MIN_PHASE_OBSERVATIONS
             and cand_oof_values.shape[0] == y_oof_values.shape[0]
             and np.all(np.isfinite(y_oof_values))
             and np.all(np.isfinite(cand_oof_values))
@@ -2098,12 +2098,12 @@ class WalkForwardOptimizer:
         candidate_sharpe: float = _compute_oof_signal_sharpe(
             y_oof_values=y_oof_values,
             oof_pred_values=cand_oof_values,
-            forecast_horizon=service_horizon,
+            forecast_horizon=validator_horizon,
             fallback_sharpe=float(
                 candidate_metrics.get(EvaluationMetric.SIGNAL_SHARPE, 0.0)
             ),
         )
-        return self.overfit_service.evaluate_dsr(
+        return self.overfit_validator.evaluate_dsr(
             y_true=y_oof_values,
             y_pred=cand_oof_values,
             trial_sharpes=[candidate_sharpe],

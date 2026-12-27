@@ -69,7 +69,7 @@ DEFAULT_PBO_DEDUPLICATE_TOL: float = 1e-10  # PBO 평가 시 중복 수렴 Trial
 # Public API Classes
 # ==============================================================================
 @dataclass(frozen=True)
-class OverfitService:
+class OverfitValidator:
     """과적합 검증 정책(DSR·PBO·Purged Bootstrap)을 불변 바인딩하는 무상태(Stateless) 파사드.
 
     내부에 가변 캐시나 락을 두지 않으며, 부트스트랩 분할(``bootstrap_splits``)과 기준선
@@ -116,7 +116,7 @@ class OverfitService:
     def __post_init__(self) -> None:
         """생성 시점 불변 설정 경계값을 일괄 검증하고 표준 스칼라·가중치 타입으로 정규화합니다."""
         # 1. 모든 불변 바인딩 설정 파라미터의 타입·경계값 선제 검증 및 정규화
-        normalized = _validate_and_normalize_service_config(
+        normalized = _validate_and_normalize_validator_config(
             min_dsr_probability=self.min_dsr_probability,
             max_pbo=self.max_pbo,
             warning_pbo=self.warning_pbo,
@@ -151,8 +151,8 @@ class OverfitService:
         nrmse_threshold: Optional[float] = None,
         deduplicate_tol: Optional[float] = DEFAULT_PBO_DEDUPLICATE_TOL,
         random_state: Optional[int] = None,
-    ) -> "OverfitService":
-        """``ModelConfig`` 스키마와 선택적 런타임 오버라이드로부터 ``OverfitService``를 생성합니다.
+    ) -> "OverfitValidator":
+        """``ModelConfig`` 스키마와 선택적 런타임 오버라이드로부터 ``OverfitValidator``를 생성합니다.
 
         Args:
             model_config (Optional[ModelConfig]): 검증 완료된 모델 도메인 설정 스키마.
@@ -169,7 +169,7 @@ class OverfitService:
                 명시적 ``0`` 시드를 보존합니다.
 
         Returns:
-            OverfitService: 불변 설정이 검증·바인딩된 무상태 과적합 검증 파사드 인스턴스.
+            OverfitValidator: 불변 설정이 검증·바인딩된 무상태 과적합 검증 파사드 인스턴스.
 
         Raises:
             TypeError: ``model_config``가 ``ModelConfig`` 인스턴스 또는 ``None``이 아니거나,
@@ -596,7 +596,7 @@ class OverfitService:
 # ==============================================================================
 # Internal Helper Functions
 # ==============================================================================
-def _validate_and_normalize_service_config(
+def _validate_and_normalize_validator_config(
     *,
     min_dsr_probability: Any,
     max_pbo: Any,
@@ -616,7 +616,7 @@ def _validate_and_normalize_service_config(
     deduplicate_tol: Any,
     random_state: Any,
 ) -> Dict[str, Any]:
-    """OverfitService 생성 파라미터의 경계값을 검증하고 정규화된 필드 딕셔너리를 반환합니다."""
+    """OverfitValidator 생성 파라미터의 경계값을 검증하고 정규화된 필드 딕셔너리를 반환합니다."""
     # 1. DSR·PBO 임계치 및 서브블록·정수 분할 파라미터 검증
     resolved_min_dsr = validate_finite_float(
         min_dsr_probability,

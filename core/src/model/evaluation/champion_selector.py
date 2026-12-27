@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 
 from src.config.schemas.model import ModelConfig
-from src.model.core.base.abstract_ml_regressor import AbstractMLRegressor
+from src.model.core.base.abstract_regressor import AbstractRegressor
 from src.model.evaluation import metrics
 from src.model.evaluation.criteria import (
     DEFAULT_N_CV_FOLDS,
@@ -52,7 +52,7 @@ class ChampionSelectionResult:
 
     Attributes:
         champion_model_name (str): 리더보드 1위로 선정된 챔피언 모델 식별 명칭.
-        champion_model (AbstractMLRegressor): 학습 완료된 챔피언 모델 인스턴스.
+        champion_model (AbstractRegressor): 학습 완료된 챔피언 모델 인스턴스.
         champion_composite_score (float): 챔피언 모델의 2대 핵심 계층 가중 복합 스코어.
         champion_metrics (Dict[EvaluationMetric, float]): 챔피언 모델의 10대 원시 지표 맵.
         leaderboard (pd.DataFrame): 2단계 게이트를 통과한 적격 후보군 리더보드.
@@ -73,7 +73,7 @@ class ChampionSelectionResult:
             Diebold-Mariano MSE 우월성 단측 검정 (dm_stat, p_value) 진단 결과 (기본값: None).
     """
     champion_model_name: str
-    champion_model: AbstractMLRegressor
+    champion_model: AbstractRegressor
     champion_composite_score: float
     champion_metrics: Dict[EvaluationMetric, float]
     leaderboard: pd.DataFrame
@@ -286,7 +286,7 @@ class ChampionModelSelector:
 
     def select_champion(
         self,
-        models: Dict[str, AbstractMLRegressor],
+        models: Dict[str, AbstractRegressor],
         X_test: pd.DataFrame,
         y_test: pd.Series,
         target_std: Optional[float] = None,
@@ -298,7 +298,7 @@ class ChampionModelSelector:
         """후보 모델들을 전수 평가하고, 5대 게이트 감사 및 리더보드 연산을 거쳐 최종 1위 챔피언 모델을 발탁합니다.
 
         Args:
-            models (Dict[str, AbstractMLRegressor]): 모델 식별 명칭을 키로 하고 학습 완료된 모델 객체를 값으로 갖는 딕셔너리.
+            models (Dict[str, AbstractRegressor]): 모델 식별 명칭을 키로 하고 학습 완료된 모델 객체를 값으로 갖는 딕셔너리.
             X_test (pd.DataFrame): Out-of-Sample 평가용 테스트 피처 데이터프레임.
             y_test (pd.Series): Out-of-Sample 평가용 테스트 정답 타겟 시리즈.
             target_std (Optional[float]): RMSE/MAE 정규화용 타겟 표준편차 (None 시 y_test 표준편차 자동 산출).
@@ -404,7 +404,7 @@ class ChampionModelSelector:
         # 7. 최종 1위 챔피언 모델 정보, 계층별 부분 점수 및 Zero-Skill DM 진단 지표 산출
         champion_name: str = str(leaderboard.index[0])
         champion_score: float = float(leaderboard.iloc[0]["composite_score"])
-        champion_model_instance: AbstractMLRegressor = models[champion_name]
+        champion_model_instance: AbstractRegressor = models[champion_name]
         champion_raw_metrics: Dict[EvaluationMetric, float] = candidate_metrics[champion_name]
         champion_layer_scores: Dict[str, float] = compute_layer_scores(
             metrics=champion_raw_metrics,
@@ -457,7 +457,7 @@ class ChampionModelSelector:
 
 def _evaluate_all_candidates(
     evaluator: ModelEvaluator,
-    models: Dict[str, AbstractMLRegressor],
+    models: Dict[str, AbstractRegressor],
     X_test: pd.DataFrame,
     y_test: pd.Series,
     target_std: Optional[float] = None,

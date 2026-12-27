@@ -29,9 +29,9 @@ from src.model.optimization.overfit.overfit_pbo import (
     MIN_PBO_TRIALS,
     evaluate_cscv_pbo_overfit,
 )
-from src.model.optimization.overfit.overfit_service import (
+from src.model.optimization.overfit.overfit_validator import (
     DEFAULT_PBO_DEDUPLICATE_TOL,
-    OverfitService,
+    OverfitValidator,
 )
 from src.model.optimization.overfit.types import (
     BootstrapReport,
@@ -63,7 +63,7 @@ __all__ = [
     "MIN_PBO_TRIALS",
     "MIN_PHASE_OBSERVATIONS",
     "MIN_SUBBLOCKS",
-    "OverfitService",
+    "OverfitValidator",
     "PboReport",
     "evaluate_bootstrap_overfit",
     "evaluate_cscv_pbo_overfit",

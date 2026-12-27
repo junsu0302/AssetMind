@@ -7,39 +7,39 @@ import joblib
 import numpy as np
 import pandas as pd
 
-# ==============================================================================
-# Constants & Configuration
-# ==============================================================================
-
-# [디렉터리 계층 구조 설정]
-DEFAULT_ARTIFACT_ROOT: str = "artifacts"  # 아티팩트 기본 루트 저장 경로
-MODELS_DIR_NAME: str = "models"  # 챔피언 및 8종 단일 모델 바이너리 전용 적재 경로
-MODEL_METADATA_DIR_NAME: str = "metadata"  # 모델 메타데이터 및 리더보드 적재 하위 디렉터리
-EVALUATION_DIR_NAME: str = "evaluation"  # 모델 검증 시각화 아티팩트 적재 경로
-XAI_DIR_NAME: str = "xai"  # XAI 감사 계층 최상위 디렉터리
-XAI_FIGURES_DIR_NAME: str = "figures"  # XAI 고해상도 시각화 플롯 디렉터리
-XAI_DATA_DIR_NAME: str = "data"  # XAI 수리통계 데이터 아티팩트 디렉터리
-STRATEGY_HANDOFF_DIR_NAME: str = "strategy_handoff"  # 백테스팅 전략 인계 계약 디렉터리
-
-# [영속화 파일 식별자 설정]
-MODEL_BINARY_EXTENSION: str = ".pkl"  # 모델 직렬화 표준 확장자
-DEFAULT_SINGLE_MODEL_STEM: str = "champion_single_model"  # 기본 대표 단일 모델 파일 식별자
-DEFAULT_SINGLE_MODEL_FILENAME: str = f"{DEFAULT_SINGLE_MODEL_STEM}{MODEL_BINARY_EXTENSION}"  # 대표 단일 모델 파일명
-SINGLE_MODEL_METADATA_FILENAME: str = "champion_metadata.json"  # 대표 단일 모델 메타데이터 파일명
-TRAINED_MODELS_METADATA_FILENAME: str = "trained_models_metadata.json"  # 전체 학습 모델 종합 메타데이터 파일명
-BATCH_LEADERBOARD_FILENAME: str = "batch_leaderboard.parquet"  # 전체 모델 HPO 마스터 리더보드 파일명
-SHAP_VALUES_FILENAME: str = "shap_values_test.parquet"  # Holdout 원시 SHAP 행렬 파일명
-FEATURE_IMPORTANCE_FILENAME: str = "feature_importance_report.parquet"  # 피처별 통계 기여도 감사표 파일명
-INFLECTION_POLICY_FILENAME: str = "inflection_policy_summary.parquet"  # 리스크 변곡점 컷오프 정책표 파일명
-REGIME_COHORT_AUDIT_FILENAME: str = "regime_cohort_audit.parquet"  # 5대 시장 국면 정량 감사표 파일명
-XAI_SUMMARY_FILENAME: str = "xai_summary.json"  # XAI 공리 메타데이터 파일명
-TEST_FEATURES_TARGET_FILENAME: str = "test_features_and_target.parquet"  # Holdout 피처 및 타깃 파일명
-TEST_PREDICTIONS_FILENAME: str = "test_predictions.parquet"  # 챔피언 모델 추론값 및 잔차 파일명
-
-# [모델 선택 모드 상수 설정]
-MODEL_SELECT_DEFAULT: str = "champion"  # 대표 단일 모델 단독 로드 모드
-MODEL_SELECT_ALL: str = "all"  # 학습된 8종 단일 모델 전수 로드 모드
-MODEL_SELECT_QUALIFIED: str = "qualified"  # 5대 도메인 게이트 통과 적격 모델 전용 로드 모드
+from src.model.deployment._layout import (
+    BATCH_LEADERBOARD_FILENAME,
+    DEFAULT_ARTIFACT_ROOT,
+    DEFAULT_SINGLE_MODEL_FILENAME,
+    DEFAULT_SINGLE_MODEL_STEM,
+    EVALUATION_DIR_NAME,
+    EVALUATION_FIGURE_FILENAMES,
+    FEATURE_IMPORTANCE_FILENAME,
+    FEATURE_NAME_COL,
+    INFLECTION_POLICY_FILENAME,
+    MEAN_ABS_SHAP_COL,
+    MODEL_BINARY_EXTENSION,
+    MODEL_METADATA_DIR_NAME,
+    MODEL_SELECT_ALL,
+    MODEL_SELECT_DEFAULT,
+    MODEL_SELECT_QUALIFIED,
+    MODELS_DIR_NAME,
+    QUALIFIED_MODELS_KEY,
+    REGIME_COHORT_AUDIT_FILENAME,
+    SHAP_VALUES_FILENAME,
+    SIGNAL_CORR_COL,
+    SINGLE_MODEL_METADATA_FILENAME,
+    STRATEGY_HANDOFF_DIR_NAME,
+    TEST_FEATURES_TARGET_FILENAME,
+    TEST_PREDICTIONS_FILENAME,
+    TRAINED_MODELS_METADATA_FILENAME,
+    XAI_DATA_DIR_NAME,
+    XAI_DIR_NAME,
+    XAI_FIGURE_FILENAMES,
+    XAI_FIGURES_DIR_NAME,
+    XAI_SUMMARY_FILENAME,
+    normalize_model_identifier,
+)
 
 # ==============================================================================
 # Public API Functions
@@ -185,10 +185,8 @@ def _validate_artifact_hierarchy(base_path: Path) -> None:
             raise FileNotFoundError(f"필수 아티팩트 하위 디렉터리가 결손되었습니다: {directory_path.resolve()}")
 
 
-def _normalize_model_identifier(identifier: str) -> str:
-    """대소문자 및 언더스코어/하이픈 차이를 무시하고 모델명을 비교하기 위해 정규화합니다."""
-    # 공백 제거, 소문자 변환 및 구분자 통일
-    return identifier.strip().lower().replace("_", "").replace("-", "")
+# 레거시 노트북·호출부 하위 호환용 별칭 (공개 API는 normalize_model_identifier 사용)
+_normalize_model_identifier = normalize_model_identifier
 
 
 def _resolve_available_model_files(models_dir: Path) -> Dict[str, Path]:
@@ -209,12 +207,12 @@ def _match_model_path(
 ) -> Tuple[str, Path]:
     """사용자 입력 모델명을 실제 저장된 정규 모델명과 파일 경로로 변환합니다."""
     # 1. 입력 식별자 정규화
-    normalized_target: str = _normalize_model_identifier(target_name)
+    normalized_target: str = normalize_model_identifier(target_name)
 
     # 2. 대표 단일 모델(champion) 요청 여부 판별 및 경로 반환
     if normalized_target in {
-        _normalize_model_identifier(MODEL_SELECT_DEFAULT),
-        _normalize_model_identifier(DEFAULT_SINGLE_MODEL_STEM),
+        normalize_model_identifier(MODEL_SELECT_DEFAULT),
+        normalize_model_identifier(DEFAULT_SINGLE_MODEL_STEM),
     }:
         default_path: Path = models_dir / DEFAULT_SINGLE_MODEL_FILENAME
         if not default_path.exists():
@@ -223,7 +221,7 @@ def _match_model_path(
 
     # 3. 개별 후보 모델 파일 목록과 대조하여 일치하는 경로 반환
     for canonical_name, file_path in available_files.items():
-        if _normalize_model_identifier(canonical_name) == normalized_target:
+        if normalize_model_identifier(canonical_name) == normalized_target:
             return canonical_name, file_path
 
     raise ValueError(
@@ -240,9 +238,9 @@ def _extract_qualified_model_names(
     """메타데이터에서 적격 모델명 튜플을 추출합니다 (trained_models_metadata 우선, champion_metadata 폴백)."""
     # 1. 전체 학습 모델 메타데이터 우선 조회 후 키 부재 시 챔피언 메타데이터로 폴백
     for metadata_source in (trained_models_metadata, champion_metadata):
-        if "qualified_models" not in metadata_source:
+        if QUALIFIED_MODELS_KEY not in metadata_source:
             continue
-        raw_qualified: Any = metadata_source["qualified_models"]
+        raw_qualified: Any = metadata_source[QUALIFIED_MODELS_KEY]
         if raw_qualified is None:
             continue
         if not isinstance(raw_qualified, (list, tuple)):
@@ -274,7 +272,7 @@ def _load_qualified_models(
 
     # 2. 적격 목록에 명시된 모든 모델 바이너리가 디스크에 실재하는지 사전 검증
     normalized_available: Dict[str, Tuple[str, Path]] = {
-        _normalize_model_identifier(canonical_name): (canonical_name, file_path)
+        normalize_model_identifier(canonical_name): (canonical_name, file_path)
         for canonical_name, file_path in available_files.items()
     }
     resolved_targets: List[Tuple[str, Path]] = []
@@ -286,7 +284,7 @@ def _load_qualified_models(
             continue
 
         normalized_match: Optional[Tuple[str, Path]] = normalized_available.get(
-            _normalize_model_identifier(qualified_name)
+            normalize_model_identifier(qualified_name)
         )
         if normalized_match is not None and normalized_match[1].is_file():
             resolved_targets.append(normalized_match)
@@ -354,16 +352,16 @@ def _load_single_model_layer(
     loaded_models: Dict[str, Any] = {}
 
     if isinstance(requested_model, str):
-        normalized_req: str = _normalize_model_identifier(requested_model)
-        if normalized_req == _normalize_model_identifier(MODEL_SELECT_ALL):
+        normalized_req: str = normalize_model_identifier(requested_model)
+        if normalized_req == normalize_model_identifier(MODEL_SELECT_ALL):
             for canonical_name, file_path in available_files.items():
                 loaded_models[canonical_name] = joblib.load(file_path)
-        elif normalized_req == _normalize_model_identifier(MODEL_SELECT_QUALIFIED):
+        elif normalized_req == normalize_model_identifier(MODEL_SELECT_QUALIFIED):
             loaded_models = _load_qualified_models(
                 qualified_model_names=raw_qualified_names,
                 available_files=available_files,
             )
-        elif normalized_req == _normalize_model_identifier(MODEL_SELECT_DEFAULT):
+        elif normalized_req == normalize_model_identifier(MODEL_SELECT_DEFAULT):
             default_path: Path = models_dir / DEFAULT_SINGLE_MODEL_FILENAME
             if not default_path.exists():
                 raise FileNotFoundError(f"대표 단일 모델 바이너리가 누락되었습니다: {default_path}")
@@ -510,16 +508,16 @@ def _compute_importance_from_shap(
                 corr_val = float(np.corrcoef(col_feat[valid_mask], col_shap[valid_mask])[0, 1])
 
         records.append({
-            "Feature Name": feature_name,
-            "Mean |SHAP|": float(mean_abs_values[idx]),
+            FEATURE_NAME_COL: feature_name,
+            MEAN_ABS_SHAP_COL: float(mean_abs_values[idx]),
             "Contribution Ratio": float(mean_abs_values[idx] / total_importance * 100.0),
             "SHAP Std": float(std_values[idx]),
-            "Signal Corr": corr_val,
+            SIGNAL_CORR_COL: corr_val,
         })
 
     # 3. 기여도 내림차순 정렬 및 순위(Rank) 부여
     report_dataframe: pd.DataFrame = (
-        pd.DataFrame(records).sort_values(by="Mean |SHAP|", ascending=False).reset_index(drop=True)
+        pd.DataFrame(records).sort_values(by=MEAN_ABS_SHAP_COL, ascending=False).reset_index(drop=True)
     )
     report_dataframe["Rank"] = report_dataframe.index + 1
     return report_dataframe
@@ -536,13 +534,13 @@ def _collect_artifact_paths(base_path: Path = Path(DEFAULT_ARTIFACT_ROOT)) -> Di
         "model_metadata": metadata_dir / SINGLE_MODEL_METADATA_FILENAME,
         "trained_models_metadata": metadata_dir / TRAINED_MODELS_METADATA_FILENAME,
         "batch_leaderboard": metadata_dir / BATCH_LEADERBOARD_FILENAME,
-        "eval_dumbbell": base_path / EVALUATION_DIR_NAME / "cv_vs_test_dumbbell.png",
-        "eval_underwater": base_path / EVALUATION_DIR_NAME / "test_underwater_drawdown.png",
-        "xai_global_summary": base_path / XAI_DIR_NAME / XAI_FIGURES_DIR_NAME / "shap_global_summary.png",
-        "xai_interaction": base_path / XAI_DIR_NAME / XAI_FIGURES_DIR_NAME / "shap_dependence_interaction.png",
-        "xai_waterfall": base_path / XAI_DIR_NAME / XAI_FIGURES_DIR_NAME / "shap_regime_waterfall.png",
-        "xai_rolling": base_path / XAI_DIR_NAME / XAI_FIGURES_DIR_NAME / "shap_dynamic_rolling_kospi.png",
-        "xai_risk_policy": base_path / XAI_DIR_NAME / XAI_FIGURES_DIR_NAME / "shap_risk_policy_boundary.png",
+        "eval_dumbbell": base_path / EVALUATION_DIR_NAME / EVALUATION_FIGURE_FILENAMES["dumbbell"],
+        "eval_underwater": base_path / EVALUATION_DIR_NAME / EVALUATION_FIGURE_FILENAMES["underwater"],
+        "xai_global_summary": base_path / XAI_DIR_NAME / XAI_FIGURES_DIR_NAME / XAI_FIGURE_FILENAMES["global_summary"],
+        "xai_interaction": base_path / XAI_DIR_NAME / XAI_FIGURES_DIR_NAME / XAI_FIGURE_FILENAMES["interaction"],
+        "xai_waterfall": base_path / XAI_DIR_NAME / XAI_FIGURES_DIR_NAME / XAI_FIGURE_FILENAMES["waterfall"],
+        "xai_rolling": base_path / XAI_DIR_NAME / XAI_FIGURES_DIR_NAME / XAI_FIGURE_FILENAMES["rolling"],
+        "xai_risk_policy": base_path / XAI_DIR_NAME / XAI_FIGURES_DIR_NAME / XAI_FIGURE_FILENAMES["inflection"],
         "xai_shap_values": base_path / XAI_DIR_NAME / XAI_DATA_DIR_NAME / SHAP_VALUES_FILENAME,
         "xai_importance": base_path / XAI_DIR_NAME / XAI_DATA_DIR_NAME / FEATURE_IMPORTANCE_FILENAME,
         "xai_inflection_policy": base_path / XAI_DIR_NAME / XAI_DATA_DIR_NAME / INFLECTION_POLICY_FILENAME,

@@ -1,4 +1,4 @@
-"""과적합 검증 코어 모듈(PBO, OOF DSR, Purged Bootstrap, OverfitService) 공용 입력 검증 헬퍼를 제공합니다."""
+"""과적합 검증 코어 모듈(PBO, OOF DSR, Purged Bootstrap, OverfitValidator) 공용 입력 검증 헬퍼를 제공합니다."""
 
 import logging
 from typing import Any, NoReturn, Optional, Sequence, Tuple

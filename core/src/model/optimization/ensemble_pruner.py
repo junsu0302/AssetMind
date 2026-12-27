@@ -65,7 +65,7 @@ from src.model.optimization.overfit import (
     DEFAULT_MIN_OOB_CI_LOWER,
     MIN_OOB_METRICS_SAMPLES,
     MIN_PHASE_OBSERVATIONS,
-    OverfitService,
+    OverfitValidator,
 )
 
 # ==============================================================================
@@ -237,8 +237,8 @@ def prune_ensemble_weights(
     pre_pruning_score: float = float(pre_pruning_evaluation["composite_score"])
     pre_pruning_sharpe: float = float(pre_pruning_evaluation["signal_sharpe"])
 
-    # [설계 의도] 3. 무상태 OverfitService를 조립하고 단독 호출 시에도 동일 규격으로 분할·샤프·기준선 캐시를 준비함
-    overfit_service: OverfitService = OverfitService(
+    # [설계 의도] 3. 무상태 OverfitValidator를 조립하고 단독 호출 시에도 동일 규격으로 분할·샤프·기준선 캐시를 준비함
+    overfit_validator: OverfitValidator = OverfitValidator(
         min_dsr_probability=resolved_min_dsr,
         block_size=resolved_block_size,
         n_bootstraps=resolved_n_bootstraps,
@@ -254,7 +254,7 @@ def prune_ensemble_weights(
     resolved_bootstrap_splits_raw: Optional[Dict[str, Any]] = (
         bootstrap_splits
         if bootstrap_splits is not None
-        else overfit_service.prepare_bootstrap_splits(
+        else overfit_validator.prepare_bootstrap_splits(
             n_observations=int(y_oof_values.shape[0]),
             for_post_hpo=False,
             safe_skip=False,
@@ -302,7 +302,7 @@ def prune_ensemble_weights(
         bootstrap_splits=resolved_bootstrap_splits,
         cached_baseline_oob_scores=cached_baseline_oob_scores,
         uniform_baseline_predictions=uniform_baseline_predictions,
-        overfit_service=overfit_service,
+        overfit_validator=overfit_validator,
         min_surviving_models=resolved_min_surviving,
         min_weight_threshold=resolved_min_weight_threshold,
         score_drop_tolerance=resolved_score_drop_tolerance,
@@ -327,7 +327,7 @@ def prune_ensemble_weights(
         bootstrap_splits=resolved_bootstrap_splits,
         cached_baseline_oob_scores=cached_baseline_oob_scores,
         uniform_baseline_predictions=uniform_baseline_predictions,
-        overfit_service=overfit_service,
+        overfit_validator=overfit_validator,
         min_surviving_models=resolved_min_surviving,
         score_drop_tolerance=resolved_score_drop_tolerance,
         forecast_horizon=resolved_forecast_horizon,
@@ -1042,7 +1042,7 @@ def _evaluate_pruning_candidate(
     bootstrap_splits: Dict[str, Any],
     cached_baseline_oob_scores: Optional[np.ndarray],
     uniform_baseline_predictions: Optional[np.ndarray],
-    overfit_service: OverfitService,
+    overfit_validator: OverfitValidator,
     forecast_horizon: int = DEFAULT_FORECAST_HORIZON,
     metric_weights: Optional[Weights] = None,
     target_std: float = 1.0,
@@ -1069,8 +1069,8 @@ def _evaluate_pruning_candidate(
 
     accumulated_trial_sharpes.append(candidate_sharpe)
 
-    # [설계 의도] OverfitService 단락 이중 가드레일로 OOF DSR·Purged 부트스트랩 및 기준선 캐시 갱신을 일원 처리함
-    dual_guard = overfit_service.evaluate_candidate_dual_guard(
+    # [설계 의도] OverfitValidator 단락 이중 가드레일로 OOF DSR·Purged 부트스트랩 및 기준선 캐시 갱신을 일원 처리함
+    dual_guard = overfit_validator.evaluate_candidate_dual_guard(
         y_true=y_oof_values,
         candidate_predictions=candidate_predictions,
         trial_sharpes=accumulated_trial_sharpes,
@@ -1144,7 +1144,7 @@ def _prune_below_weight_threshold(
     bootstrap_splits: Dict[str, Any],
     cached_baseline_oob_scores: Optional[np.ndarray],
     uniform_baseline_predictions: Optional[np.ndarray],
-    overfit_service: OverfitService,
+    overfit_validator: OverfitValidator,
     min_surviving_models: int = MIN_ENSEMBLE_MODELS,
     min_weight_threshold: float = DEFAULT_MIN_WEIGHT_THRESHOLD,
     score_drop_tolerance: float = DEFAULT_SCORE_DROP_TOLERANCE,
@@ -1231,7 +1231,7 @@ def _prune_below_weight_threshold(
         bootstrap_splits=bootstrap_splits,
         cached_baseline_oob_scores=cached_baseline_oob_scores,
         uniform_baseline_predictions=uniform_baseline_predictions,
-        overfit_service=overfit_service,
+        overfit_validator=overfit_validator,
         forecast_horizon=forecast_horizon,
         metric_weights=metric_weights,
         target_std=target_std,
@@ -1288,7 +1288,7 @@ def _run_backward_elimination(
     bootstrap_splits: Dict[str, Any],
     cached_baseline_oob_scores: Optional[np.ndarray],
     uniform_baseline_predictions: Optional[np.ndarray],
-    overfit_service: OverfitService,
+    overfit_validator: OverfitValidator,
     min_surviving_models: int = MIN_ENSEMBLE_MODELS,
     score_drop_tolerance: float = DEFAULT_SCORE_DROP_TOLERANCE,
     forecast_horizon: int = DEFAULT_FORECAST_HORIZON,
@@ -1386,7 +1386,7 @@ def _run_backward_elimination(
                 bootstrap_splits=bootstrap_splits,
                 cached_baseline_oob_scores=working_baseline_oob,
                 uniform_baseline_predictions=uniform_baseline_predictions,
-                overfit_service=overfit_service,
+                overfit_validator=overfit_validator,
                 forecast_horizon=forecast_horizon,
                 metric_weights=metric_weights,
                 target_std=target_std,

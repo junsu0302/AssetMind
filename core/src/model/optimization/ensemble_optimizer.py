@@ -11,12 +11,12 @@
    OOF 타깃 시계열(`y_oof`) 및 탐색·과적합·가지치기 제어 파라미터.
 2. Validation & Uniform Initialization (`_validate_optimization_inputs` -> `build_uniform_ensemble`):
    데이터·스키마 무결성 검증 후 원본 변조가 격리된 1/M 초기 균등 조합 패키지 생성.
-3. OverfitService & Bootstrap Split (`OverfitService.prepare_bootstrap_splits` -> `_evaluate_candidate_performance`):
-   무상태 과적합 파사드(`OverfitService`)로 누수 차단 블록 부트스트랩 분할을 1회 고정하고 초기 균등 기준선 점수·샤프 지수 산출.
+3. OverfitValidator & Bootstrap Split (`OverfitValidator.prepare_bootstrap_splits` -> `_evaluate_candidate_performance`):
+   무상태 과적합 파사드(`OverfitValidator`)로 누수 차단 블록 부트스트랩 분할을 1회 고정하고 초기 균등 기준선 점수·샤프 지수 산출.
 4. Iterative Simplex Search (`_search_optimal_weights`):
    집중/균등 디리클레 샘플링(`_propose_candidate_weights`), 경량 지표 평가(`_evaluate_candidate_performance`),
-   `OverfitService.evaluate_candidate_dual_guard`(OOF DSR 단락 + Purged 부트스트랩 지연 캐싱) 검증을 반복 수행.
-5. CSCV PBO Audit & Post-Hoc Pruning (`_evaluate_ensemble_pbo` -> `OverfitService.evaluate_pbo` -> `prune_ensemble_weights`):
+   `OverfitValidator.evaluate_candidate_dual_guard`(OOF DSR 단락 + Purged 부트스트랩 지연 캐싱) 검증을 반복 수행.
+5. CSCV PBO Audit & Post-Hoc Pruning (`_evaluate_ensemble_pbo` -> `OverfitValidator.evaluate_pbo` -> `prune_ensemble_weights`):
    단일 모델과 동일한 Purge·중복제거·NRMSE 정책으로 CSCV PBO를 감사하고 미세 절삭 및 후진 소거로 최종 정예 가중치 패키지(`Dict[str, Any]`) 반환.
 
 주요 기능:
@@ -75,7 +75,7 @@ from src.model.optimization.overfit import (
     MIN_OOB_METRICS_SAMPLES,
     MIN_PBO_TRIALS,
     MIN_PHASE_OBSERVATIONS,
-    OverfitService,
+    OverfitValidator,
     PboReport,
 )
 
@@ -254,8 +254,8 @@ def optimize_ensemble(
     ].to_numpy(dtype=np.float64, copy=True)
     y_oof_values: np.ndarray = y_oof.to_numpy(dtype=np.float64, copy=True)
 
-    # [설계 의도] 3. 무상태 OverfitService를 조립하고 전체 탐색·가지치기에서 재사용할 블록 부트스트랩 분할을 1회 생성함
-    overfit_service: OverfitService = OverfitService(
+    # [설계 의도] 3. 무상태 OverfitValidator를 조립하고 전체 탐색·가지치기에서 재사용할 블록 부트스트랩 분할을 1회 생성함
+    overfit_validator: OverfitValidator = OverfitValidator(
         min_dsr_probability=resolved_min_dsr,
         max_pbo=resolved_max_pbo,
         warning_pbo=resolved_warning_pbo,
@@ -275,7 +275,7 @@ def optimize_ensemble(
         random_state=resolved_random_state,
     )
     bootstrap_splits_raw: Optional[Dict[str, Any]] = (
-        overfit_service.prepare_bootstrap_splits(
+        overfit_validator.prepare_bootstrap_splits(
             n_observations=int(y_oof_values.shape[0]),
             for_post_hpo=False,
             safe_skip=False,
@@ -312,7 +312,7 @@ def optimize_ensemble(
         baseline_score=baseline_composite_score,
         baseline_sharpe=baseline_signal_sharpe,
         bootstrap_splits=bootstrap_splits,
-        overfit_service=overfit_service,
+        overfit_validator=overfit_validator,
         forecast_horizon=resolved_forecast_horizon,
         metric_weights=resolved_metric_weights,
         target_std=target_std,
@@ -330,7 +330,7 @@ def optimize_ensemble(
         candidate_predictions_history=search_summary[
             "candidate_predictions_history"
         ],
-        overfit_service=overfit_service,
+        overfit_validator=overfit_validator,
         target_std=target_std,
     )
 
@@ -625,7 +625,7 @@ def _resolve_ensemble_config(
 def _evaluate_ensemble_pbo(
     y_oof_values: np.ndarray,
     candidate_predictions_history: Sequence[np.ndarray],
-    overfit_service: OverfitService,
+    overfit_validator: OverfitValidator,
     target_std: float,
 ) -> Optional[PboReport]:
     """앙상블 가중치 탐색 시행 전체의 결합 예측 이력에 단일 모델과 동일 정책의 CSCV PBO 감사를 적용합니다."""
@@ -656,9 +656,9 @@ def _evaluate_ensemble_pbo(
         )
         return None
 
-    # 2. OverfitService로 경계 Purge·중복제거·NRMSE 페널티가 일원화된 CSCV PBO 감사 실행
+    # 2. OverfitValidator로 경계 Purge·중복제거·NRMSE 페널티가 일원화된 CSCV PBO 감사 실행
     trial_prediction_matrix: np.ndarray = np.column_stack(valid_columns)
-    pbo_report: Optional[PboReport] = overfit_service.evaluate_pbo(
+    pbo_report: Optional[PboReport] = overfit_validator.evaluate_pbo(
         y_true=y_oof_values,
         trial_predictions=trial_prediction_matrix,
         target_std=target_std,
@@ -1076,7 +1076,7 @@ def _search_optimal_weights(
     baseline_score: float,
     baseline_sharpe: float,
     bootstrap_splits: Dict[str, Any],
-    overfit_service: OverfitService,
+    overfit_validator: OverfitValidator,
     forecast_horizon: int = DEFAULT_FORECAST_HORIZON,
     metric_weights: Optional[Weights] = None,
     target_std: float = 1.0,
@@ -1141,7 +1141,7 @@ def _search_optimal_weights(
         accumulated_trial_sharpes.append(candidate_sharpe)
         candidate_predictions_history.append(candidate_predictions)
 
-        dual_guard = overfit_service.evaluate_candidate_dual_guard(
+        dual_guard = overfit_validator.evaluate_candidate_dual_guard(
             y_true=y_oof_values,
             candidate_predictions=candidate_predictions,
             trial_sharpes=accumulated_trial_sharpes,
