@@ -8,6 +8,7 @@ from src.config.schemas import (
     ConfigManager,
     FeatureConfig,
     GlobalConfig,
+    ModelConfig,
     PipelineConfig,
 )
 from src.config.secrets import (
@@ -32,6 +33,7 @@ __all__ = [
     "FeatureConfig",
     "GlobalConfig",
     "KISSettings",
+    "ModelConfig",
     "PipelineConfig",
     "S3Settings",
     "UPBITSettings",

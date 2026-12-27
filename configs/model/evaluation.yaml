@@ -1,0 +1,53 @@
+# ==============================================================================
+# 모델 5대 평가 게이트 및 챔피언 선별 정책 (Model Evaluation Policy)
+#
+# 스키마: src/config/schemas/model/evaluation.py (EvaluationConfig)
+# 설계 원칙:
+#   - Tier 1~5(ML 유효성·팩터 품질·금융 성과·통계적 유의성·과적합) 게이트와
+#     2계층 복합 스코어 가중치 및 챔피언 폴백 정책을 선언적으로 통제함.
+#   - overfit_gate의 min_dsr, max_pbo는 생략 시 model.validation에서 SSOT 자동 상속하며,
+#     명시적으로 재지정한 값이 validation 기준과 다르면 ModelConfig 검증에서 즉시 차단함.
+# ==============================================================================
+
+model:
+  evaluation:
+    # Tier 1: 기계학습 기초 방향성 및 오차 발산 차단 게이트
+    ml_validity_gate:
+      min_mda: 0.50
+      max_rmse_ratio: 1.00
+
+    # Tier 2: 예측 신호 순위 단조성 및 시계열 일관성 게이트
+    factor_quality_gate:
+      min_rank_ic: 0.00
+      min_icir: 0.30
+
+    # Tier 3: 신호 기반 매매 위험조정수익성 및 최대 낙폭 게이트
+    finance_gate:
+      min_sharpe: 0.50
+      min_sortino: 0.70
+      max_mdd: 0.30
+
+    # Tier 4: Newey-West HAC 보정 팩터 알파 통계적 유의성 게이트
+    # 불변식: 0 <= min_holdout_factor_tstat <= min_factor_tstat
+    statistical_gate:
+      min_factor_tstat: 1.96 # 4년 OOF / 전구간 양측 HAC 검증 기준 (alpha=0.05)
+      min_holdout_factor_tstat: 1.32 # 2년 Holdout 단측 확인 검정 HAC 기준 (alpha=0.10)
+
+    # Tier 5: CV 대비 Holdout Test 일반화 열화 및 잔차 팽창 통제 게이트
+    # (min_dsr, max_pbo는 생략 시 model.validation에서 SSOT 자동 상속)
+    overfit_gate:
+      k_score_sigma: 2.132
+      base_gdr_mdd: 30.0
+      max_rir: 1.25
+      max_gdr_score: 38.0
+      max_gdr_mdd: 30.0
+      max_score_lower_bound: null # null이면 단일 GDR(Score) 기준만 적용 (명시 float 주입 시 동적 신뢰 하한 캡 하위 호환)
+
+    # 순수 신호 품질 중심 2계층 복합 스코어 가중치 (합계 > 0)
+    weights:
+      layer_1_ml: 0.30
+      layer_2_factor: 0.70
+
+    # 전체 후보 게이트 탈락 시 폴백 챔피언 허용 정책 (프로덕션 기본 Fail-Closed)
+    champion_fallback:
+      allow_fallback: false

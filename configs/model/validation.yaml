@@ -1,0 +1,40 @@
+# ==============================================================================
+# 모델 과적합 검증 정책 (Model Validation Policy)
+#
+# 스키마: src/config/schemas/model/validation.py (ValidationConfig)
+# 설계 원칙:
+#   - 다중검정 보정(DSR), 조합적 대칭 교차검증(CSCV-PBO), Purged 블록 부트스트랩 및
+#     Post-HPO Top-K 후보 선별 임계치를 단일 진실 공급원(SSOT)으로 통합 관리함.
+#   - evaluation.overfit_gate.{min_dsr, max_pbo}가 생략되면 본 파일의
+#     dsr.min_probability 및 pbo.max_pbo를 ModelConfig 검증 시 자동 상속함.
+# ==============================================================================
+
+model:
+  validation:
+    # OOF Deflated Sharpe Ratio(DSR) 다중검정 선택 편향 보정 기준 (0 < min_probability < 1)
+    dsr:
+      min_probability: 0.80
+
+    # Combinatorially Symmetric Cross-Validation(CSCV) 과적합 확률(PBO) 기준
+    # 불변식: 0 < warning_pbo < max_pbo < 1, 4 <= n_subblocks <= 16 (짝수)
+    pbo:
+      max_pbo: 0.50
+      warning_pbo: 0.30
+      n_subblocks: 6
+
+    # 시계열 자기상관 보존 및 T+h 누수 격리 Purged 블록 부트스트랩 검증 기준
+    bootstrap:
+      block_size: 60
+      n_bootstraps: 200
+      post_hpo_n_bootstraps: 200
+      method: "mbb" # "mbb"(Moving Block Bootstrap) 또는 "cbb"(Circular Block Bootstrap)
+      ci_alpha: 0.10
+      min_oob_ci_lower: 0.0
+      max_oob_loss_ratio: 0.45
+
+    # HPO 완료 후 사후 과적합 감사 대상 후보 선별, PBO 자동 재탐색 및 폴백 정책
+    post_hpo:
+      top_k_candidates: 5
+      fallback_to_default: true
+      enable_pbo_auto_retry: true # Study PBO > max_pbo 시 보수적 탐색 공간으로 1회 자동 재탐색
+      retry_n_trials_ratio: 0.5 # PBO 초과 재탐색 시 할당할 Trial 비율 [0.1, 1.0]
