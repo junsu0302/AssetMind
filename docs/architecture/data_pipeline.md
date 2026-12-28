@@ -1,4 +1,4 @@
-[← AssetMind README](../../README.md) · **전체 파이프라인** · [데이터 흐름](./data_flow.md) · [Bronze](./bronze.md) · [Silver](./silver.md) · [Gold](./gold.md)
+[← AssetMind README](../../README.md) · **전체 파이프라인** · [데이터 흐름](./data_flow.md) · [Bronze](./bronze.md) · [Silver](./silver.md) · [Gold](./gold.md) | [모델링 전체](./modeling_pipeline.md) · [모델 코어](./modeling_models.md) · [최적화·과적합](./modeling_optimization.md) · [평가·거버넌스](./modeling_evaluation.md)
 
 # AssetMind 전체 데이터 파이프라인 & 실행 인프라 아키텍처
 
