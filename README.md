@@ -16,7 +16,7 @@ AssetMind는 오프라인 예측 모델링에서 그치지 않고 **데이터 �
 - **메달리온(Medallion) ETL (Bronze→Silver):** 4개 기관(KIS·ECOS·FRED·Upbit) **354개 활성 시계열**(21 활성 소스) 수집·정규화 — Bronze 시장 격리 `JSONL+Zstd` → Silver 5대 도메인 롱 원장 `Parquet` · 이원 시점(Bi-temporal) `available_at`
 - **Gold 피처 스토어(Feature Store) · 데이터 마트(Data Mart):** 시세 66·거시 13·교차 38 → `kospi_swing_20d` 마트 — 인과 전처리(Causal Preprocessing), `features` 8,928피처 · `targets` 소급 확정 타겟 · `masks` 경량 진단
 - **AWS 경량 서버리스 배치 & 검증 (4계층 · 8 워크플로우):** EventBridge 3종 · Lambda `arm64` · S3 조건부 락 · 온라인 컬럼 프루닝(Column Pruning) 카탈로그, Pydantic v2 스키마 검증, 테스트 **401건 통과**(단위 372·통합 29)
-- **피처 · 모델링 · XAI 검증:** 10단계 통계 피처 선별, 8종 ML/DL 벤치마크(Walk-Forward CV · 수축 샤프 비율(Deflated Sharpe Ratio, DSR) · Purged 블록 부트스트랩), 샤플리 가산 설명(SHapley Additive exPlanations, SHAP) 가산성 검증 및 방어형 거버넌스 오프라인 백테스트
+- **피처 · 모델링 · XAI 검증:** 10단계 통계 피처 선별, 8종 ML/DL 과적합 검증 · 5대 실패 폐쇄(Fail-Closed) 게이트 · 디리클레(Dirichlet) 앙상블, SHAP 감사 및 오프라인 백테스트
 
 ### Target Expansion (진행 중 · 예정)
 - **Release 1.0:** KOSPI 기준 확장형 코어 · 3단계 거버넌스(공격·일반·방어) · 자동 모의투자 봇 경량 배포
@@ -27,32 +27,48 @@ AssetMind는 오프라인 예측 모델링에서 그치지 않고 **데이터 �
 
 ## 2. System Architecture
 
+전체 시스템의 논리적 데이터·모델링·운영 흐름입니다. 실선(`→`)은 현재 구현 완료(`core/`) 경로, 점선(`⇢`)은 향후 확장 예정(`Release 1.0+`) 피드백 루프를 나타냅니다.
+
 ```mermaid
-flowchart LR
-    subgraph Current["Current Core (Implemented)"]
-        A["External APIs (KIS · ECOS · FRED · Upbit · 354 Series)"] --> B["EventBridge (3 Schedules) · AWS Lambda (arm64) · S3 Lock"]
-        B --> B2["4-Layer Medallion ETL → AWS S3 (Bronze · Silver · Feature Store · Data Mart)"]
-        B2 --> C["Feature · 8-Model ML/DL · SHAP · Offline Backtest"]
+flowchart TB
+    subgraph ControlPlane["제어 · 설정 · 메타데이터 SSOT"]
+        direction LR
+        CP_CFG["선언적 YAML · Pydantic v2 교차 검증 (configs)"] ~~~ CP_META["3NF 증권 마스터 · 354 활성 심볼로지 (metadata)"] ~~~ CP_PKG["Poetry 2그룹 · PEP 562 경량 ETL/ML 격리"]
+    end
+    subgraph DataLayer["데이터 · 서버리스 ETL (구현)"]
+        direction LR
+        A_API["4대 금융 API (KIS · ECOS · FRED · Upbit)"] --> A_BATCH["EventBridge (3스케줄) · Lambda (arm64) · S3 조건부 락"] --> B_ETL["4계층 Medallion ETL (Bronze → Silver PIT → Gold FS · Data Mart)"] --> B_S3[("AWS S3 3버킷 · 매니페스트 · 프루닝 카탈로그")]
+    end
+    subgraph ModelingLayer["모델링 · 과적합 통제 (구현)"]
+        direction LR
+        C_SPLIT["피처 선별 · Purged Gap (T+20) · 5-Fold Inner Val"] --> C_HPO["8종 ML/DL HPO · OverfitValidator (PBO · DSR · OOB) · Auto-Retry"] --> C_GATE["홀드아웃 1회 · 5대 Fail-Closed 게이트 · 베타 중립 HAC"] --> C_ENS["적격 풀 2종 이상 · 디리클레 앙상블 · DM/HAC · Ablation"]
+    end
+    subgraph OpsLayer["설명 · MLOps · 인계 (구현)"]
+        direction LR
+        D_XAI["6경로 SHAP · 가산성 검정 · 5국면/변곡점 감사"] --> D_MLF[("MLflowTracker · 모델 레지스트리")] --> D_ART[("artifacts 4영역 · 적격 풀 · strategy_handoff")]
+    end
+    subgraph FutureLayer["트레이딩 · 진단 루프 (예정)"]
+        direction LR
+        E_BOT["3단계 거버넌스 (공격·일반·방어) · 모의투자 봇 · 운영 DB (R1.0)"] -.->|성과 · 오차 로그| E_AGENT["멀티소스 sLLM+RAG 진단 에이전트 · SQL 대시보드 (R2.0+)"]
+        E_AGENT -.->|방어 국면 오버라이드| E_BOT
     end
 
-    subgraph R1["Release 1.0 (In Progress)"]
-        D["Inference & 3-Tier Governance (Aggressive · Normal · Defensive)"]
-        E["1-Step Trading Bot (PAPER Default) & Ops DB Logs"]
-        D --> E
-    end
+    ControlPlane -.->|설정 · 메타데이터 SSOT| DataLayer
+    ControlPlane -.->|정책 · 시드 SSOT| ModelingLayer
+    DataLayer -->|Gold Data Mart · 8,928피처 · 소급 타겟| ModelingLayer
+    ModelingLayer -->|챔피언 · 적격 모델 풀| OpsLayer
+    OpsLayer -.->|추론 · 전략 인계| FutureLayer
 
-    subgraph R2["Release 2.0+ (Planned)"]
-        F["Multi-Source Events (Macro · Flows · News · DART)"] --> G["sLLM + RAG Risk & Root-Cause Agent"]
-        H["SQL Performance & Post-Hoc Error Dashboard"]
-    end
-
-    C --> D
-    E --> G
-    E --> H
-    G -. "Defensive Override" .-> D
+    style ControlPlane fill:#f8fafc,stroke:#64748b,stroke-width:1.5px
+    style DataLayer fill:#eff6ff,stroke:#3b82f6,stroke-width:1.5px
+    style ModelingLayer fill:#eef2ff,stroke:#6366f1,stroke-width:1.5px
+    style OpsLayer fill:#ecfdf5,stroke:#10b981,stroke-width:1.5px
+    style FutureLayer fill:#fffbeb,stroke:#d97706,stroke-width:1.5px,stroke-dasharray: 5 5
 ```
 
 ### Architecture & Design Docs
+
+#### 1) 데이터 파이프라인 · 스토리지 (`Data Engineering · ETL`)
 
 | 문서 | 구분 | 핵심 범위 |
 | :--- | :---: | :--- |
@@ -62,8 +78,25 @@ flowchart LR
 | [`docs/architecture/silver.md`](docs/architecture/silver.md) | 계층 상세 | Bronze 게이트 · 단건 변환 · 5대 도메인 롱 원장 · 구조 품질 · Silver 카탈로그 |
 | [`docs/architecture/gold.md`](docs/architecture/gold.md) | 계층 상세 | 피처 스토어 66/13/38 · 데이터 마트 `kospi_swing_20d` · 인과 전처리 고속 경로(Fast-Path) · 온라인 프루닝 카탈로그 |
 
-- **의사결정 · 근본 원인 분석(Root Cause Analysis, RCA) 로그 (`docs/decisions/`):** [5대 도메인 아키텍처](docs/decisions/medallion_five_domain_architecture.md) · [이원 시점 무결성](docs/decisions/etl_pit_integrity.md) · [인과 전처리](docs/decisions/preprocess_causality.md) · [4대 API 확장·카탈로그](docs/decisions/four_api_data_enrichment.md) · [AWS 경량 배치](docs/decisions/aws_lightweight_batch.md) · [Gold 데이터 마트](docs/decisions/gold_data_mart.md)
-- **운영 · 메타데이터 가이드:** [인프라 · CLI · AWS 배포 (`infra/README.md`)](infra/README.md) · [제3정규형(Third Normal Form, 3NF) 증권 마스터 · 심볼로지 (`data/metadata/README.md`)](data/metadata/README.md)
+- **데이터 의사결정 · RCA 로그 (`docs/decisions/`):** [5대 도메인 아키텍처](docs/decisions/medallion_five_domain_architecture.md) · [이원 시점 무결성](docs/decisions/etl_pit_integrity.md) · [인과 전처리](docs/decisions/preprocess_causality.md) · [4대 API 확장·카탈로그](docs/decisions/four_api_data_enrichment.md) · [AWS 경량 배치](docs/decisions/aws_lightweight_batch.md) · [Gold 데이터 마트](docs/decisions/gold_data_mart.md)
+
+#### 2) 모델링 · 데이터셋 분할 · 검증 · XAI (`Modeling · Validation · XAI`)
+
+| 문서 | 구분 | 핵심 범위 |
+| :--- | :---: | :--- |
+| [`docs/architecture/modeling_pipeline.md`](docs/architecture/modeling_pipeline.md) | 전체 구조 | 문제 정의 · 입출력 계약 · 종단간 컴포넌트/시퀀스 · `PEP 562` 경량 ETL 격리 · 설명 가능 인공지능(Explainable AI, XAI) · MLOps · 배포 |
+| [`docs/architecture/modeling_models.md`](docs/architecture/modeling_models.md) | 모델 코어 | 4대 패밀리 8종 포트폴리오 · `AbstractRegressor` 다형성 계층 · 학습 무결성 6대 계약 · 소표본 용량 상한 |
+| [`docs/architecture/modeling_optimization.md`](docs/architecture/modeling_optimization.md) | 분할 · 최적화 | Train/OOF 전용 — 퍼지 분할(`T+20`) · 소프트 페널티 HPO · 3중 과적합 검증 · Auto-Retry · 디리클레 앙상블 |
+| [`docs/architecture/modeling_evaluation.md`](docs/architecture/modeling_evaluation.md) | 평가 · 설정 | 홀드아웃 1회 감사 & 설정 SSOT — 4계층 지표 · 베타 중립 HAC·DM 검정 · 5대 Fail-Closed 게이트 · Pydantic v2 |
+
+- **모델링 의사결정 · RCA 로그 (`docs/decisions/`):** [과적합 검증 SSOT](docs/decisions/overfit_validation.md) · [단일 모델 거버넌스](docs/decisions/single_model_governance.md) · [학습·통계 무결성 강화](docs/decisions/modeling_integrity_hardening.md) · [과적합 파사드 통합](docs/decisions/overfit_service_facade.md) · [패키지 모듈화·PEP 562 격리](docs/decisions/model_package_modularization.md)
+
+#### 3) 운영 인프라 · 메타데이터 가이드 (`Infra · Metadata`)
+
+| 문서 | 구분 | 핵심 범위 |
+| :--- | :---: | :--- |
+| [`infra/README.md`](infra/README.md) | 운영 인프라 | 로컬 Docker Compose · MinIO 격리 네트워크 · ETL CLI 래퍼 · AWS EventBridge/Lambda(`arm64`) 배포 절차 |
+| [`data/metadata/README.md`](data/metadata/README.md) | 메타데이터 | 제3정규형(Third Normal Form, 3NF) 증권 마스터 테이블 · 354개 활성 벤더 심볼로지 관리 규약 |
 
 ---
 

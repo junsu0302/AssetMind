@@ -1,0 +1,55 @@
+# ==============================================================================
+# 모델 교차검증 · HPO · 앙상블 최적화 정책 (Model Optimization Policy)
+#
+# 스키마: src/config/schemas/model/optimization.py (OptimizationConfig)
+# 설계 원칙:
+#   - Walk-Forward CV, 단일 모델 Optuna HPO, 소프트 페널티, 디리클레 앙상블 가중치 탐색 및
+#     사후 가지치기 제어 파라미터를 일원화함.
+#   - soft_penalty.{rir_threshold, mdd_threshold, nrmse_threshold, tstat_threshold}는
+#     생략 시 model.evaluation 게이트 기준에서 SSOT 자동 상속함.
+#   - hpo.random_state 및 ensemble.random_state를 null로 두어
+#     ConfigManager 검증 시 global.seed를 자동 상속함.
+# ==============================================================================
+
+model:
+  optimization:
+    # Expanding Walk-Forward 시계열 교차검증 분할 정책
+    cv:
+      n_splits: 5
+      forecast_horizon: 20
+      min_train_ratio: 0.50
+
+    # 단일 모델 Optuna HPO 탐색 제어 정책
+    hpo:
+      n_trials: 50
+      patience: 20
+      n_jobs: 1
+      pruning: false
+      random_state: null # null이면 ConfigManager 검증 시 global.seed 자동 상속
+      half_life_days: 1008.0
+
+    # HPO 목적함수 소프트 페널티 가중치 및 상한 정책
+    # (rir_threshold, mdd_threshold, nrmse_threshold, tstat_threshold는 생략 시 model.evaluation 게이트에서 SSOT 자동 상속:
+    #  nrmse_threshold <- ml_validity_gate.max_rmse_ratio,
+    #  tstat_threshold <- statistical_gate.min_holdout_factor_tstat)
+    soft_penalty:
+      robustness_penalty_lambda: 0.5
+      rir_weight: 0.5
+      mdd_weight: 1.0
+      tstat_weight: 0.30
+      nrmse_weight: 0.50
+      max_total_penalty: 0.50
+
+    # 확률 단체(Probability Simplex) 디리클레 앙상블 가중치 탐색 정책
+    ensemble:
+      max_iterations: 100
+      early_stopping_patience: 20
+      local_search_ratio: 0.70
+      dirichlet_concentration: 15.0
+      random_state: null # null이면 ConfigManager 검증 시 global.seed 자동 상속
+
+    # 앙상블 사후 가지치기(미세 가중치 절삭 및 후진 소거) 정책
+    pruning:
+      min_surviving_models: 2
+      min_weight_threshold: 0.02
+      score_drop_tolerance: 0.0

@@ -1,30 +1,48 @@
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import joblib
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+from src.model.deployment._layout import (
+    BATCH_LEADERBOARD_FILENAME,
+    DEFAULT_ARTIFACT_ROOT,
+    DEFAULT_SINGLE_MODEL_FILENAME,
+    EVALUATION_DIR_NAME,
+    EVALUATION_FIGURE_FILENAMES,
+    FEATURE_IMPORTANCE_FILENAME,
+    FEATURE_NAME_COL,
+    FINAL_VERDICT_COL,
+    INFLECTION_POLICY_FILENAME,
+    MEAN_ABS_SHAP_COL,
+    MODEL_BINARY_EXTENSION,
+    MODEL_METADATA_DIR_NAME,
+    MODELS_DIR_NAME,
+    QUALIFIED_MODELS_KEY,
+    REGIME_COHORT_AUDIT_FILENAME,
+    SHAP_VALUES_FILENAME,
+    SIGNAL_CORR_COL,
+    SINGLE_MODEL_METADATA_FILENAME,
+    STRATEGY_HANDOFF_DIR_NAME,
+    TEST_FEATURES_TARGET_FILENAME,
+    TEST_PREDICTIONS_FILENAME,
+    TRAINED_MODELS_METADATA_FILENAME,
+    VERDICT_DISQUALIFIED,
+    VERDICT_QUALIFIED,
+    XAI_DATA_DIR_NAME,
+    XAI_DIR_NAME,
+    XAI_FIGURE_FILENAMES,
+    XAI_FIGURES_DIR_NAME,
+    XAI_SUMMARY_FILENAME,
+)
+
 # ==============================================================================
 # Constants & Configuration
 # ==============================================================================
-# [디렉터리 계층 구조 설정]
-MODELS_DIR_NAME: str = "models"  # 챔피언 및 후보 단일 모델 바이너리 적재 경로
-MODEL_METADATA_DIR_NAME: str = "metadata"  # 모델 메타데이터 및 리더보드 적재 하위 경로
-EVALUATION_DIR_NAME: str = "evaluation"  # 모델 검증 시각화 아티팩트 적재 경로
-XAI_DIR_NAME: str = "xai"  # XAI 감사 계층 최상위 디렉터리
-XAI_FIGURES_DIR_NAME: str = "figures"  # XAI 시각화 플롯 적재 경로
-XAI_DATA_DIR_NAME: str = "data"  # XAI 수리통계 데이터 아티팩트 적재 경로
-STRATEGY_HANDOFF_DIR_NAME: str = "strategy_handoff"  # 백테스팅 전략 인계 계약 디렉터리
-
-# [모델 및 리포트 공통 식별자 설정]
-MODEL_BINARY_EXTENSION: str = ".pkl"  # 모델 직렬화 표준 확장자
 DEFAULT_CHAMPION_MODEL_NAME: str = "champion_regressor"  # 챔피언 모델명 결손 시 기본 식별자
-FEATURE_NAME_COL: str = "Feature Name"  # 중요도 감사표 피처명 표준 컬럼명
-MEAN_ABS_SHAP_COL: str = "Mean |SHAP|"  # 중요도 감사표 평균 절대 SHAP 표준 컬럼명
-SIGNAL_CORR_COL: str = "Signal Corr"  # 중요도 감사표 신호 상관계수 표준 컬럼명
 
 # ==============================================================================
 # Public API Functions
@@ -39,7 +57,7 @@ def deploy_single_model(
     batch_optimization_result: Optional[Any] = None,
     evaluation_figures: Optional[Dict[str, plt.Figure]] = None,
     xai_figures: Optional[Dict[str, plt.Figure]] = None,
-    artifact_root: Union[str, Path] = "artifacts",
+    artifact_root: Union[str, Path] = DEFAULT_ARTIFACT_ROOT,
 ) -> Dict[str, Path]:
     """챔피언 모델, 전체 최적 후보 모델군, 평가 지표, XAI 산출물 및 전략 인계 데이터를 일괄 영속화합니다.
 
@@ -51,7 +69,7 @@ def deploy_single_model(
         batch_optimization_result (Optional[Any]): 전체 단일 모델 HPO 일괄 최적화 결과 DTO. Defaults to None.
         evaluation_figures (Optional[Dict[str, plt.Figure]]): 평가 플롯 딕셔너리. Defaults to None.
         xai_figures (Optional[Dict[str, plt.Figure]]): XAI 플롯 딕셔너리. Defaults to None.
-        artifact_root (Union[str, Path]): 최상위 저장 경로. Defaults to "artifacts".
+        artifact_root (Union[str, Path]): 최상위 저장 경로. Defaults to DEFAULT_ARTIFACT_ROOT.
 
     Returns:
         Dict[str, Path]: 생성된 아티팩트 계층별 물리 경로 매핑.
@@ -83,6 +101,7 @@ def deploy_single_model(
             feature_names=feature_names,
             models_directory=target_directories[MODELS_DIR_NAME],
             metadata_directory=target_directories[MODEL_METADATA_DIR_NAME],
+            champion_result=champion_result,
         )
 
     # 5. 모델 평가 시각화 플롯 영속화
@@ -90,10 +109,7 @@ def deploy_single_model(
         _persist_figures(
             figures=evaluation_figures,
             destination_directory=target_directories[EVALUATION_DIR_NAME],
-            filename_mapping={
-                "dumbbell": "cv_vs_test_dumbbell.png",
-                "underwater": "test_underwater_drawdown.png",
-            },
+            filename_mapping=EVALUATION_FIGURE_FILENAMES,
         )
 
     # 6. XAI 시각화 플롯 및 수치 감사 데이터 영속화
@@ -163,7 +179,7 @@ def _save_parquet(dataframe: pd.DataFrame, destination_path: Path) -> None:
 def _persist_figures(
     figures: Dict[str, plt.Figure],
     destination_directory: Path,
-    filename_mapping: Dict[str, str],
+    filename_mapping: Mapping[str, str],
 ) -> None:
     """플롯 딕셔너리를 순회하며 매핑된 표준 파일명의 고해상도 이미지로 저장합니다."""
     # 유효한 Figure 객체만 선별하여 지정된 경로에 렌더링
@@ -309,23 +325,134 @@ def _resolve_or_compute_importance_report(
     return report_dataframe
 
 
+def _extract_qualification_status(
+    champion_result: Any,
+    candidate_names: Sequence[str],
+) -> Tuple[List[str], List[str], Dict[str, str]]:
+    """챔피언 선별 결과의 감사 리포트 또는 적격 모델 목록에서 적격·탈락 모델군과 판정 맵을 추출합니다."""
+    # 1. 후보 모델 목록의 순서를 보존하며 중복 제거
+    ordered_candidates: List[str] = list(
+        dict.fromkeys(str(name) for name in candidate_names)
+    )
+
+    # 2. audit_report의 final_verdict 컬럼이 유효한 경우 최우선으로 판정 추출
+    audit_report: Any = getattr(champion_result, "audit_report", None)
+    if (
+        isinstance(audit_report, pd.DataFrame)
+        and not audit_report.empty
+        and FINAL_VERDICT_COL in audit_report.columns
+    ):
+        if "model_name" in audit_report.columns:
+            raw_pairs = zip(
+                audit_report["model_name"],
+                audit_report[FINAL_VERDICT_COL],
+            )
+        else:
+            raw_pairs = audit_report[FINAL_VERDICT_COL].items()
+
+        audit_verdicts: Dict[str, str] = {
+            str(name): (
+                VERDICT_DISQUALIFIED
+                if pd.isna(verdict)
+                else str(verdict).strip().upper()
+            )
+            for name, verdict in raw_pairs
+        }
+        target_names: List[str] = (
+            ordered_candidates if ordered_candidates else list(audit_verdicts.keys())
+        )
+        verdict_map: Dict[str, str] = {
+            name: audit_verdicts.get(name, VERDICT_DISQUALIFIED)
+            for name in target_names
+        }
+        qualified_models: List[str] = [
+            name for name in target_names if verdict_map[name] == VERDICT_QUALIFIED
+        ]
+        disqualified_models: List[str] = [
+            name for name in target_names if verdict_map[name] != VERDICT_QUALIFIED
+        ]
+        return qualified_models, disqualified_models, verdict_map
+
+    # 3. audit_report 부재 시 champion_result.qualified_model_names 속성으로 폴백 추출
+    raw_qualified: Any = getattr(champion_result, "qualified_model_names", None)
+    if isinstance(raw_qualified, (tuple, list, set, frozenset)):
+        qualified_from_attr: List[str] = list(
+            dict.fromkeys(str(name) for name in raw_qualified)
+        )
+        qualified_set = set(qualified_from_attr)
+        target_names = (
+            ordered_candidates if ordered_candidates else qualified_from_attr
+        )
+        verdict_map = {
+            name: (
+                VERDICT_QUALIFIED if name in qualified_set else VERDICT_DISQUALIFIED
+            )
+            for name in target_names
+        }
+        qualified_models = [name for name in target_names if name in qualified_set]
+        disqualified_models = [
+            name for name in target_names if name not in qualified_set
+        ]
+        return qualified_models, disqualified_models, verdict_map
+
+    # 4. 두 정보 모두 부재한 레거시·모의 객체에 대해서는 전체 후보를 적격으로 안전 폴백
+    fallback_verdict_map: Dict[str, str] = {
+        name: VERDICT_QUALIFIED for name in ordered_candidates
+    }
+    return list(ordered_candidates), [], fallback_verdict_map
+
+
 def _extract_champion_metadata(
     champion_result: Any, feature_names: List[str]
 ) -> Dict[str, Any]:
     """챔피언 선별 결과로부터 피처 목록, 하이퍼파라미터 및 게이트 리포트를 추출합니다."""
-    # 1. 기본 모델 식별 정보 및 하이퍼파라미터 구성
+    # 1. 챔피언 모델 식별명 및 적격성 감사 대상 후보 목록 도출
+    champion_model_name: str = str(
+        getattr(champion_result, "champion_model_name", DEFAULT_CHAMPION_MODEL_NAME)
+    )
+    evaluation_results: Any = getattr(champion_result, "evaluation_results", None)
+    if isinstance(evaluation_results, dict) and evaluation_results:
+        candidate_names: List[str] = list(evaluation_results.keys())
+    else:
+        audit_report_obj: Any = getattr(champion_result, "audit_report", None)
+        raw_qualified_attr: Any = getattr(
+            champion_result, "qualified_model_names", None
+        )
+        if (
+            isinstance(audit_report_obj, pd.DataFrame)
+            and not audit_report_obj.empty
+            and FINAL_VERDICT_COL in audit_report_obj.columns
+        ):
+            candidate_names = []
+        elif isinstance(raw_qualified_attr, (tuple, list, set, frozenset)):
+            candidate_names = list(
+                dict.fromkeys(
+                    [*(str(name) for name in raw_qualified_attr), champion_model_name]
+                )
+            )
+        else:
+            candidate_names = [champion_model_name]
+
+    qualified_models, disqualified_models, _ = _extract_qualification_status(
+        champion_result=champion_result,
+        candidate_names=candidate_names,
+    )
+
+    # 2. 기본 모델 식별 정보, 폴백 여부, 적격 풀 요약 및 하이퍼파라미터 구성
     metadata: Dict[str, Any] = {
-        "model_name": str(
-            getattr(champion_result, "champion_model_name", DEFAULT_CHAMPION_MODEL_NAME)
-        ),
+        "model_name": champion_model_name,
         "feature_names": feature_names,
         "feature_count": len(feature_names),
+        "is_fallback": bool(getattr(champion_result, "is_fallback", False)),
+        QUALIFIED_MODELS_KEY: qualified_models,
+        "disqualified_models": disqualified_models,
+        "qualified_count": len(qualified_models),
         "hyperparameters": _extract_model_hyperparameters(
             champion_result.champion_model
         ),
     }
 
-    # 2. 요약 리포트 및 감사 리포트 데이터프레임이 존재할 경우 레코드 리스트로 병합
+    # 3. 요약 리포트 및 감사 리포트 데이터프레임이 존재할 경우 레코드 리스트로 병합
     for report_attr in ["champion_summary_report", "audit_report"]:
         report_obj: Any = getattr(champion_result, report_attr, None)
         if isinstance(report_obj, pd.DataFrame):
@@ -414,7 +541,7 @@ def _persist_model_layer(
 ) -> None:
     """챔피언 모델 바이너리는 models 폴더에, 메타데이터 JSON은 metadata 폴더에 영속화합니다."""
     # 1. 챔피언 단일 모델 바이너리 저장
-    model_path: Path = models_directory / f"champion_single_model{MODEL_BINARY_EXTENSION}"
+    model_path: Path = models_directory / DEFAULT_SINGLE_MODEL_FILENAME
     _save_joblib(
         object_to_serialize=champion_result.champion_model,
         destination_path=model_path,
@@ -427,7 +554,7 @@ def _persist_model_layer(
     )
     _save_json(
         payload=metadata_payload,
-        destination_path=metadata_directory / "champion_metadata.json",
+        destination_path=metadata_directory / SINGLE_MODEL_METADATA_FILENAME,
     )
 
 
@@ -435,22 +562,34 @@ def _extract_batch_models_metadata(
     best_models: Dict[str, Any],
     feature_names: List[str],
     total_elapsed_seconds: Optional[float] = None,
+    champion_result: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """일괄 학습된 전체 최적 모델의 파일명, 클래스 타입 및 하이퍼파라미터 명세를 추출합니다."""
-    # 1. 개별 후보 모델별 클래스명, 파일명, 하이퍼파라미터 레지스트리 구성
+    """일괄 학습된 전체 최적 모델의 파일명, 클래스 타입, 적격 판정 및 하이퍼파라미터 명세를 추출합니다."""
+    # 1. 챔피언 선별 결과로부터 후보별 적격·탈락 목록 및 최종 판정 맵 추출
+    model_names: List[str] = list(best_models.keys())
+    qualified_models, disqualified_models, verdict_map = _extract_qualification_status(
+        champion_result=champion_result,
+        candidate_names=model_names,
+    )
+
+    # 2. 개별 후보 모델별 클래스명, 파일명, 최종 판정, 하이퍼파라미터 레지스트리 구성
     models_registry_metadata: Dict[str, Dict[str, Any]] = {}
     for model_name, model_instance in best_models.items():
         models_registry_metadata[model_name] = {
             "model_name": model_name,
             "model_class": type(model_instance).__name__,
             "artifact_filename": f"{model_name}{MODEL_BINARY_EXTENSION}",
+            FINAL_VERDICT_COL: verdict_map.get(model_name, VERDICT_DISQUALIFIED),
             "hyperparameters": _extract_model_hyperparameters(model_instance),
         }
 
-    # 2. 전체 학습 모델 종합 메타데이터 반환
+    # 3. 전체 학습 모델 종합 메타데이터 반환
     return {
         "model_count": len(best_models),
-        "model_names": list(best_models.keys()),
+        "model_names": model_names,
+        QUALIFIED_MODELS_KEY: qualified_models,
+        "disqualified_models": disqualified_models,
+        "qualified_count": len(qualified_models),
         "feature_names": feature_names,
         "feature_count": len(feature_names),
         "total_elapsed_seconds": total_elapsed_seconds,
@@ -463,6 +602,7 @@ def _persist_batch_models_layer(
     feature_names: List[str],
     models_directory: Path,
     metadata_directory: Path,
+    champion_result: Optional[Any] = None,
 ) -> None:
     """후보 최적 모델 바이너리는 models 폴더에, 메타데이터와 리더보드는 metadata 폴더에 영속화합니다."""
     # 1. 후보 최적 모델 인스턴스별 바이너리 일괄 저장
@@ -485,10 +625,11 @@ def _persist_batch_models_layer(
             best_models=best_models,
             feature_names=feature_names,
             total_elapsed_seconds=total_elapsed_seconds,
+            champion_result=champion_result,
         )
         _save_json(
             payload=batch_metadata_payload,
-            destination_path=metadata_directory / "trained_models_metadata.json",
+            destination_path=metadata_directory / TRAINED_MODELS_METADATA_FILENAME,
         )
 
     # 3. HPO 마스터 비교 리더보드 Parquet 저장
@@ -498,7 +639,7 @@ def _persist_batch_models_layer(
     if isinstance(leaderboard_dataframe, pd.DataFrame) and not leaderboard_dataframe.empty:
         _save_parquet(
             dataframe=leaderboard_dataframe,
-            destination_path=metadata_directory / "batch_leaderboard.parquet",
+            destination_path=metadata_directory / BATCH_LEADERBOARD_FILENAME,
         )
 
 
@@ -515,13 +656,7 @@ def _persist_xai_layer(
         _persist_figures(
             figures=xai_figures,
             destination_directory=figures_directory,
-            filename_mapping={
-                "global_summary": "shap_global_summary.png",
-                "interaction": "shap_dependence_interaction.png",
-                "waterfall": "shap_regime_waterfall.png",
-                "rolling": "shap_dynamic_rolling_kospi.png",
-                "inflection": "shap_risk_policy_boundary.png",
-            },
+            filename_mapping=XAI_FIGURE_FILENAMES,
         )
 
     # 2. 원시 SHAP 행렬 데이터프레임 변환 및 Parquet 저장
@@ -532,7 +667,7 @@ def _persist_xai_layer(
     )
     _save_parquet(
         dataframe=shap_dataframe,
-        destination_path=data_directory / "shap_values_test.parquet",
+        destination_path=data_directory / SHAP_VALUES_FILENAME,
     )
 
     # 3. 피처 중요도 및 신호 감사표 도출 후 Parquet 저장
@@ -543,7 +678,7 @@ def _persist_xai_layer(
     )
     _save_parquet(
         dataframe=importance_dataframe,
-        destination_path=data_directory / "feature_importance_report.parquet",
+        destination_path=data_directory / FEATURE_IMPORTANCE_FILENAME,
     )
 
     # 4. 리스크 변곡점 컷오프 정책 감사표 Parquet 저장
@@ -552,7 +687,7 @@ def _persist_xai_layer(
         if isinstance(policy_df, pd.DataFrame) and not policy_df.empty:
             _save_parquet(
                 dataframe=policy_df,
-                destination_path=data_directory / "inflection_policy_summary.parquet",
+                destination_path=data_directory / INFLECTION_POLICY_FILENAME,
             )
 
     # 5. 시장 국면 정량 코호트 감사표 Parquet 저장
@@ -561,7 +696,7 @@ def _persist_xai_layer(
         if isinstance(regime_df, pd.DataFrame) and not regime_df.empty:
             _save_parquet(
                 dataframe=regime_df,
-                destination_path=data_directory / "regime_cohort_audit.parquet",
+                destination_path=data_directory / REGIME_COHORT_AUDIT_FILENAME,
             )
 
     # 6. XAI 공리 및 기댓값 요약 메타데이터 JSON 저장
@@ -571,7 +706,7 @@ def _persist_xai_layer(
     )
     _save_json(
         payload=xai_summary_payload,
-        destination_path=data_directory / "xai_summary.json",
+        destination_path=data_directory / XAI_SUMMARY_FILENAME,
     )
 
 
@@ -590,7 +725,7 @@ def _persist_strategy_handoff_layer(
     features_and_target[target_name] = y_test.values
     _save_parquet(
         dataframe=features_and_target,
-        destination_path=destination_directory / "test_features_and_target.parquet",
+        destination_path=destination_directory / TEST_FEATURES_TARGET_FILENAME,
     )
 
     # 2. 챔피언 모델 추론값 및 잔차 계약 데이터프레임 생성 후 저장
@@ -601,5 +736,5 @@ def _persist_strategy_handoff_layer(
     )
     _save_parquet(
         dataframe=prediction_contract,
-        destination_path=destination_directory / "test_predictions.parquet",
+        destination_path=destination_directory / TEST_PREDICTIONS_FILENAME,
     )

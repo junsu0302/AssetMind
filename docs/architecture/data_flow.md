@@ -1,4 +1,4 @@
-[← AssetMind README](../../README.md) · [전체 파이프라인](./data_pipeline.md) · **데이터 흐름** · [Bronze](./bronze.md) · [Silver](./silver.md) · [Gold](./gold.md)
+[← AssetMind README](../../README.md) · [전체 파이프라인](./data_pipeline.md) · **데이터 흐름** · [Bronze](./bronze.md) · [Silver](./silver.md) · [Gold](./gold.md) | [모델링 전체](./modeling_pipeline.md) · [모델 코어](./modeling_models.md) · [최적화·과적합](./modeling_optimization.md) · [평가·거버넌스](./modeling_evaluation.md)
 
 # AssetMind 종단간 데이터 흐름 및 이원 시점(Bi-temporal) 정합성 계약
 

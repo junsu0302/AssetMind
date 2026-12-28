@@ -393,7 +393,10 @@ def test_inner_broken_symlink_blocked_and_valid_symlink_allowed(
 
     valid_dir = isolated_config_dir / "model"
     valid_dir.mkdir()
-    real_target = _write_yaml(tmp_path / "external_model.yaml", "model:\n  linked: true\n")
+    real_target = _write_yaml(
+        tmp_path / "external_model.yaml",
+        "model:\n  validation:\n    dsr:\n      min_probability: 0.85\n",
+    )
     (valid_dir / "linked.yaml").symlink_to(real_target)
 
     # 실행 (Act)
@@ -403,7 +406,7 @@ def test_inner_broken_symlink_blocked_and_valid_symlink_allowed(
 
     # 검증 (Assert)
     assert exc_broken.value.error_code == ConfigErrorCode.INVALID_CONFIG_PATH
-    assert valid_cfg.model == {"linked": True}
+    assert valid_cfg.model is not None and valid_cfg.model.validation.dsr.min_probability == 0.85
 
 
 # ==============================================================================

@@ -23,7 +23,7 @@
 - [Selection Bias Deflation] 탐색 횟수(K)가 누적될수록 귀무 기대 최대 샤프(`SR_0`) 기준선을 상향해 우연한 고점 채택 차단.
 
 Usage:
-    from src.model.optimization.overfit_oof_dsr import evaluate_oof_dsr_overfit
+    from src.model.optimization.overfit.overfit_oof_dsr import evaluate_oof_dsr_overfit
 
     dsr_report = evaluate_oof_dsr_overfit(
         y_true=y_oof,
@@ -33,14 +33,22 @@ Usage:
 """
 
 import logging
-from typing import Any, Dict, List, Sequence, Tuple, Union
+from typing import List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
 from scipy.stats import kurtosis, norm, skew
 
+from src.config.schemas.model.validation import DEFAULT_MIN_DSR_PROBABILITY
 from src.dataset.walk_forward_splitter import DEFAULT_FORECAST_HORIZON
 from src.model.evaluation import metrics
+from src.model.optimization.overfit._validation import (
+    validate_aligned_1d_series,
+    validate_finite_float,
+    validate_int,
+    validate_non_empty_1d_numeric,
+)
+from src.model.optimization.overfit.types import DsrReport
 
 # ==============================================================================
 # [Constants & Configuration]
@@ -49,7 +57,6 @@ from src.model.evaluation import metrics
 logger: logging.Logger = logging.getLogger(__name__)  # 모듈 레벨 구조화 로거 인스턴스
 
 # OOF Deflated Sharpe Ratio (DSR) Guardrail Constants
-DEFAULT_MIN_DSR_PROBABILITY: float = 0.80  # 비과적합 판정을 위한 최소 요구 DSR 확률 임계치
 ANNUAL_TRADING_DAYS: float = 252.0  # signal_sharpe 호출 및 보유 주기 척도 역변환용 연간 영업일 수
 MIN_PHASE_OBSERVATIONS: int = 5  # 최소 시계열 길이 검증 및 고차 모멘트 추정 안정성 방어용 최소 비중첩 표본 수
 
@@ -60,10 +67,11 @@ MIN_PHASE_OBSERVATIONS: int = 5  # 최소 시계열 길이 검증 및 고차 모
 def evaluate_oof_dsr_overfit(
     y_true: Union[pd.Series, np.ndarray],
     y_pred: Union[pd.Series, np.ndarray],
-    trial_sharpes: Sequence[float],
+    trial_sharpes: Union[Sequence[float], np.ndarray, pd.Series],
     forecast_horizon: int = DEFAULT_FORECAST_HORIZON,
     min_dsr_probability: float = DEFAULT_MIN_DSR_PROBABILITY,
-) -> Dict[str, Any]:
+    pred_std: Optional[float] = None,
+) -> DsrReport:
     """누적 탐색 시행의 다중검정 선택 편향과 수익률 왜도·첨도를 보정한 OOF DSR을 산출해 과적합 위험을 판정합니다.
 
     중첩 예측 호라이즌(`forecast_horizon`)으로 인한 표본 크기 부풀림을 방지하기 위해
@@ -73,68 +81,76 @@ def evaluate_oof_dsr_overfit(
     Args:
         y_true (Union[pd.Series, np.ndarray]): 실현 OOF 타깃 수익률 1차원 시계열, shape `(N,)`.
         y_pred (Union[pd.Series, np.ndarray]): 후보 앙상블의 OOF 예측 1차원 시계열, shape `(N,)`.
-        trial_sharpes (Sequence[float]): 현재 시행까지 누적된 연율화 `signal_sharpe` 이력 시퀀스(길이 `K >= 1`).
+        trial_sharpes (Union[Sequence[float], np.ndarray, pd.Series]): 현재 시행까지 누적된 연율화
+            `signal_sharpe` 1차원 이력(길이 `K >= 1`).
         forecast_horizon (int): 타깃 수익률 예측 호라이즌 영업일 수(`h`). 기본값은 `DEFAULT_FORECAST_HORIZON`(20).
         min_dsr_probability (float): 비과적합 승인을 위한 최소 DSR 확률 임계치 `(0.0, 1.0)`.
             기본값은 `DEFAULT_MIN_DSR_PROBABILITY`(0.80).
+        pred_std (Optional[float]): 포지션 가중치(`metrics.to_position_weights`) 및 `signal_sharpe`
+            산출에 일관 주입할 외부 동결 예측 표준편차(`> 0.0`). `None`이면 위상별 표본 표준편차를 사용합니다.
 
     Returns:
-        Dict[str, Any]: OOF DSR 과적합 검증 판정 패키지 딕셔너리.
+        DsrReport: OOF DSR 과적합 검증 판정 패키지 딕셔너리.
             - "is_overfit" (bool): 과적합 위험 판정 여부 (`dsr_probability < min_dsr_probability`).
             - "dsr_probability" (float): 다중검정 및 비정규성 보정 후 귀무 기준선을 초과할 확률 `[0.0, 1.0]`.
             - "candidate_sharpe" (float): 보유 주기(`h`영업일) 척도로 환산된 후보 전략 샤프 지수.
             - "expected_max_sharpe" (float): 극단치 이론 기반 보유 주기 척도 귀무 기대 최대 샤프(`SR_0`).
             - "num_trials" (int): 선택 편향 보정에 반영된 총 누적 탐색 시행 횟수(`K`).
+            - "effective_sample_size" (int): 중첩 자기상관을 제거한 비중첩 유효 표본 수(`floor(N / h)`).
 
     Raises:
         ValueError: 시계열 차원·인덱스·결측치 정합성이 위배되거나, 유효 비중첩 표본 수가
             `MIN_PHASE_OBSERVATIONS` 미만일 때, 또는 `trial_sharpes`·파라미터 범위가 유효하지 않은 경우.
     """
     # [설계 의도] 다중검정 통계량 연산 전 시계열 정합성, 유효 표본 하한 및 하이퍼파라미터 범위를 선제 검증함
-    _validate_dsr_inputs(
+    y_true_array, y_pred_array, trial_sharpe_array = _validate_dsr_inputs(
         y_true=y_true,
         y_pred=y_pred,
         trial_sharpes=trial_sharpes,
         forecast_horizon=forecast_horizon,
         min_dsr_probability=min_dsr_probability,
+        pred_std=pred_std,
     )
 
     # [설계 의도] T+h 중첩 자기상관으로 인한 표준오차 과소추정을 막기 위해 비중첩 위상 표본에서 ESS와 왜도·첨도를 추출함
     effective_sample_size, return_skewness, return_kurtosis = (
         _extract_non_overlapping_returns(
-            y_true=y_true,
-            y_pred=y_pred,
+            y_true=y_true_array,
+            y_pred=y_pred_array,
             forecast_horizon=forecast_horizon,
+            pred_std=pred_std,
         )
     )
 
     # [설계 의도] 누적 탐색 횟수(K)와 시행 간 샤프 산포를 반영하여 우연에 의해 기대되는 최대 샤프 기준선(SR_0)을 산출함
     expected_max_sharpe: float = _compute_expected_maximum_sharpe(
-        trial_sharpes=trial_sharpes,
+        trial_sharpes=trial_sharpe_array,
         forecast_horizon=forecast_horizon,
     )
 
     # [설계 의도] 보유 주기 척도 후보 샤프와 비정규성 보정 표준오차를 결합하여 귀무 기준선 초과 확률(DSR)을 계산함
     dsr_probability, candidate_sharpe = _compute_deflated_sharpe_probability(
-        y_true=y_true,
-        y_pred=y_pred,
+        y_true=y_true_array,
+        y_pred=y_pred_array,
         expected_max_sharpe=expected_max_sharpe,
         effective_sample_size=effective_sample_size,
         return_skewness=return_skewness,
         return_kurtosis=return_kurtosis,
         forecast_horizon=forecast_horizon,
+        pred_std=pred_std,
     )
 
     # [설계 의도] 사전 정의된 확률 임계치 미달 시 즉각 과적합으로 표기하여 상위 탐색 루프의 잘못된 고점 갱신을 차단함
-    num_trials: int = len(trial_sharpes)
+    num_trials: int = int(trial_sharpe_array.shape[0])
     is_overfit: bool = bool(dsr_probability < float(min_dsr_probability))
 
-    dsr_evaluation_report: Dict[str, Any] = {
+    dsr_evaluation_report: DsrReport = {
         "is_overfit": is_overfit,
         "dsr_probability": float(dsr_probability),
         "candidate_sharpe": float(candidate_sharpe),
         "expected_max_sharpe": float(expected_max_sharpe),
         "num_trials": num_trials,
+        "effective_sample_size": int(effective_sample_size),
     }
     return dsr_evaluation_report
 
@@ -145,85 +161,48 @@ def evaluate_oof_dsr_overfit(
 def _validate_dsr_inputs(
     y_true: Union[pd.Series, np.ndarray],
     y_pred: Union[pd.Series, np.ndarray],
-    trial_sharpes: Sequence[float],
+    trial_sharpes: Union[Sequence[float], np.ndarray, pd.Series],
     forecast_horizon: int,
     min_dsr_probability: float,
-) -> None:
-    """타깃·예측 시계열, 누적 시행 샤프 시퀀스, 최소 DSR 확률 임계치 및 예측 호라이즌 규격을 검증합니다."""
-    # [설계 의도] bool은 Python에서 int의 서브클래스이므로 명시적으로 배제하고 양의 정수 호라이즌만 허용함
-    if (
-        isinstance(forecast_horizon, bool)
-        or not isinstance(forecast_horizon, int)
-        or forecast_horizon < 1
-    ):
-        error_message: str = (
-            f"forecast_horizon must be an integer >= 1, got {forecast_horizon!r}."
+    pred_std: Optional[float] = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """타깃·예측 시계열, 누적 시행 샤프 시퀀스, 최소 DSR 확률 임계치 및 예측 호라이즌·표준편차 규격을 검증합니다."""
+    # 1. [설계 의도] 정수 호라이즌, 개구간 (0, 1) 최소 DSR 확률 및 선택적 양수 pred_std를 공용 검증기로 선제 검증함
+    validate_int(
+        forecast_horizon,
+        "forecast_horizon",
+        min_value=1,
+        active_logger=logger,
+    )
+    validate_finite_float(
+        min_dsr_probability,
+        "min_dsr_probability",
+        min_value=0.0,
+        max_value=1.0,
+        min_inclusive=False,
+        max_inclusive=False,
+        active_logger=logger,
+    )
+    if pred_std is not None:
+        validate_finite_float(
+            pred_std,
+            "pred_std",
+            min_value=0.0,
+            min_inclusive=False,
+            active_logger=logger,
         )
-        logger.error(error_message)
-        raise ValueError(error_message)
 
-    # [설계 의도] 정규분포 누적확률(CDF) 기각역으로 작동하는 최소 DSR 확률이 개구간 (0.0, 1.0) 내에 있는지 검증함
-    if (
-        isinstance(min_dsr_probability, bool)
-        or not isinstance(min_dsr_probability, (int, float))
-        or not np.isfinite(float(min_dsr_probability))
-        or not (0.0 < float(min_dsr_probability) < 1.0)
-    ):
-        error_message = (
-            "min_dsr_probability must be a finite float in (0.0, 1.0) "
-            f"(default={DEFAULT_MIN_DSR_PROBABILITY}), got {min_dsr_probability!r}."
-        )
-        logger.error(error_message)
-        raise ValueError(error_message)
-
-    # [설계 의도] 두 입력이 모두 pandas Series인 경우 시점 인덱스 불일치로 인한 교차 시점 오매칭을 차단함
-    if isinstance(y_true, pd.Series) and isinstance(y_pred, pd.Series):
-        if not y_true.index.equals(y_pred.index):
-            error_message = "y_true and y_pred Series indices must match exactly."
-            logger.error(error_message)
-            raise ValueError(error_message)
-
-    if y_true is None or y_pred is None:
-        error_message = "y_true and y_pred must not be None."
-        logger.error(error_message)
-        raise ValueError(error_message)
-
-    try:
-        y_true_array: np.ndarray = np.asarray(y_true, dtype=np.float64)
-        y_pred_array: np.ndarray = np.asarray(y_pred, dtype=np.float64)
-    except (TypeError, ValueError) as conversion_error:
-        error_message = (
-            f"y_true and y_pred must be convertible to float64 arrays: {conversion_error}"
-        )
-        logger.error(error_message)
-        raise ValueError(error_message) from conversion_error
-
-    # [설계 의도] 1차원 시계열 형태, 동일 관측치 개수 및 결측·무한대 부재 여부를 전수 점검함
-    if y_true_array.ndim != 1 or y_pred_array.ndim != 1:
-        error_message = (
-            "y_true and y_pred must be 1D sequences, "
-            f"got shapes {y_true_array.shape} and {y_pred_array.shape}."
-        )
-        logger.error(error_message)
-        raise ValueError(error_message)
-
-    if y_true_array.shape[0] != y_pred_array.shape[0]:
-        error_message = (
-            "y_true and y_pred must have the same length, "
-            f"got {y_true_array.shape[0]} and {y_pred_array.shape[0]}."
-        )
-        logger.error(error_message)
-        raise ValueError(error_message)
-
-    if not np.all(np.isfinite(y_true_array)) or not np.all(np.isfinite(y_pred_array)):
-        error_message = "y_true and y_pred must contain only finite values without NaN or Inf."
-        logger.error(error_message)
-        raise ValueError(error_message)
-
-    # [설계 의도] 비중첩 유효 표본 크기(floor(N / h))가 왜도·첨도 추정에 필요한 최소 관측치 수 이상인지 검증함
+    # 2. [설계 의도] 타깃·예측 시계열의 인덱스 일치·1차원·길이·유한성을 검증하고 비중첩 유효 표본 하한을 확인함
+    y_true_array, y_pred_array = validate_aligned_1d_series(
+        y_true,
+        y_pred,
+        first_name="y_true",
+        second_name="y_pred",
+        active_logger=logger,
+    )
     effective_sample_size: int = int(y_true_array.shape[0] // forecast_horizon)
     if effective_sample_size < MIN_PHASE_OBSERVATIONS:
-        error_message = (
+        error_message: str = (
             f"Effective non-overlapping sample size floor(N / h)={effective_sample_size} "
             f"must be at least {MIN_PHASE_OBSERVATIONS} "
             f"(requires N >= {forecast_horizon * MIN_PHASE_OBSERVATIONS}, got N={y_true_array.shape[0]})."
@@ -231,35 +210,20 @@ def _validate_dsr_inputs(
         logger.error(error_message)
         raise ValueError(error_message)
 
-    # [설계 의도] 문자열 등 비수치 시퀀스 유입을 막고 최소 1회 이상의 유한한 누적 시행 샤프 기록을 강제함
-    if (
-        not isinstance(trial_sharpes, Sequence)
-        or isinstance(trial_sharpes, (str, bytes))
-        or len(trial_sharpes) < 1
-    ):
-        error_message = "trial_sharpes must be a non-empty numeric sequence."
-        logger.error(error_message)
-        raise ValueError(error_message)
-
-    try:
-        trial_sharpe_array: np.ndarray = np.asarray(trial_sharpes, dtype=np.float64)
-    except (TypeError, ValueError) as conversion_error:
-        error_message = (
-            f"trial_sharpes must contain valid numeric values: {conversion_error}"
-        )
-        logger.error(error_message)
-        raise ValueError(error_message) from conversion_error
-
-    if trial_sharpe_array.ndim != 1 or not np.all(np.isfinite(trial_sharpe_array)):
-        error_message = "trial_sharpes must be a 1D sequence of finite numeric values."
-        logger.error(error_message)
-        raise ValueError(error_message)
+    # 3. [설계 의도] 문자열·비수치 컨테이너 유입을 차단한 비공백 1차원 유한 샤프 배열을 검증·반환함
+    trial_sharpe_array: np.ndarray = validate_non_empty_1d_numeric(
+        trial_sharpes,
+        "trial_sharpes",
+        active_logger=logger,
+    )
+    return y_true_array, y_pred_array, trial_sharpe_array
 
 
 def _extract_non_overlapping_returns(
     y_true: Union[pd.Series, np.ndarray],
     y_pred: Union[pd.Series, np.ndarray],
     forecast_horizon: int,
+    pred_std: Optional[float] = None,
 ) -> Tuple[int, float, float]:
     """중첩 호라이즌 자기상관을 제거한 비중첩 위상 전략 수익률 표본으로부터 유효 표본 수와 왜도·첨도를 산출합니다."""
     y_true_array: np.ndarray = np.asarray(y_true, dtype=np.float64)
@@ -275,16 +239,22 @@ def _extract_non_overlapping_returns(
         logger.error(error_message)
         raise ValueError(error_message)
 
-    # [설계 의도] 방향성 예측 부호와 실현 수익률의 곱으로 시점별 전략 수익률을 구성한 뒤,
-    # 시작 위상 편향(Phase-Anchoring Bias)을 억제하기 위해 h개의 비중첩 위상별 고차 모멘트를 평균함
-    strategy_returns: np.ndarray = np.sign(y_pred_array) * y_true_array
+    # [설계 의도] metrics.signal_sharpe와 100% 동일한 위상별 포지션 가중치(to_position_weights) 기반
+    # 전략 수익률에서 h개 비중첩 위상별 고차 모멘트를 평균하여 수익률-모멘트 SSOT 정합성을 보장함
     phase_skewness_values: List[float] = []
     phase_kurtosis_values: List[float] = []
 
     for phase_offset in range(forecast_horizon):
-        phase_returns: np.ndarray = strategy_returns[phase_offset::forecast_horizon]
-        if phase_returns.shape[0] < MIN_PHASE_OBSERVATIONS:
+        phase_true: np.ndarray = y_true_array[phase_offset::forecast_horizon]
+        phase_pred: np.ndarray = y_pred_array[phase_offset::forecast_horizon]
+        if phase_true.shape[0] < MIN_PHASE_OBSERVATIONS:
             continue
+
+        phase_weights: np.ndarray = metrics.to_position_weights(
+            phase_pred,
+            pred_std=pred_std,
+        )
+        phase_returns: np.ndarray = phase_weights * phase_true
 
         # [설계 의도] 상수 시계열 위상에서 발생하는 정밀도 손실(Catastrophic Cancellation) 및 NaN 전파를 방어함
         if float(np.ptp(phase_returns)) <= 0.0 or np.allclose(
@@ -310,7 +280,7 @@ def _extract_non_overlapping_returns(
 
 
 def _compute_expected_maximum_sharpe(
-    trial_sharpes: Sequence[float],
+    trial_sharpes: Union[Sequence[float], np.ndarray, pd.Series],
     forecast_horizon: int,
 ) -> float:
     """누적 시행 횟수(K)와 시행 간 샤프 분산에 극단치 이론을 적용하여 귀무 기대 최대 샤프(SR_0)를 계산합니다."""
@@ -354,18 +324,20 @@ def _compute_deflated_sharpe_probability(
     return_skewness: float,
     return_kurtosis: float,
     forecast_horizon: int,
+    pred_std: Optional[float] = None,
 ) -> Tuple[float, float]:
     """보유 주기 척도로 환산된 후보 샤프와 비정규성 보정 표준오차로 SR_0 초과 확률(DSR)을 산출합니다."""
     y_true_array: np.ndarray = np.asarray(y_true, dtype=np.float64)
     y_pred_array: np.ndarray = np.asarray(y_pred, dtype=np.float64)
 
-    # [설계 의도] 평가 계층의 표준 signal_sharpe로 연율화 샤프를 산출한 뒤 sqrt(252 / h)로 나누어 보유 주기 척도로 환산함
+    # [설계 의도] 평가 계층의 표준 signal_sharpe에 pred_std를 일관 전달해 연율화 샤프를 산출하고 보유 주기 척도로 환산함
     annualized_sharpe: float = float(
         metrics.signal_sharpe(
-            y_true_array,
-            y_pred_array,
-            forecast_horizon,
-            ANNUAL_TRADING_DAYS,
+            y_true=y_true_array,
+            y_pred=y_pred_array,
+            holding_period=forecast_horizon,
+            annual_days=ANNUAL_TRADING_DAYS,
+            pred_std=pred_std,
         )
     )
     if not np.isfinite(annualized_sharpe):
@@ -376,24 +348,30 @@ def _compute_deflated_sharpe_probability(
     )
     candidate_sharpe: float = annualized_sharpe / annualization_scale
 
+    # [설계 의도] 자유도(T_eff - 1)가 0 이하인 퇴화 표본은 통계적 추정이 불가하므로 비현실적 1.0 대신 보수적으로 0.0을 반환함
+    degrees_of_freedom: float = float(effective_sample_size - 1)
+    if degrees_of_freedom <= 0.0:
+        return 0.0, float(candidate_sharpe)
+
     # [설계 의도] 왜도(gamma_3)와 피어슨 첨도(gamma_4)를 반영한 Mertens(2002) 비정규 샤프 추정량 분산을 산출하되,
-    # 소표본 불편 추정 오차로 인한 음수 분산을 방어하기 위해 최소 양수 분자 하한을 보장함
+    # 소표본 불편 추정 오차로 분산 분자가 0 이하로 붕괴하면 비현실적 1.0 폭발 대신 정규분포(Lo, 2002) 기준 분산으로 보수적 폴백함
     variance_numerator: float = (
         1.0
         - (return_skewness * candidate_sharpe)
         + (((return_kurtosis - 1.0) / 4.0) * (candidate_sharpe ** 2))
     )
-    degrees_of_freedom: float = float(effective_sample_size - 1)
-    if variance_numerator <= 0.0 or degrees_of_freedom <= 0.0:
-        dsr_probability: float = 1.0 if candidate_sharpe > expected_max_sharpe else 0.0
-        return dsr_probability, float(candidate_sharpe)
+    if (not np.isfinite(variance_numerator)) or variance_numerator <= 0.0:
+        variance_numerator = 1.0 + (0.5 * (candidate_sharpe ** 2))
 
     sharpe_standard_error: float = float(
         np.sqrt(variance_numerator / degrees_of_freedom)
     )
+    if (not np.isfinite(sharpe_standard_error)) or sharpe_standard_error <= 0.0:
+        return 0.0, float(candidate_sharpe)
+
     deflated_z_score: float = (
         candidate_sharpe - expected_max_sharpe
     ) / sharpe_standard_error
-    dsr_probability = float(norm.cdf(deflated_z_score))
+    dsr_probability: float = float(norm.cdf(deflated_z_score))
 
     return dsr_probability, float(candidate_sharpe)

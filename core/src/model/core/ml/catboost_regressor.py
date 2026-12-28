@@ -15,6 +15,10 @@ from src.model.core.base.abstract_regressor import (
 # ==============================================================================
 CATBOOST_MODEL_NAME: str = "CatBoostRegressor"                   # CatBoost 회귀 모델 기본 식별 명칭
 CATBOOST_SUPPORTED_DEVICES: Tuple[str, ...] = ("cpu", "cuda")    # CatBoost 네이티브 엔진이 지원하는 하드웨어 가속기 목록
+CATBOOST_EARLY_STOPPING_PARAMS: Tuple[str, ...] = (
+    "early_stopping_rounds",
+    "od_wait",
+)  # CatBoost 조기 종료(Overfitting Detector) 활성화를 판별하는 파라미터 키 목록
 CATBOOST_TASK_TYPE_MAP: Dict[str, str] = {
     "cpu": "CPU",                                                # CPU 연산용 CatBoost task_type 매핑값
     "cuda": "GPU",                                               # CUDA 가속용 CatBoost task_type 매핑값
@@ -43,6 +47,9 @@ class CatBoostRegressor(AbstractMLRegressor):
         model (Optional[cb.CatBoostRegressor]): 학습 및 추론을 수행하는 CatBoost 추정기 인스턴스.
     """
 
+    # --------------------------------------------------------------------------
+    # Public API Functions
+    # --------------------------------------------------------------------------
     def __init__(
         self,
         model_name: str = CATBOOST_MODEL_NAME,
@@ -118,21 +125,20 @@ class CatBoostRegressor(AbstractMLRegressor):
         # 2. 내부 CatBoostRegressor 추정기 학습 실행
         self.model.fit(X_train, y_train, **fit_options)
 
-    @staticmethod
     def _prepare_catboost_fit_options(
+        self,
         X_val: Optional[pd.DataFrame] = None,
         y_val: Optional[pd.Series] = None,
         sample_weight: Optional[pd.Series] = None,
         **kwargs: Any,
     ) -> Dict[str, Any]:
-        """CatBoost fit 호출에 필요한 가중치 배열 및 조기 종료용 eval_set 옵션 딕셔너리를 구성합니다."""
+        """CatBoost fit 호출에 필요한 가중치 배열 및 조기 종료·침묵 절단 방어용 eval_set 옵션을 구성합니다."""
         # 1. 런타임 추가 인자 사본 생성 및 샘플 가중치(sample_weight) 배열 바인딩
         fit_options: Dict[str, Any] = dict(kwargs)
         if sample_weight is not None:
             fit_options["sample_weight"] = np.asarray(sample_weight, dtype=np.float64)
 
-        # 2. 검증 데이터셋(X_val, y_val) 제공 시 조기 종료용 eval_set 바인딩 및 로그 출력 억제
-        # [설계 의도] 검증 데이터셋이 유효한 경우 조기 종료를 위한 eval_set을 바인딩하고 콘솔 로그 비대화를 억제함
+        # 2. 검증 데이터셋(X_val, y_val) 제공 시 eval_set 바인딩 및 로그 출력 억제
         if (
             X_val is not None
             and y_val is not None
@@ -141,5 +147,19 @@ class CatBoostRegressor(AbstractMLRegressor):
         ):
             fit_options["eval_set"] = [(X_val, y_val)]
             fit_options.setdefault("verbose", False)
+
+            # 3. [설계 의도] 조기 종료와 use_best_model이 모두 미설정된 단순 모니터링 eval_set에서
+            # CatBoost 기본값(use_best_model=True)이 검증셋 기준으로 몰래 트리를 절단하는 침묵 누수를 차단함
+            has_early_stopping: bool = any(
+                self.hyperparameters.get(param_name) is not None
+                or kwargs.get(param_name) is not None
+                for param_name in CATBOOST_EARLY_STOPPING_PARAMS
+            )
+            has_explicit_use_best_model: bool = (
+                self.hyperparameters.get("use_best_model") is not None
+                or kwargs.get("use_best_model") is not None
+            )
+            if not has_early_stopping and not has_explicit_use_best_model:
+                fit_options["use_best_model"] = False
 
         return fit_options

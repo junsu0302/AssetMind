@@ -17,7 +17,7 @@ from src.model.evaluation.schema import EvaluationMetric
 
 
 # ==============================================================================
-# 1. 공개 복합 스코어링 API (Public Scoring Interfaces)
+# Public API Functions
 # ==============================================================================
 
 def get_score(
@@ -96,11 +96,21 @@ def get_trial_score(
     weights: Optional[Weights] = None,
     target_std: float = 1.0,
 ) -> float:
-    """단일 Optuna HPO Trial의 Fold 평균 검증 지표를 수신하여 [-1.0, 1.0] 연속 복합 목적함수 스코어를 산출합니다."""
+    """단일 Optuna HPO Trial의 Fold 평균 검증 지표를 수신하여 연속 복합 목적함수 스코어를 산출합니다.
+
+    Args:
+        metrics (Union[Dict[EvaluationMetric, float], Dict[str, float]]): 단일 모델/Trial의 평가 지표 딕셔너리.
+        weights (Optional[Weights]): 2대 핵심 계층(ML, Factor) 가중치 DTO (None일 경우 기본값 적용).
+        target_std (float): 타겟 시계열 표준편차 (기본값: 1.0).
+
+    Returns:
+        float: 순수 신호 품질 2계층(L1, L2) 가중 선형 결합 복합 스코어.
+    """
+    # 1. 가중치 확정 및 계층별 원천 부분 점수(L1, L2) 산출
     effective_weights: Weights = weights or Weights()
     scores = compute_layer_scores(metrics=metrics, target_std=target_std)
 
-    # [설계 의도] 백테스트 과적합을 방지하기 위해 L3(Finance), L4(Stat)을 목적함수에서 배제하고 L1, L2만 선형 결합
+    # 2. 백테스트 과적합 방지를 위해 L3(Finance)·L4(Stat)을 배제하고 L1, L2만 가중 선형 결합
     total_weight = effective_weights.layer_1_ml + effective_weights.layer_2_factor
     divisor: float = total_weight if total_weight > 0.0 else 1.0
 
@@ -116,20 +126,27 @@ def compute_layer_scores(
     metrics: Union[Dict[EvaluationMetric, float], Dict[str, float]],
     target_std: float = 1.0,
 ) -> Dict[str, float]:
-    """10대 원천 지표로부터 비대칭 감점 페널티가 적용된 신호 품질 부분 점수를 산출하는 단일 진실 공급원(SSOT) 함수."""
+    """10대 원천 지표로부터 비대칭 감점 페널티가 적용된 신호 품질 부분 점수를 산출하는 단일 진실 공급원(SSOT) 함수.
+
+    Args:
+        metrics (Union[Dict[EvaluationMetric, float], Dict[str, float]]): 모델의 원천 평가 지표 딕셔너리.
+        target_std (float): 타겟 시계열 표준편차 (기본값: 1.0).
+
+    Returns:
+        Dict[str, float]: ``score_l1_ml`` 및 ``score_l2_factor`` 부분 점수 딕셔너리.
+    """
     clean_metrics: Dict[EvaluationMetric, float] = _standardize_metrics_map(metrics)
 
-    # [설계 의도] Layer 1. 기계학습 기본 방향성 (50% 미달 시 역방향 베팅 위험에 비례하여 [-1.0, 0.0) 연속 감점 부과)
+    # 1. Layer 1: 기계학습 기본 방향성 (50% 미달 시 역방향 베팅 위험에 비례하여 [-1.0, 0.0) 연속 감점 부과)
     val_mda = clean_metrics.get(EvaluationMetric.MDA, 0.50)
     score_l1 = float(np.clip((val_mda - 0.50) / 0.15, -1.0, 1.5))
 
-    # [설계 의도] Layer 2. 퀀트 팩터 신호 품질 (천장 효과 완화를 위해 Rank IC 상한을 1.5로 확장)
+    # 2. Layer 2: 퀀트 팩터 신호 품질 (Rank IC 70% + ICIR 30%, 천장 효과 완화 상한 1.5)
     val_rank_ic = clean_metrics.get(EvaluationMetric.RANK_IC, 0.0)
     val_icir = clean_metrics.get(EvaluationMetric.ICIR, 0.0)
 
     norm_rank_ic = float(np.clip(val_rank_ic / 0.15, -1.0, 1.5))
     norm_icir = float(np.clip(val_icir / 1.50, 0.0, 1.0))
-    # Rank IC 순위 단조성에 70%, ICIR 시계열 안정성에 30% 배분
     score_l2 = float(0.70 * norm_rank_ic + 0.30 * norm_icir)
 
     return {
@@ -139,7 +156,7 @@ def compute_layer_scores(
 
 
 # ==============================================================================
-# 2. 내부 수리 정규화 및 스코어링 서브 루틴 (Private Helpers)
+# Internal Helper Functions
 # ==============================================================================
 
 def _calculate_score(
@@ -147,28 +164,18 @@ def _calculate_score(
     weights: Weights,
     target_std: float = 1.0,
 ) -> pd.DataFrame:
-    """적격 모델 데이터프레임에 대해 get_trial_score와 동일한 도메인 절대 기준선 스케일링을 적용합니다.
-
-    Args:
-        qualified_metrics_df: 게이트를 통과한 모델들의 원시 지표 DataFrame.
-        weights: 4대 계층 가중치 DTO.
-        target_std: 타겟 시계열 표준편차 (RMSE/MAE 정규화 기준 분모).
-
-    Returns:
-        pd.DataFrame: 계층별 점수 및 최종 composite_score로 정렬된 DataFrame.
-    """
+    """적격 모델 데이터프레임에 대해 get_trial_score와 동일한 도메인 절대 기준선 스케일링을 적용합니다."""
     df = qualified_metrics_df.copy()
 
-    # [설계 의도] Layer 1. 기계학습 기본 방향성 (50% 미달 시 [-1.0, 0.0) 연속 감점 부과 벡터 연산)
+    # 1. Layer 1(MDA) 및 Layer 2(Rank IC, ICIR) 비대칭 절대 기준선 정규화 벡터 연산
     norm_mda = np.clip((df.get(EvaluationMetric.MDA.value, 0.50) - 0.50) / 0.15, -1.0, 1.5)
     df["score_l1_ml"] = norm_mda
 
-    # [설계 의도] Layer 2. 퀀트 팩터 신호 품질 (천장 효과 완화를 위해 Rank IC 상한을 1.5로 확장)
     norm_rank_ic = np.clip(df.get(EvaluationMetric.RANK_IC.value, 0.0) / 0.15, -1.0, 1.5)
     norm_icir = np.clip(df.get(EvaluationMetric.ICIR.value, 0.0) / 1.50, 0.0, 1.0)
     df["score_l2_factor"] = (0.70 * norm_rank_ic) + (0.30 * norm_icir)
 
-    # [설계 의도] 순수 신호 품질 2계층 가중 선형 결합 (get_trial_score와 완벽히 일치)
+    # 2. 순수 신호 품질 2계층 가중 선형 결합 및 내림차순 랭킹 부여
     total_weight: float = weights.layer_1_ml + weights.layer_2_factor
     weight_divisor: float = total_weight if total_weight > 0.0 else 1.0
 
@@ -183,43 +190,11 @@ def _calculate_score(
     return df
 
 
-def _normalize_series(
-    series: pd.Series,
-    is_greater_better: bool = True,
-) -> pd.Series:
-    """단일 수치 시리즈를 [0.0, 1.0] 범위로 Min-Max 스케일링합니다 (분모 0 및 분산 0 방어).
-
-    Args:
-        series: 스케일링 대상 판다스 Series.
-        is_greater_better: 최대화 대상 지표 여부 (False일 경우 역방향 스케일링).
-
-    Returns:
-        pd.Series: [0.0, 1.0] 범위로 정규화된 Series.
-    """
-    min_val: float = float(series.min())
-    max_val: float = float(series.max())
-
-    # [설계 의도] 모든 후보 모델의 지표가 동일하여 변별력이 없을 경우 1.0 만점 부여
-    if np.isclose(max_val, min_val):
-        return pd.Series(1.0, index=series.index)
-
-    if is_greater_better:
-        return (series - min_val) / (max_val - min_val)
-    else:
-        return (max_val - series) / (max_val - min_val)
-
-
 def _standardize_metrics_map(
     raw_metrics: Union[Dict[EvaluationMetric, float], Dict[str, float]],
 ) -> Dict[EvaluationMetric, float]:
-    """임의의 키 형식을 갖는 단일 지표 맵을 표준 EvaluationMetric Enum 딕셔너리로 정규화합니다.
-
-    Args:
-        raw_metrics: 평가 지표 딕셔너리.
-
-    Returns:
-        Dict[EvaluationMetric, float]: EvaluationMetric Enum을 키로 갖는 정제된 지표 딕셔너리.
-    """
+    """임의의 키 형식을 갖는 단일 지표 맵을 표준 EvaluationMetric Enum 딕셔너리로 정규화합니다."""
+    # Enum 및 대소문자 무관 문자열 키를 표준 EvaluationMetric 키로 매핑
     standardized: Dict[EvaluationMetric, float] = {}
     for key, value in raw_metrics.items():
         if isinstance(key, EvaluationMetric):
@@ -235,17 +210,8 @@ def _standardize_metrics_map(
 def _standardize_candidates(
     candidates_metrics: Union[Dict[str, Dict[Any, float]], pd.DataFrame],
 ) -> Dict[str, Dict[EvaluationMetric, float]]:
-    """입력 다중 모델 데이터를 표준 Dict[str, Dict[EvaluationMetric, float]] 구조로 변환합니다.
-
-    Args:
-        candidates_metrics: 모델명을 키로 하는 메트릭 딕셔너리 또는 판다스 DataFrame.
-
-    Returns:
-        Dict[str, Dict[EvaluationMetric, float]]: 모델명을 키로 하고 정규화된 지표 맵을 값으로 갖는 딕셔너리.
-
-    Raises:
-        TypeError: 지원하지 않는 입력 데이터 타입일 경우 발생.
-    """
+    """입력 다중 모델 데이터를 표준 Dict[str, Dict[EvaluationMetric, float]] 구조로 변환합니다."""
+    # DataFrame 또는 중첩 딕셔너리를 표준 모델명 -> Enum 지표 맵으로 통일 변환
     if isinstance(candidates_metrics, pd.DataFrame):
         return {
             str(model_name): _standardize_metrics_map(row.to_dict())
